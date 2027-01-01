@@ -1,0 +1,16 @@
+add_library(dazzle_streaming STATIC src/storage.cpp src/texture_file.cpp src/textures.cpp)
+dazzle_module(streaming)
+target_include_directories(dazzle_streaming SYSTEM PRIVATE "${DAZZLE_storage_DIR}/include")
+target_link_libraries(dazzle_streaming PUBLIC dazzle::gpu
+  "$<BUILD_INTERFACE:${DAZZLE_storage_DIR}/lib/x64/dstorage.lib>"
+  "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/share/dazzle/storage/lib/x64/dstorage.lib>")
+if(DAZZLE_BUILD_TESTS)
+  dazzle_add_test(dazzle_streaming_tests tests/streaming.cpp)
+  target_link_libraries(dazzle_streaming_tests PRIVATE dazzle::streaming)
+  target_include_directories(dazzle_streaming_tests PRIVATE src ../gpu/tests)
+  dazzle_add_shaders(dazzle_streaming_tests SOURCE tests/streaming.hlsl ENTRIES LookCS)
+  dazzle_deploy(dazzle_streaming_tests WARP)
+  add_test(NAME dazzle_streaming_software_tests COMMAND dazzle_streaming_tests)
+  set_tests_properties(dazzle_streaming_software_tests PROPERTIES TIMEOUT 60 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+  set_tests_properties(dazzle_streaming_tests PROPERTIES LABELS hardware)
+endif()

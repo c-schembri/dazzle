@@ -124,6 +124,10 @@ public:
   Result<void> map_tiles(Texture texture, std::span<const TileRegion> regions);
   /// Take the memory back. Shaders read zero there from the next submitted frame on.
   void unmap_tiles(Texture texture, std::span<const TileRegion> regions);
+  /// upload() waits for the memory of new tiles by itself. Anything else that writes to them outside of a frame, such
+  /// as Storage, must wait until tiles_ready() is true for the value that tile_ticket() had after map_tiles().
+  u64 tile_ticket() const;
+  bool tiles_ready(u64 ticket) const;
 
   /// Make a texture in which shaders record what they wanted to sample from another, through storage() and
   /// FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP>. Each texel of the record covers a square region of this size, a power
@@ -146,9 +150,13 @@ public:
   std::span<std::byte> mapped(Buffer buffer) const;
   u64 address(Buffer buffer) const;
 
-  /// Index for ResourceDescriptorHeap in shaders. It stays the same until the object is destroyed.
+  /// Index for ResourceDescriptorHeap in shaders. It stays the same until the object is destroyed, or until
+  /// show_from().
   u32 sampled(Texture texture) const;
   u32 sampled(Buffer buffer) const;
+  /// From now on sampled(texture) returns an index without the levels finer than this one, which need no content then.
+  /// Shaders keep using whatever index they were given.
+  void show_from(Texture texture, u32 mip);
   /// A part of a texture. Repeated calls return the same index.
   u32 sampled(Texture texture, const TextureRange &range);
   /// The stencil of a depth format.

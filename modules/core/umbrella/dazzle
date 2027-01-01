@@ -20,12 +20,17 @@
 #include <dazzle/compress.hpp>
 #endif
 
+#ifdef DAZZLE_HAS_STREAMING
+#include <dazzle/streaming.hpp>
+#endif
+
 #ifdef DAZZLE_HAS_SHADERS
 #include <dazzle/shaders.hpp>
 #endif
 
 #ifdef DAZZLE_HAS_RENDER
 #include <dazzle/render.hpp>
+#include <dazzle/render/mesh_streamer.hpp>
 #endif
 
 #ifdef DAZZLE_HAS_IMGUI

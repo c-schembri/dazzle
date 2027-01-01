@@ -116,6 +116,8 @@ struct TextureObject {
   ComPtr<ID3D12Resource> resource;
   ComPtr<D3D12MA::Allocation> allocation;
   u32 sampled = no_index;
+  /// What Device::sampled() returns instead, if anything. One of the views below.
+  u32 shown = no_index;
   /// One for each mip level.
   std::vector<u32> storage;
   std::vector<RangeView> views;

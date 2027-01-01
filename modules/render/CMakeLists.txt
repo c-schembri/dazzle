@@ -1,4 +1,4 @@
-add_library(dazzle_render STATIC src/bounds.cpp src/environment.cpp src/meshlets.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
+add_library(dazzle_render STATIC src/bounds.cpp src/environment.cpp src/mesh_streamer.cpp src/meshlets.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
 dazzle_module(render)
 target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
 set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli"
@@ -27,14 +27,16 @@ if(DAZZLE_BUILD_TESTS)
   add_test(NAME dazzle_render_software_tests COMMAND dazzle_render_tests --last=16)
   set(second --first=17 --last=27)
   set(third --first=28 --last=32)
-  set(fourth --first=33)
-  foreach(part second third fourth)
+  set(fourth --first=33 --last=34)
+  set(fifth --first=35)
+  foreach(part second third fourth fifth)
     add_test(NAME dazzle_render_${part}_tests COMMAND dazzle_render_tests ${${part}})
     set_tests_properties(dazzle_render_${part}_tests PROPERTIES TIMEOUT 60 LABELS hardware)
     add_test(NAME dazzle_render_${part}_software_tests COMMAND dazzle_render_tests ${${part}})
   endforeach()
   set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests
-    dazzle_render_third_software_tests dazzle_render_fourth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+    dazzle_render_third_software_tests dazzle_render_fourth_software_tests dazzle_render_fifth_software_tests PROPERTIES
+    TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
   dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation*)

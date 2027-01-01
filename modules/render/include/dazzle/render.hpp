@@ -88,6 +88,8 @@ struct RendererOptions {
   /// Follow rays to what smooth surfaces mirror, where the last picture does not show it. Leaves out the same things,
   /// and shows metal as if it were painted. Does nothing without Capabilities::inline_ray_tracing.
   bool ray_traced_reflections = false;
+  /// Find out how large the textures of each material need to be, for texels().
+  bool measure_detail = false;
   /// Part of the light that spreads around bright places. Zero turns it off.
   f32 bloom = 0.04f;
   /// Adapt to how bright the scene is, like an eye.
@@ -121,7 +123,8 @@ public:
   /// Copies the triangles to the GPU in the background. Fails with Errc::out_of_memory when the limits are reached.
   Result<Mesh> create_mesh(const MeshDesc &desc);
   Result<Material> create_material(const MaterialDesc &desc);
-  /// Change a material from the next draw() on.
+  /// Change a material from the next draw() on. Textures of a TextureStreamer need none of this when more of them
+  /// arrives.
   void update(Material material, const MaterialDesc &desc);
   /// Copies the picture, and prepares it in the first draw() that uses it. May be called on any thread.
   Result<Environment> create_environment(const EnvironmentDesc &desc);
@@ -134,6 +137,11 @@ public:
   Result<void> draw(Frame &frame, const Scene &scene, Texture target);
 
   RenderStats stats();
+  /// How many texels across a texture of this material the newest pictures could show, as TextureStreamer::want() takes
+  /// it. Zero if it was not in any of them, or without RendererOptions::measure_detail.
+  f32 texels(Material material);
+  /// Bytes of video memory that a mesh takes.
+  u64 memory(Mesh mesh) const;
 
 private:
   struct Impl;

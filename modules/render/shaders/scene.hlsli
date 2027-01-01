@@ -86,6 +86,9 @@ struct FrameData {
   uint mirrors;
   // What covers the sky, or no_index.
   uint clouds;
+  // Takes what each material needs of its textures, or no_index.
+  uint detail;
+  uint3 unused;
   float4 environment_waves[9];
 };
 

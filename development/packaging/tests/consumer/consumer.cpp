@@ -29,6 +29,12 @@ void run()
     throw std::runtime_error("The shader was described wrongly");
   }
 
+  auto storage = take(dazzle::Storage::create(device));
+  auto packed = take(dazzle::squeeze(std::vector<std::byte>(1000)));
+  if (take(dazzle::unsqueeze(packed, 1000)).size() != 1000) {
+    throw std::runtime_error("The data was unpacked wrongly");
+  }
+
   auto frame = take(device.begin_frame());
   {
     auto pass = frame.compute({.name = "Double", .uses = {{output, dazzle::Access::storage}}});

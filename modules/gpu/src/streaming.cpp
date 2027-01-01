@@ -237,6 +237,17 @@ void Device::unmap_tiles(Texture texture, std::span<const TileRegion> regions)
   state_->retire({.tiles = std::move(tiles)});
 }
 
+u64 Device::tile_ticket() const
+{
+  std::scoped_lock lock(state_->uploader.mutex);
+  return state_->tile_value;
+}
+
+bool Device::tiles_ready(u64 ticket) const
+{
+  return state_->tile_fence->GetCompletedValue() >= ticket;
+}
+
 Result<Texture> Device::create_feedback(Texture texture, u32 region)
 {
   using namespace detail;

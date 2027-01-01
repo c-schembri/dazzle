@@ -41,6 +41,13 @@ if("imgui" IN_LIST DAZZLE_MODULES)
   set(DAZZLE_imgui_DIR "${dazzle_imgui_source_SOURCE_DIR}" CACHE INTERNAL "")
 endif()
 
+if("streaming" IN_LIST DAZZLE_MODULES)
+  # Reads files straight into video memory.
+  dazzle_package(storage microsoft.direct3d.directstorage 1.4.0
+    0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321)
+  set(DAZZLE_storage_DIR "${DAZZLE_storage_DIR}/../../native" CACHE INTERNAL "")
+endif()
+
 if("compress" IN_LIST DAZZLE_MODULES)
   # Only the few files of the encoder that are needed, because the repository is full of pictures.
   set(DAZZLE_bc7enc_DIR "${PROJECT_BINARY_DIR}/_deps/bc7enc" CACHE INTERNAL "")

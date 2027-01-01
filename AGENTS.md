@@ -20,17 +20,19 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
 
 - Write down for every public function which threads may call it.
 - The window's thread only handles messages. Never make it wait for anything else.
-- Dazzle starts no threads besides the window's. Background work runs on the `Workers` of the program.
+- Dazzle starts no threads besides the window's. Background work runs on the `Workers` of the program. DirectStorage
+  starts some of its own.
 - Passes may be recorded in any order on any thread, and run in the order they were made. Never reorder them.
 
 ## Modules
 
 - `core <- window`, `core <- gpu`. The window and GPU modules do not know each other.
-- `gpu <- shaders`, `gpu <- render`, `gpu <- compress`, `{window, gpu} <- imgui`. These are optional.
+- `gpu <- shaders`, `gpu <- render`, `gpu <- compress`, `gpu <- streaming`, `{window, gpu} <- imgui`. These are optional.
 - Draw many small things with `draw_indexed_batched()`. On an RX 9070 XT an indirect draw that sets a constant takes
   about 0.3 µs, as long as thousands of triangles.
 - No amplification shaders in the renderer: culling meshlets in one hung an RX 9070 XT, for a reason never found.
 - Never let an indirect draw replace only some values of a root parameter: the AMD driver clears the others.
+- Texture files store the numbers of `Format`, so add new formats at the end.
 - Add every new public header to `modules/core/umbrella/dazzle`, unless another header there includes it.
 - Each module lives in `modules/<name>/` with its headers, sources, tests and examples.
 - Public headers contain no Windows or Direct3D types, and never include `<chrono>`, `<format>`, `<filesystem>`,

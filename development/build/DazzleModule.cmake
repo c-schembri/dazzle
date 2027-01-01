@@ -42,6 +42,12 @@ __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_dxc_DIR}/bin/x64/dxcompiler.dll"
       "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll" "$<TARGET_FILE_DIR:${target}>"
     VERBATIM)
+  if(DAZZLE_storage_DIR)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_storage_DIR}/bin/x64/dstorage.dll"
+        "${DAZZLE_storage_DIR}/bin/x64/dstoragecore.dll" "$<TARGET_FILE_DIR:${target}>"
+      VERBATIM)
+  endif()
   if(ARG_WARP)
     # Windows refuses to load it from the folder of the program itself.
     add_custom_command(TARGET ${target} POST_BUILD

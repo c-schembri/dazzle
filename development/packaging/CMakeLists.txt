@@ -26,6 +26,13 @@ if("gpu" IN_LIST DAZZLE_ENABLED_MODULES)
   endif()
 endif()
 
+if("streaming" IN_LIST DAZZLE_ENABLED_MODULES)
+  install(FILES "${DAZZLE_storage_DIR}/bin/x64/dstorage.dll" "${DAZZLE_storage_DIR}/bin/x64/dstoragecore.dll"
+    DESTINATION share/dazzle/storage/bin/x64)
+  install(FILES "${DAZZLE_storage_DIR}/lib/x64/dstorage.lib" DESTINATION share/dazzle/storage/lib/x64)
+  install(FILES "${DAZZLE_storage_DIR}/../LICENSE.txt" DESTINATION share/dazzle/licenses RENAME DirectStorage-LICENSE)
+endif()
+
 # The program in there uses every module.
 list(LENGTH DAZZLE_ENABLED_MODULES enabled_count)
 list(LENGTH DAZZLE_ALL_MODULES all_count)

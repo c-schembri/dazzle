@@ -1,6 +1,7 @@
 #include "copy.hpp"
 #include "state.hpp"
 #include <algorithm>
+#include <atomic>
 
 namespace dazzle {
 
@@ -591,7 +592,9 @@ u64 Device::address(Buffer buffer) const
 
 u32 Device::sampled(Texture texture) const
 {
-  return state_->texture(texture).sampled;
+  auto &object = state_->texture(texture);
+  auto shown = std::atomic_ref(object.shown).load(std::memory_order_acquire);
+  return shown == no_index ? object.sampled : shown;
 }
 
 u32 Device::sampled(Buffer buffer) const
@@ -625,7 +628,13 @@ u32 range_view(detail::DeviceState &state, Texture texture, const TextureRange &
 
 u32 Device::sampled(Texture texture, const TextureRange &range)
 {
-  return range == TextureRange{} ? sampled(texture) : range_view(*state_, texture, range, false);
+  return range == TextureRange{} ? state_->texture(texture).sampled : range_view(*state_, texture, range, false);
+}
+
+void Device::show_from(Texture texture, u32 mip)
+{
+  auto shown = mip ? range_view(*state_, texture, {.mip = mip}, false) : no_index;
+  std::atomic_ref(state_->texture(texture).shown).store(shown, std::memory_order_release);
 }
 
 u32 Device::sampled_stencil(Texture texture)

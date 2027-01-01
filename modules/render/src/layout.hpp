@@ -82,6 +82,8 @@ struct FrameData {
   u32 last_guide;
   u32 mirrors;
   u32 clouds;
+  u32 detail;
+  std::array<u32, 3> unused;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 

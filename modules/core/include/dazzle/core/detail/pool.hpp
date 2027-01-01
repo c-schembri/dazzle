@@ -65,7 +65,7 @@ public:
       return nullptr;
     }
     auto &slot = block->slots[handle.index % block_size];
-    return slot.generation.load(std::memory_order_acquire) == handle.generation ? &slot.value : nullptr;
+    return slot.generation.load(std::memory_order_acquire) == handle.generation ? std::addressof(slot.value) : nullptr;
   }
 
   /// End the life of a handle at once, and give back what it named. The place is reused by later objects.

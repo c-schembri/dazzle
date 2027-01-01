@@ -42,6 +42,10 @@ scene, for example from a physics step, while another draws this one.
 - `RendererOptions::ray_traced_light` lets light bounce from surface to surface. It averages over about 30 pictures, so a
   lamp that goes out fades within half a second.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
+- `RendererOptions::measure_detail` finds out how large the textures of each material need to be. `texels()` hands that
+  to a [`TextureStreamer`](../streaming/README.md).
+- `MeshStreamer` loads finer versions of meshes as the camera comes near, and drops them when memory runs out. Your own
+  callback makes them, so they may come from any file.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 
 [gallery.cpp](examples/gallery/gallery.cpp) is a complete program. What is still missing is in

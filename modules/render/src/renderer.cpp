@@ -74,6 +74,8 @@ struct MeshObject {
 struct MaterialObject {
   GpuMaterial gpu;
   Surface surface = Surface::solid;
+  /// Textures whose index may change, in the order of the maps in GpuMaterial.
+  std::array<Texture, 4> streamed{};
 };
 
 struct EnvironmentObject {
@@ -217,6 +219,9 @@ struct Renderer::Impl {
   Texture shadow_map;
   Buffer histogram;
   Buffer exposure;
+  /// One number for each material.
+  Buffer detail_buffer;
+  u32 detail_limit = 0;
   Texture light_shadow_map;
   /// One number for each instance: whether the first look found it hidden.
   Buffer hidden;
@@ -272,6 +277,9 @@ struct Renderer::Impl {
   };
 
   std::vector<Counted> counted;
+  /// What the materials of a frame needed of their textures.
+  std::vector<Readback> measured;
+  std::vector<f32> detail;
   RenderStats stats;
 
   Impl(Device &device, const RendererOptions &options)
@@ -292,6 +300,7 @@ struct Renderer::Impl {
   }
 
   Result<void> reserve_numbers(u32 instances);
+  Result<void> reserve_detail(u32 count);
   Result<void> reserve_arguments(u32 instances, u32 draws, u32 looks);
   void build_pyramid(Frame &frame, Texture depth);
   Result<void> remember_size(u32 next_width, u32 next_height);
@@ -323,7 +332,8 @@ struct Renderer::Impl {
   void give_back(const MeshObject &mesh);
   void collect_meshes();
   void read_counts();
-  GpuMaterial gpu_material(const MaterialDesc &desc) const;
+  void read_detail();
+  MaterialObject make_material(const MaterialDesc &desc) const;
   void draw_instances(
     RenderPass &pass,
     const std::array<Pipeline, 2> &pipelines,
@@ -341,6 +351,7 @@ Renderer::Impl::~Impl()
       skins,
       morphs,
       meshlets,
+      numbers,
       arguments,
       jobs,
       dispatches,
@@ -348,6 +359,7 @@ Renderer::Impl::~Impl()
       clusters,
       histogram,
       exposure,
+      detail_buffer,
       hidden}) {
     device.destroy(buffer);
   }
@@ -566,6 +578,27 @@ Result<void> Renderer::Impl::open()
     }));
   }
   return result;
+}
+
+Result<void> Renderer::Impl::reserve_detail(u32 count)
+{
+  if (count <= detail_limit) {
+    return {};
+  }
+  auto limit = std::max({count, detail_limit * 2, 256u});
+  std::vector<u32> nothing(limit);
+  auto made = device.create_buffer({.size = u64{limit} * 4, .stride = 4, .storage = true, .name = "Texture detail"});
+  if (!made) {
+    return fail(made.error());
+  }
+  if (auto cleared = device.upload(*made, std::as_bytes(std::span(nothing))); !cleared) {
+    device.destroy(*made);
+    return cleared;
+  }
+  device.destroy(detail_buffer);
+  detail_buffer = *made;
+  detail_limit = limit;
+  return {};
 }
 
 Result<void> Renderer::Impl::reserve_numbers(u32 instances)
@@ -1086,6 +1119,25 @@ void Renderer::Impl::collect_meshes()
   });
 }
 
+void Renderer::Impl::read_detail()
+{
+  std::erase_if(measured, [&](Readback readback) {
+    auto bytes = device.read(readback);
+    if (!bytes) {
+      return false;
+    }
+    std::vector<u32> values(bytes->size() / sizeof(u32));
+    std::memcpy(values.data(), bytes->data(), values.size() * sizeof(u32));
+    detail.resize(std::max(detail.size(), values.size()));
+    for (std::size_t i = 0; i < detail.size(); ++i) {
+      // Each picture looks at other pixels, so a smaller number only takes over slowly.
+      auto now = i < values.size() ? static_cast<f32>(values[i]) : 0;
+      detail[i] = detail[i] < 1 ? now : std::max(now, detail[i] * 0.95f);
+    }
+    return true;
+  });
+}
+
 void Renderer::Impl::read_counts()
 {
   std::erase_if(counted, [&](const Counted &entry) {
@@ -1109,12 +1161,12 @@ void Renderer::Impl::read_counts()
   });
 }
 
-GpuMaterial Renderer::Impl::gpu_material(const MaterialDesc &desc) const
+MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
 {
   auto index = [&](Texture texture) {
     return texture ? device.sampled(texture) : no_index;
   };
-  GpuMaterial out{
+  GpuMaterial gpu{
     .color = desc.color,
     .emission = desc.emission,
     .roughness = desc.roughness,
@@ -1126,10 +1178,17 @@ GpuMaterial Renderer::Impl::gpu_material(const MaterialDesc &desc) const
     .emission_map = index(desc.emission_map),
   };
   if (desc.surface == Surface::cutout) {
-    out.flags |= cutout_flag;
+    gpu.flags |= cutout_flag;
   }
   if (desc.two_sided) {
-    out.flags |= two_sided_flag;
+    gpu.flags |= two_sided_flag;
+  }
+  MaterialObject out{.gpu = gpu, .surface = desc.surface};
+  Texture maps[] = {desc.color_map, desc.surface_map, desc.normal_map, desc.emission_map};
+  for (std::size_t i = 0; i < std::size(maps); ++i) {
+    if (maps[i] && device.description(maps[i]).sparse) {
+      out.streamed[i] = maps[i];
+    }
   }
   return out;
 }
@@ -1354,9 +1413,13 @@ void Renderer::destroy(Mesh mesh)
 
 Result<Material> Renderer::create_material(const MaterialDesc &desc)
 {
-  auto handle = impl_->materials.add({impl_->gpu_material(desc), desc.surface});
+  auto handle = impl_->materials.add(impl_->make_material(desc));
   if (!handle) {
     return fail(Errc::out_of_memory);
+  }
+  std::scoped_lock lock(impl_->mutex);
+  if (handle.index < impl_->detail.size()) {
+    impl_->detail[handle.index] = 0;
   }
   return handle;
 }
@@ -1366,13 +1429,31 @@ void Renderer::update(Material material, const MaterialDesc &desc)
   std::scoped_lock lock(impl_->mutex);
   auto *object = impl_->materials.find(material);
   require(object, "This material was destroyed or never existed");
-  *object = {impl_->gpu_material(desc), desc.surface};
+  *object = impl_->make_material(desc);
 }
 
 void Renderer::destroy(Material material)
 {
   MaterialObject object;
   impl_->materials.remove(material, object);
+}
+
+f32 Renderer::texels(Material material)
+{
+  std::scoped_lock lock(impl_->mutex);
+  impl_->read_detail();
+  bool known = impl_->materials.find(material) && material.index < impl_->detail.size();
+  return known ? impl_->detail[material.index] : 0;
+}
+
+u64 Renderer::memory(Mesh mesh) const
+{
+  auto *object = impl_->meshes.find(mesh);
+  require(object, "This mesh was destroyed or never existed");
+  auto rays = object->rays ? impl_->device.memory(object->rays) : 0;
+  return u64{object->vertices} * sizeof(Vertex) + u64{object->indices} * sizeof(u32) +
+    u64{object->skins} * sizeof(SkinVertex) + u64{object->morph_vertices} * sizeof(MorphVertex) +
+    u64{object->meshlets} * sizeof(GpuMeshlet) + rays;
 }
 
 RenderStats Renderer::stats()
@@ -1409,6 +1490,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.frame_number = frame.number();
     impl.collect_meshes();
     impl.read_counts();
+    impl.read_detail();
   }
   impl.meshes.each([&](Mesh handle, const MeshObject &mesh) {
     meshes.resize(handle.index + 1);
@@ -1419,7 +1501,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.materials.each([&](Material handle, const MaterialObject &material) {
       materials.resize(handle.index + 1);
       surfaces.resize(handle.index + 1);
-      materials[handle.index] = material.gpu;
+      auto &gpu = materials[handle.index];
+      gpu = material.gpu;
+      u32 *maps[] = {&gpu.color_map, &gpu.surface_map, &gpu.normal_map, &gpu.emission_map};
+      for (u32 i = 0; i < std::size(maps); ++i) {
+        if (material.streamed[i]) {
+          *maps[i] = device.sampled(material.streamed[i]);
+        }
+      }
       surfaces[handle.index] = material.surface;
     });
   }
@@ -1713,6 +1802,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   for (auto &view : light_views) {
     light_matrices.push_back(view.view_projection);
   }
+  auto material_count = static_cast<u32>(materials.size());
+  bool measures = impl.options.measure_detail && material_count;
+  if (measures) {
+    if (auto reserved = impl.reserve_detail(material_count); !reserved) {
+      return reserved;
+    }
+    auto pass = frame.copy({.name = "Reset detail", .uses = {{impl.detail_buffer, Access::copy_destination}}});
+    std::vector<u32> nothing(material_count);
+    pass.write(impl.detail_buffer, std::as_bytes(std::span(nothing)));
+  }
   FrameData data{
     .view_projection = camera.view_projection,
     .view = camera.view,
@@ -1774,6 +1873,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .last_guide = traces && continues ? device.sampled(impl.guides[1 - impl.step % 2]) : no_index,
     .mirrors = reflects,
     .clouds = cloudy ? device.sampled(impl.clouds[impl.step % 2]) : no_index,
+    .detail = measures ? device.storage(impl.detail_buffer) : no_index,
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   impl.last_view_projection = camera.view_projection;
@@ -2036,6 +2136,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (!lights.empty() || !decals.empty()) {
       uses.emplace_back(impl.clusters, Access::sampled);
     }
+    if (measures) {
+      uses.emplace_back(impl.detail_buffer, Access::storage);
+    }
     // The sky covers every pixel that no surface does.
     auto pass = frame.render({
       .name = "Surfaces",
@@ -2183,6 +2286,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     auto readback = frame.read_back(impl.counts);
     std::scoped_lock lock(impl.mutex);
     impl.counted.push_back({readback, count, last_view});
+  }
+  if (measures) {
+    auto readback = frame.read_back(impl.detail_buffer);
+    std::scoped_lock lock(impl.mutex);
+    impl.measured.push_back(readback);
   }
   impl.last_camera = camera;
   impl.last_near = scene.camera.near_distance;

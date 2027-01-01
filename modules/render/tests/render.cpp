@@ -3,6 +3,10 @@
 #include "ranges.hpp"
 #include "studio.hpp"
 #include "view.hpp"
+#include <dazzle/render/mesh_streamer.hpp>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 using namespace dazzle;
 using namespace dazzle::test;
@@ -1357,4 +1361,232 @@ TEST_CASE("rays carry light from surface to surface and into the shade")
   CHECK(at(picture, {-2, -1, -10}, 1) > 110);
   CHECK(at(picture, {2.5f, -1, -10}, 1) < at(picture, {-2, -1, -10}, 1) * 0.8f);
   CHECK(at(picture, {2.5f, -1, -10}, 1) > 10);
+}
+
+TEST_CASE("materials follow textures of which more and more arrives")
+{
+  auto options = Studio::plain;
+  options.measure_detail = true;
+  Studio studio(options);
+  auto &device = *studio.device;
+  if (!device.capabilities().sparse_textures) {
+    return;
+  }
+  auto texture = device.create_texture({.width = 1024, .height = 1024, .mips = 0, .sparse = true});
+  REQUIRE(texture);
+  if (!texture) {
+    return;
+  }
+  // Red is the finest level, and green the next one.
+  auto fill = [&](u32 mip, u32 color) {
+    auto layout = device.sparse_layout(*texture);
+    auto size = 1024u >> mip;
+    TileRegion region{
+      .mip = mip,
+      .width = (size + layout.tile_width - 1) / layout.tile_width,
+      .height = (size + layout.tile_height - 1) / layout.tile_height,
+    };
+    CHECK(device.map_tiles(*texture, std::span(&region, 1)));
+    std::vector<u32> texels(u64{size} * size, color);
+    CHECK(device.upload(*texture, std::as_bytes(std::span(texels)), {.mip = mip}));
+  };
+  fill(1, 0xff00ff00);
+  device.show_from(*texture, 1);
+  auto painted = studio.material({.color = {0, 0, 0, 1}, .emission = {1, 1, 1}, .emission_map = *texture});
+  auto unseen = studio.material({});
+  Instance instance{studio.cube, painted};
+  Scene scene{
+    .camera = {.position = {0, 0, 1.3f}},
+    .instances = std::span(&instance, 1),
+    .sky = {black, black, black},
+  };
+  auto picture = studio.draw(scene);
+  // The sun adds a little gloss to every color.
+  CHECK(picture.at(0.5f, 0.5f, 0) < 50);
+  CHECK(picture.at(0.5f, 0.5f, 1) > 100);
+  fill(0, 0xff0000ff);
+  CHECK(studio.draw(scene).at(0.5f, 0.5f, 1) > 100);
+  device.show_from(*texture, 0);
+  // From so near that the finest level counts.
+  scene.camera.position.z = 1.1f;
+  picture = studio.draw(scene);
+  CHECK(picture.at(0.5f, 0.5f, 0) > 100);
+  CHECK(picture.at(0.5f, 0.5f, 1) < 50);
+
+  // A pixel covers so much of the face, which is 2 wide.
+  for (f32 distance : {0.1f, 0.5f, 2.0f}) {
+    scene.camera.position.z = 1 + distance;
+    f32 texels = 0;
+    for (u32 i = 0; i < 100; ++i) {
+      studio.draw(scene);
+      texels = studio.renderer().texels(painted);
+    }
+    auto expected = 2 / pixel_size(scene.camera, distance, side);
+    CHECK(texels > expected * 0.9f);
+    CHECK(texels < expected * 1.15f);
+  }
+  CHECK(studio.renderer().texels(unseen) == 0);
+  CHECK(studio.renderer().texels(studio.white) == 0);
+  device.destroy(*texture);
+}
+
+namespace {
+
+/// Makes balls. Version 0 has the most triangles.
+struct Balls {
+  std::atomic<u32> loads = 0;
+  /// A version that cannot be loaded.
+  u32 broken = 100;
+
+  static Result<Mesh> load(void *context, Renderer &renderer, u64 name, u32 version)
+  {
+    auto &self = *static_cast<Balls *>(context);
+    ++self.loads;
+    if (version == self.broken) {
+      return fail(Errc::io_error);
+    }
+    auto shape = ball(64u >> version, 128u >> version);
+    for (auto &vertex : shape.vertices) {
+      vertex.position = vertex.position * static_cast<f32>(name);
+    }
+    return renderer.create_mesh({.vertices = shape.vertices, .indices = shape.indices});
+  }
+
+  MeshLoader loader()
+  {
+    return {load, this};
+  }
+};
+
+/// Until nothing loads any more.
+void settle(MeshStreamer &meshes, std::span<const StreamedMesh> wanted, f32 error)
+{
+  for (u32 i = 0; i < 2000; ++i) {
+    for (auto mesh : wanted) {
+      meshes.want(mesh, error);
+    }
+    meshes.update();
+    if (i > 8 && !meshes.stats().loading) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK_MESSAGE(false, "The meshes never finished to load");
+}
+
+} // namespace
+
+TEST_CASE("meshes get finer and coarser as they are wanted")
+{
+  Studio studio;
+  ThreadPool pool(3);
+  Balls balls;
+  for (auto workers : {Workers{}, pool.workers()}) {
+    MeshStreamer meshes(studio.renderer(), balls.loader(), {.patience = 5, .workers = workers});
+    CHECK_FALSE(meshes.add({.name = 1}));
+    CHECK_FALSE(meshes.add({.name = 1, .errors = {1, 0}}));
+    auto added = meshes.add({.name = 1, .errors = {0, 0.01f, 0.05f, 0.2f}});
+    REQUIRE(added);
+    if (!added) {
+      return;
+    }
+    auto coarse = meshes.mesh(*added);
+    auto bytes = studio.renderer().memory(coarse);
+    CHECK(meshes.stats().used == bytes);
+    settle(meshes, std::span(&*added, 1), 0.02f);
+    auto middle = meshes.mesh(*added);
+    CHECK(studio.renderer().memory(middle) > bytes * 8);
+    settle(meshes, std::span(&*added, 1), 0);
+    auto fine = meshes.mesh(*added);
+    CHECK(studio.renderer().memory(fine) > bytes * 32);
+    CHECK(meshes.stats().waiting == 0);
+
+    // What is not wanted any more shows its coarsest version, which was there all the time.
+    for (u32 i = 0; i < 8; ++i) {
+      meshes.update();
+    }
+    CHECK(meshes.mesh(*added) == coarse);
+    // There is enough room, so nothing has to be loaded again.
+    auto loads = balls.loads.load();
+    settle(meshes, std::span(&*added, 1), 0);
+    CHECK(meshes.mesh(*added) == fine);
+    CHECK(balls.loads == loads);
+
+    // Scenes may go on naming a mesh for a few updates.
+    meshes.remove(*added);
+    Instance instance{fine, studio.white};
+    for (u32 i = 0; i < 4; ++i) {
+      meshes.update();
+      studio.draw({.camera = {.position = {0, 0, 4}}, .instances = std::span(&instance, 1)});
+      CHECK(studio.renderer().stats().visible == 1);
+    }
+    meshes.update();
+    CHECK(meshes.stats().used == 0);
+    CHECK(meshes.stats().meshes == 0);
+    auto again = meshes.add({.name = 2, .errors = {0, 1}});
+    REQUIRE(again);
+    CHECK(*again != *added);
+  }
+}
+
+TEST_CASE("meshes share the memory there is")
+{
+  Studio studio;
+  ThreadPool pool(3);
+  Balls balls;
+  auto one = Balls::load(&balls, studio.renderer(), 1, 0);
+  REQUIRE(one);
+  if (!one) {
+    return;
+  }
+  auto size = studio.renderer().memory(*one);
+  // Room for three of ten.
+  auto budget = size * 7 / 2;
+  MeshStreamer meshes(studio.renderer(), balls.loader(), {.budget = budget, .patience = 2, .workers = pool.workers()});
+  std::vector<StreamedMesh> names;
+  for (u32 i = 0; i < 10; ++i) {
+    auto added = meshes.add({.name = i + 1, .errors = {0, 0.01f, 0.05f, 0.2f}});
+    REQUIRE(added);
+    names.push_back(added.value_or(StreamedMesh{}));
+  }
+  auto fine = [&](StreamedMesh mesh) {
+    return studio.renderer().memory(meshes.mesh(mesh)) == size;
+  };
+  for (u32 first = 0; first < 10; first += 2) {
+    auto pair = std::span(names).subspan(first, 2);
+    settle(meshes, pair, 0);
+    CHECK(fine(pair[0]));
+    CHECK(fine(pair[1]));
+    CHECK(meshes.stats().used <= budget);
+  }
+  // All at once do not fit, and get what there is room for.
+  settle(meshes, names, 0);
+  CHECK(meshes.stats().used <= budget);
+  CHECK(meshes.stats().waiting >= 7);
+  CHECK(std::ranges::count_if(names, fine) >= 1);
+
+  // A version that cannot be loaded is not tried again, and the next one takes its place.
+  balls.broken = 0;
+  auto added = meshes.add({.name = 20, .errors = {0, 0.01f, 0.05f, 0.2f}});
+  REQUIRE(added);
+  if (!added) {
+    return;
+  }
+  settle(meshes, std::span(&*added, 1), 0);
+  auto loads = balls.loads.load();
+  settle(meshes, std::span(&*added, 1), 0);
+  CHECK(balls.loads == loads);
+  CHECK(meshes.stats().failed == 1);
+  auto bytes = studio.renderer().memory(meshes.mesh(*added));
+  CHECK(bytes > size / 5);
+  CHECK(bytes < size / 3);
+  balls.broken = 3;
+  CHECK(meshes.add({.name = 21, .errors = {0, 0.01f, 0.05f, 0.2f}}).error() == Errc::io_error);
+
+  // Going away in the middle of it all.
+  for (auto name : names) {
+    meshes.want(name, 0.01f);
+  }
+  meshes.update();
+  meshes.remove(names[0]);
 }

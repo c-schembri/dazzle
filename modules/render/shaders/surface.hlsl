@@ -303,8 +303,28 @@ float4 bounced_light(float2 uv, float3 position, float3 normal)
   return float4(sum / max(weights, 1e-5), saturate(weights * 20));
 }
 
+// Note how many texels across a texture this pixel could show.
+void measure_detail(uint material, float2 uv)
+{
+  float right = length(ddx(uv));
+  float down = length(ddy(uv));
+  // Anisotropic filtering goes by the shorter side, up to a point.
+  float step = max(min(right, down), max(right, down) / 16);
+  if (step > 0) {
+    RWStructuredBuffer<uint> detail = ResourceDescriptorHeap[frame.detail];
+    InterlockedMax(detail[material], uint(min(exp2(-frame.mip_bias) / step, 1e6)));
+  }
+}
+
+// Depth is known by now, and the measuring must not delay its test.
+[earlydepthstencil]
 Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 {
+  // One of 16 pixels in turn is enough.
+  uint2 corner = uint2(input.position.xy) & 3;
+  if (frame.detail != no_index && corner.y * 4 + corner.x == (frame.step & 15)) {
+    measure_detail(input.material, input.uv);
+  }
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Material material = materials[input.material];
   float4 color = material.color * sample_map(material.color_map, input.uv);
