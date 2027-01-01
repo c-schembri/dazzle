@@ -179,6 +179,8 @@ public:
   Result<RayPipeline> create_ray_pipeline(const RayPipelineDesc &desc);
   Result<WorkGraph> create_work_graph(const WorkGraphDesc &desc);
   void destroy(WorkGraph graph);
+  /// Bytes of video memory that it takes now.
+  u64 memory(RayMesh mesh) const;
   void destroy(RayMesh mesh);
   void destroy(RayScene scene);
   void destroy(RayPipeline pipeline);

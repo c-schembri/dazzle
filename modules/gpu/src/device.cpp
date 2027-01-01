@@ -663,14 +663,19 @@ Result<void> Device::wait_idle()
 
 std::optional<std::vector<std::byte>> Device::read(Readback readback)
 {
-  state_->collect();
-  std::scoped_lock lock(state_->retire_mutex);
-  auto found = state_->reads.find(readback.id);
-  if (found == state_->reads.end()) {
+  return state_->read(readback);
+}
+
+std::optional<std::vector<std::byte>> detail::DeviceState::read(Readback readback)
+{
+  collect();
+  std::scoped_lock lock(retire_mutex);
+  auto found = reads.find(readback.id);
+  if (found == reads.end()) {
     return std::nullopt;
   }
   auto bytes = std::move(found->second);
-  state_->reads.erase(found);
+  reads.erase(found);
   return bytes;
 }
 

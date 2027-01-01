@@ -170,12 +170,23 @@ struct PipelineObject {
   std::shared_ptr<PipelineBuild> build;
 };
 
+/// How large the meshes of one build would be without gaps, once the GPU has told.
+struct CompactSizes {
+  Readback readback;
+  std::vector<u64> values;
+};
+
 struct RayMeshObject {
   RayMeshDesc desc;
   Buffer storage;
   u64 build_scratch = 0;
   u64 update_scratch = 0;
+  /// For a build, before any compacting.
+  u64 full_size = 0;
   bool built = false;
+  /// Empty if there is nothing to gain any more.
+  std::shared_ptr<CompactSizes> sizes;
+  u32 size_index = 0;
 };
 
 struct RaySceneObject {
@@ -453,6 +464,8 @@ struct DeviceState {
   void retire(Retired object);
   /// Let go of what the GPU has finished with.
   void collect();
+  /// See Device::read().
+  std::optional<std::vector<std::byte>> read(Readback readback);
   Result<void> wait_idle();
   /// Forget temporaries that recent frames did not need.
   void trim_temporaries();

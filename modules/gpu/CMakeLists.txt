@@ -22,7 +22,7 @@ if(DAZZLE_BUILD_TESTS)
   target_include_directories(dazzle_gpu_tests PRIVATE "${DAZZLE_agility_DIR}/include")
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/test.hlsl ENTRIES MultiplyCS GatherCS AddColorCS FullVS HalfVS ShiftVS
     UniformPS ValuePS FirstPS PlacePS SecondPS SamplePS VertexVS VertexPS FullMS)
-  dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/rays.hlsl ENTRIES InlineRaysCS TraceRT)
+  dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/rays.hlsl ENTRIES InlineRaysCS InlineBoxesCS TraceRT)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/streaming.hlsl ENTRIES FeedbackPS ReadLevelsCS)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/graph.hlsl ENTRIES GraphRT MODEL 6_8)
   dazzle_deploy(dazzle_gpu_tests WARP)

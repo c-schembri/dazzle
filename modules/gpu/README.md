@@ -77,6 +77,11 @@ Any shader can then ask `RaytracingAccelerationStructure scene = ResourceDescrip
 index comes from `Device::sampled(scene)`. `create_ray_pipeline()` and `ComputePass::trace()` are for shaders per hit.
 Build a mesh once, or `update()` it when its vertices move. Build the scene whenever anything moved.
 
+For meshes that stay, set `compactable` and call `Frame::compact()` before building the scene. A few frames after the
+build it moves them into less memory. A geometry may also hold boxes for shapes that a shader finds by itself.
+With a `RayQuery`, commit such a hit only if it is nearer than `CommittedRayT()`. Some cards do not check, and then a
+farther shape wins.
+
 Rays, sparse textures, feedback and work graphs depend on the card. Look at `Device::capabilities()` first.
 
 ## Finding mistakes

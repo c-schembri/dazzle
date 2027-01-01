@@ -50,6 +50,10 @@ public:
   void build(std::span<const RayMesh> meshes, bool async = false);
   /// Follow vertices that moved, for meshes that are updatable and were built before.
   void update(std::span<const RayMesh> meshes, bool async = false);
+  /// Move meshes that are compactable into memory of just the right size. That size is known a few frames after they
+  /// were built, so call this every frame until nothing is left to do. Returns how many moved. Scenes that place those
+  /// must be built again before rays use them.
+  u32 compact(std::span<const RayMesh> meshes, bool async = false);
   /// Place built meshes in a scene, which replaces everything in it. Do this whenever something moved.
   void build(RayScene scene, std::span<const RayInstance> instances, bool async = false);
 

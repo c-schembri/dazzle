@@ -66,3 +66,53 @@ void OtherHit(inout Payload payload, BuiltInTriangleIntersectionAttributes attri
 {
   payload.value = InstanceID() + 1;
 }
+
+// Circles in the middle of boxes, for meshes of boxes. Box 0 is small and in front of box 1.
+bool in_circle(uint box, float2 place)
+{
+  return box ? length(place - float2(0.25, 0)) < 0.6 : length(place - float2(-0.5, 0)) < 0.4;
+}
+
+// The box whose circle each ray hits, plus one.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void InlineBoxesCS(uint3 id : SV_DispatchThreadID)
+{
+  RaytracingAccelerationStructure scene = ResourceDescriptorHeap[constants.scene];
+  RWStructuredBuffer<uint> target = ResourceDescriptorHeap[constants.target];
+  RayQuery<RAY_FLAG_NONE> query;
+  query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray_at(id.xy));
+  while (query.Proceed()) {
+    if (query.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
+      uint box = query.CandidatePrimitiveIndex();
+      float distance = box ? 8 : 5;
+      // Boxes come in any order, and nobody else looks which hit is nearer.
+      if (in_circle(box, query.WorldRayOrigin().xy) && distance < query.CommittedRayT()) {
+        query.CommitProceduralPrimitiveHit(distance);
+      }
+    }
+  }
+  bool hit = query.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT;
+  target[id.x + id.y * side] = hit ? query.CommittedPrimitiveIndex() + 1 : 0;
+}
+
+struct Nothing {
+  float unused;
+};
+
+[shader("intersection")]
+void FindCircle()
+{
+  uint box = PrimitiveIndex();
+  if (in_circle(box, WorldRayOrigin().xy)) {
+    Nothing nothing;
+    nothing.unused = 0;
+    ReportHit(box ? 8 : 5, 0, nothing);
+  }
+}
+
+[shader("closesthit")]
+void BoxHit(inout Payload payload, Nothing nothing)
+{
+  payload.value = PrimitiveIndex() + 1;
+}

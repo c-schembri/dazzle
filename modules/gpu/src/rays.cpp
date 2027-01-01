@@ -15,6 +15,14 @@ std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> native_geometries(const DeviceState 
   for (auto &geometry : desc.geometries) {
     D3D12_RAYTRACING_GEOMETRY_DESC native{.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES};
     native.Flags = geometry.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+    if (geometry.boxes) {
+      native.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+      native.AABBs = {
+        geometry.box_count,
+        {device.buffer(geometry.boxes).address + geometry.box_offset, geometry.box_stride}};
+      out.push_back(native);
+      continue;
+    }
     auto &triangles = native.Triangles;
     triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
     triangles.VertexCount = geometry.vertex_count;
@@ -38,6 +46,9 @@ BuildInputs mesh_inputs(const RayMeshDesc &desc, std::span<const D3D12_RAYTRACIN
                                  : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
   if (desc.updatable) {
     inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+  }
+  if (desc.compactable) {
+    inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
   }
   inputs.NumDescs = static_cast<UINT>(geometries.size());
   inputs.pGeometryDescs = geometries.data();
@@ -99,8 +110,15 @@ Result<RayMesh> Device::create_ray_mesh(const RayMeshDesc &desc)
     return fail(Errc::unsupported_feature);
   }
   bool valid = !desc.geometries.empty() && std::ranges::all_of(desc.geometries, [](const RayGeometry &geometry) {
+    if (geometry.boxes) {
+      return geometry.box_count && geometry.box_stride >= sizeof(RayBox) && geometry.box_stride % 8 == 0;
+    }
     return geometry.vertices && geometry.vertex_count && (geometry.index_size == 2 || geometry.index_size == 4);
   });
+  auto boxes = std::ranges::count_if(desc.geometries, [](const RayGeometry &geometry) {
+    return static_cast<bool>(geometry.boxes);
+  });
+  valid = valid && (boxes == 0 || static_cast<std::size_t>(boxes) == desc.geometries.size());
   if (!valid) {
     return fail(Errc::invalid_argument);
   }
@@ -115,8 +133,13 @@ Result<RayMesh> Device::create_ray_mesh(const RayMeshDesc &desc)
   if (!storage) {
     return fail(storage.error());
   }
-  return state_->ray_meshes.add(
-    {desc, *storage, sizes.ScratchDataSizeInBytes, sizes.UpdateScratchDataSizeInBytes, false});
+  return state_->ray_meshes.add({
+    .desc = desc,
+    .storage = *storage,
+    .build_scratch = sizes.ScratchDataSizeInBytes,
+    .update_scratch = sizes.UpdateScratchDataSizeInBytes,
+    .full_size = sizes.ResultDataMaxSizeInBytes,
+  });
 }
 
 Result<RayScene> Device::create_ray_scene(u32 instance_limit, std::string name)
@@ -142,6 +165,13 @@ Result<RayScene> Device::create_ray_scene(u32 instance_limit, std::string name)
   object.sampled = state_->allocate_view();
   state_->device->CreateShaderResourceView(nullptr, &view, state_->view_handle(object.sampled));
   return state_->ray_scenes.add({*storage, instance_limit, sizes.ScratchDataSizeInBytes});
+}
+
+u64 Device::memory(RayMesh mesh) const
+{
+  auto *object = state_->ray_meshes.find(mesh);
+  detail::require(object, "This ray mesh was destroyed or never existed");
+  return state_->buffer(object->storage).desc.size;
 }
 
 void Device::destroy(RayMesh mesh)
@@ -189,13 +219,25 @@ void Frame::build_meshes(std::span<const RayMesh> meshes, bool update, bool asyn
   auto &device = frame.device;
   constexpr u64 alignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
   u64 scratch_size = 0;
+  u32 compactable = 0;
   for (auto mesh : meshes) {
     auto *object = device.ray_meshes.find(mesh);
     require(object, "This ray mesh was destroyed or never existed");
     require(!update || (object->desc.updatable && object->built), "Only updatable meshes that were built can follow");
+    if (!update && device.buffer(object->storage).desc.size < object->full_size) {
+      // It was compacted, and a new build needs all of its room again.
+      auto storage = device.create_ray_buffer(object->full_size, true, object->desc.name);
+      if (!storage) {
+        frame.forget_uses();
+        return;
+      }
+      device.discard(object->storage);
+      object->storage = *storage;
+    }
+    compactable += !update && object->desc.compactable;
     frame.need(device.buffer(object->storage), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     for (auto &geometry : object->desc.geometries) {
-      for (auto buffer : {geometry.vertices, geometry.indices}) {
+      for (auto buffer : {geometry.vertices, geometry.indices, geometry.boxes}) {
         if (buffer) {
           frame.need(device.buffer(buffer), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -207,6 +249,14 @@ void Frame::build_meshes(std::span<const RayMesh> meshes, bool update, bool asyn
   if (!scratch || meshes.empty()) {
     frame.forget_uses();
     return;
+  }
+  // Without it the meshes only stay larger than they need to be.
+  auto sizes = compactable ? device.create_ray_buffer(compactable * sizeof(u64), false, "Ray mesh sizes")
+                           : Result<Buffer>(Buffer{});
+  auto shared = std::make_shared<CompactSizes>();
+  compactable = 0;
+  if (sizes && *sizes) {
+    frame.need(device.buffer(*sizes), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   frame.need(device.buffer(*scratch), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   auto &pass = frame.place(update ? "Update ray meshes" : "Build ray meshes", async ? compute_queue : graphics_queue);
@@ -225,12 +275,84 @@ void Frame::build_meshes(std::span<const RayMesh> meshes, bool update, bool asyn
     }
     address += align_up(update ? object.update_scratch : object.build_scratch, alignment);
     object.built = true;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC told{
+      .InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
+    bool tell = !update && object.desc.compactable && sizes;
+    if (tell) {
+      told.DestBuffer = device.buffer(*sizes).address + compactable * sizeof(u64);
+      object.sizes = shared;
+      object.size_index = compactable++;
+    }
     if (pass.list) {
-      pass.list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+      pass.list->BuildRaytracingAccelerationStructure(&build, tell, tell ? &told : nullptr);
     }
   }
   pass.finish();
   device.discard(*scratch);
+  if (compactable) {
+    shared->readback = read_back(*sizes);
+    device.discard(*sizes);
+  }
+}
+
+u32 Frame::compact(std::span<const RayMesh> meshes, bool async)
+{
+  using namespace detail;
+  auto &frame = *state_;
+  auto &device = frame.device;
+
+  struct Move {
+    Buffer from;
+    Buffer to;
+  };
+
+  std::vector<Move> moves;
+  for (auto mesh : meshes) {
+    auto *object = device.ray_meshes.find(mesh);
+    require(object, "This ray mesh was destroyed or never existed");
+    if (!object->sizes) {
+      continue;
+    }
+    auto &sizes = *object->sizes;
+    if (sizes.values.empty()) {
+      auto bytes = device.read(sizes.readback);
+      if (!bytes) {
+        continue;
+      }
+      sizes.values.resize(bytes->size() / sizeof(u64));
+      std::memcpy(sizes.values.data(), bytes->data(), sizes.values.size() * sizeof(u64));
+    }
+    auto size = sizes.values[object->size_index];
+    object->sizes.reset();
+    if (!size || size >= device.buffer(object->storage).desc.size) {
+      continue;
+    }
+    auto storage = device.create_ray_buffer(size, true, object->desc.name);
+    if (!storage) {
+      continue;
+    }
+    moves.push_back({object->storage, *storage});
+    object->storage = *storage;
+    frame.need(device.buffer(moves.back().from), D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    frame.need(device.buffer(moves.back().to), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
+  if (moves.empty()) {
+    return 0;
+  }
+  auto &pass = frame.place("Compact ray meshes", async ? compute_queue : graphics_queue);
+  for (auto &move : moves) {
+    if (pass.list) {
+      pass.list->CopyRaytracingAccelerationStructure(
+        device.buffer(move.to).address,
+        device.buffer(move.from).address,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+    }
+  }
+  pass.finish();
+  for (auto &move : moves) {
+    device.discard(move.from);
+  }
+  return static_cast<u32>(moves.size());
 }
 
 void Frame::build(RayScene scene, std::span<const RayInstance> instances, bool async)

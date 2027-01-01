@@ -9,6 +9,13 @@ using RayMesh = Handle<struct RayMeshTag>;
 using RayScene = Handle<struct RaySceneTag>;
 using RayPipeline = Handle<struct RayPipelineTag>;
 
+/// A box around something that an intersection shader, or a loop over a RayQuery, finds the surface of.
+struct RayBox {
+  std::array<f32, 3> low{};
+  std::array<f32, 3> high{};
+};
+
+/// Triangles, or boxes if that buffer is set. All geometries of one mesh must be of the same kind.
 struct RayGeometry {
   /// Positions are three floats at the start of each vertex.
   Buffer vertices;
@@ -20,6 +27,11 @@ struct RayGeometry {
   u32 index_count = 0;
   u32 index_size = 4;
   u64 index_offset = 0;
+  /// A RayBox every box_stride bytes, which must be a multiple of 8.
+  Buffer boxes;
+  u32 box_count = 0;
+  u32 box_stride = sizeof(RayBox);
+  u64 box_offset = 0;
   /// Rays stop here without asking an any-hit shader. Turn off for cut-out textures.
   bool opaque = true;
 };
@@ -30,6 +42,8 @@ struct RayMeshDesc {
   bool updatable = false;
   /// Build quickly instead of making rays fast. For meshes that are built every frame.
   bool fast_build = false;
+  /// Let Frame::compact() shrink it after it was built, often to half. For meshes that stay for long.
+  bool compactable = false;
   std::string name;
 };
 
