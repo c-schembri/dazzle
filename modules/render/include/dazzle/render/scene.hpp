@@ -51,6 +51,9 @@ struct MeshDesc {
   std::span<const MorphVertex> morphs;
   /// Up to 8, from fine to coarse. None means that all indices are the only level.
   std::vector<MeshLevel> levels;
+  /// Draw the triangles in this order, which shows where a blended material covers itself. Parts of the mesh are then
+  /// never left out on their own.
+  bool keep_order = false;
 };
 
 enum class Surface : u8 {

@@ -1,4 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "meshlets.hpp"
 #include "ranges.hpp"
 #include "studio.hpp"
 #include "view.hpp"
@@ -73,6 +74,145 @@ TEST_CASE("the GPU draws only what is in view")
   scene.camera.position = {0, 500, 0};
   studio.draw(scene);
   CHECK(studio.renderer().stats().visible == 0);
+}
+
+TEST_CASE("meshlets hold every triangle once, within their bounds")
+{
+  auto smooth = ball(40, 80);
+  // Triangles that share no vertices.
+  Shape loose;
+  for (auto index : smooth.indices) {
+    loose.indices.push_back(static_cast<u32>(loose.vertices.size()));
+    loose.vertices.push_back(smooth.vertices[index]);
+  }
+  auto triangles_of = [](std::span<const u32> indices) {
+    std::vector<std::array<u32, 3>> out;
+    for (std::size_t i = 0; i < indices.size(); i += 3) {
+      out.push_back({indices[i], indices[i + 1], indices[i + 2]});
+    }
+    std::ranges::sort(out);
+    return out;
+  };
+  for (auto *shape : {&smooth, &loose}) {
+    auto half = static_cast<u32>(shape->indices.size() / 6 * 3);
+    auto rest = static_cast<u32>(shape->indices.size()) - half - 30;
+    MeshLevel levels[] = {{0, half}, {half, rest}, {half + rest, 30}};
+    auto sorted = shape->indices;
+    auto meshlets = detail::build_meshlets(shape->vertices, sorted, levels);
+    REQUIRE(meshlets.levels.size() == 3);
+    CHECK(meshlets.all.size() < detail::meshlet_limit(static_cast<u32>(sorted.size())));
+    // The last level is too small.
+    CHECK(meshlets.levels[2].count == 0);
+    for (auto &level : levels) {
+      auto part = std::span(sorted).subspan(level.first_index, level.index_count);
+      auto before = std::span(shape->indices).subspan(level.first_index, level.index_count);
+      CHECK(triangles_of(part) == triangles_of(before));
+    }
+    for (u32 i = 0; i < 2; ++i) {
+      u32 outside = 0;
+      auto next = levels[i].first_index;
+      for (u32 j = 0; j < meshlets.levels[i].count; ++j) {
+        auto &meshlet = meshlets.all[meshlets.levels[i].first + j];
+        CHECK(meshlet.first_index == next);
+        CHECK(meshlet.index_count <= detail::meshlet_triangle_limit * 3);
+        next += meshlet.index_count;
+        for (auto k = meshlet.first_index; k < next; k += 3) {
+          std::array<Vec3, 3> places;
+          for (u32 corner = 0; corner < 3; ++corner) {
+            places[corner] = shape->vertices[sorted[k + corner]].position;
+            outside += length(places[corner] - meshlet.center) > meshlet.radius * 1.001f;
+          }
+          auto normal = cross(places[1] - places[0], places[2] - places[0]);
+          if (auto size = length(normal); size > 0 && meshlet.spread > 0) {
+            outside += dot(normal * (1 / size), meshlet.axis) < meshlet.spread - 1e-4f;
+          }
+        }
+      }
+      CHECK(next == levels[i].first_index + levels[i].index_count);
+      CHECK(outside == 0);
+    }
+  }
+  // Levels that share triangles cannot be sorted for both.
+  auto sorted = smooth.indices;
+  auto count = static_cast<u32>(sorted.size());
+  MeshLevel shared[] = {{0, count}, {count / 6 * 3, count / 6 * 3}};
+  CHECK(detail::build_meshlets(smooth.vertices, sorted, shared).all.empty());
+  CHECK(sorted == smooth.indices);
+}
+
+TEST_CASE("leaving out meshlets changes no picture")
+{
+  // All instances whole, by meshlet, and with room for the meshlets of only some of them.
+  std::array<std::vector<Picture>, 3> pictures;
+  std::array<u32, 3> triangles{};
+  for (u32 kind = 0; kind < 3; ++kind) {
+    auto options = Studio::plain;
+    options.meshlets = kind;
+    options.meshlet_limit = kind == 2 ? 512 : options.meshlet_limit;
+    Studio studio(options);
+    auto shape = ball(60, 120);
+    auto fine = studio.mesh({.vertices = shape.vertices, .indices = shape.indices});
+    auto thin = studio.material({.color = {0.2f, 0.6f, 0.9f, 1}, .two_sided = true});
+    auto turn = rotation(normalize({1, 2, 0.5f}), 0.9f);
+    Instance instances[] = {
+      {studio.cube, studio.white, transform({0, -3, -10}, {}, {12, 1, 12})},
+      {fine, studio.white, transform({-2, 0, -7}, turn, {1.8f, 0.5f, 1})},
+      {fine, thin, transform({2, 0, -7}, turn, {0.3f, 1.5f, 1})},
+      // A mirrored one, a large one that hides another, and one around the camera.
+      {fine, studio.white, transform({0, 2, -8}, turn, {-1, 1, 1})},
+      {fine, studio.white, transform({0, 0, -14}, {}, {4, 3, 1})},
+      {fine, thin, transform({1, 0, -20}, {}, {2, 2, 2})},
+      {fine, thin, transform({0, 0, 0}, {}, {30, 30, 30})},
+    };
+    Light lamp{.position = {0, 4, -6}, .range = 30, .intensity = 40, .shadows = true};
+    Scene scene{
+      .instances = instances,
+      .lights = std::span(&lamp, 1),
+      .sun = {.direction = normalize({0.4f, 1, 0.6f}), .intensity = 2},
+    };
+    // Every other picture has nothing left to look for, and the rest jump to another side.
+    for (u32 i = 0; i < 12; ++i) {
+      auto angle = static_cast<f32>(i / 2) * 1.0471976f;
+      Vec3 from{std::sin(angle) * 9, static_cast<f32>(i / 2 % 3) * 2 - 1.5f, -8 + std::cos(angle) * 9};
+      scene.camera = {.position = from, .rotation = look_at(from, {0, 0, -8}), .field_of_view = 1};
+      pictures[kind].push_back(studio.draw(scene));
+      triangles[kind] += studio.renderer().stats().triangles;
+    }
+  }
+  for (std::size_t i = 0; i < pictures[0].size(); ++i) {
+    CAPTURE(i);
+    for (u32 kind : {1u, 2u}) {
+      CAPTURE(kind);
+      u32 wrong = 0;
+      for (std::size_t j = 0; j < pictures[0][i].pixels.size(); ++j) {
+        wrong += pictures[0][i].pixels[j] != pictures[kind][i].pixels[j];
+      }
+      CHECK(wrong == 0);
+    }
+  }
+  CAPTURE(triangles[0]);
+  CAPTURE(triangles[1]);
+  CAPTURE(triangles[2]);
+  CHECK(triangles[1] * 5 < triangles[0] * 4);
+  CHECK(triangles[2] < triangles[0]);
+  CHECK(triangles[2] > triangles[1]);
+}
+
+TEST_CASE("a mesh that keeps its order blends as before")
+{
+  std::array<Picture, 2> pictures;
+  for (u32 meshlets : {0u, 1u}) {
+    auto options = Studio::plain;
+    options.meshlets = meshlets;
+    Studio studio(options);
+    auto shape = ball(60, 120);
+    auto glass = studio.material({.color = {0.9f, 0.3f, 0.2f, 0.5f}, .surface = Surface::blended, .two_sided = true});
+    auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices, .keep_order = true});
+    Instance instance{mesh, glass, transform({0, 0, -3}, rotation({1, 0, 0}, 0.7f))};
+    pictures[meshlets] = studio.draw({.instances = std::span(&instance, 1)});
+  }
+  CHECK(pictures[0].at(0.5f, 0.5f, 0) > pictures[0].at(0.02f, 0.02f, 0));
+  CHECK(pictures[0].pixels == pictures[1].pixels);
 }
 
 TEST_CASE("coarse levels replace fine ones far away")

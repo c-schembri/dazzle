@@ -115,6 +115,9 @@ struct Mesh {
   uint first_skin;
   uint first_morph;
   uint vertex_count;
+  uint first_meshlet[8];
+  // None for levels that are drawn whole.
+  uint meshlet_count[8];
 };
 
 struct SkinVertex {

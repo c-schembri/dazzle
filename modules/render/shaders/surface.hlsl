@@ -45,12 +45,12 @@ float3x4 blend_joints(uint joints, SkinVertex skin)
   return sum;
 }
 
-Corner SurfaceVS(uint id : SV_VertexID)
+Corner SurfaceVS(uint id : SV_VertexID, uint number : INSTANCE)
 {
   StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
   StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
   StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
-  Instance instance = instances[draw_constant];
+  Instance instance = instances[number];
   Mesh mesh = meshes[instance.mesh];
   Vertex vertex = vertices[mesh.first_vertex + id];
   if (instance.morph_weights != no_index) {

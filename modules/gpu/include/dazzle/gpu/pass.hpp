@@ -163,6 +163,9 @@ public:
   void draw_indirect(Buffer arguments, u64 offset, u32 limit, Buffer count = {}, u64 count_offset = 0);
   void draw_indexed_indirect(Buffer arguments, u64 offset, u32 limit, Buffer count = {}, u64 count_offset = 0);
   void draw_mesh_indirect(Buffer arguments, u64 offset, u32 limit, Buffer count = {}, u64 count_offset = 0);
+  /// Like draw_indexed_indirect(), but with BatchedArguments. Much faster for many small draws, because nothing but the
+  /// triangles changes between them. They find their data through an input with per_instance and first_instance.
+  void draw_indexed_batched(Buffer arguments, u64 offset, u32 limit, Buffer count = {}, u64 count_offset = 0);
   /// Shade blocks of pixels at once. The coarser of this and the image counts.
   void shading_rate(ShadingRate rate);
   /// Rates for each tile of the screen, one ShadingRate in every r8_uint texel. Declare it with Access::shading_rate.
@@ -185,6 +188,14 @@ struct DrawArguments {
 
 struct DrawIndexedArguments {
   u32 constant = 0;
+  u32 indices = 0;
+  u32 instances = 1;
+  u32 first_index = 0;
+  i32 vertex_offset = 0;
+  u32 first_instance = 0;
+};
+
+struct BatchedArguments {
   u32 indices = 0;
   u32 instances = 1;
   u32 first_index = 0;

@@ -17,6 +17,8 @@ scene, for example from a physics step, while another draws this one.
 
 - The GPU skips instances outside the view or hidden behind others, and picks a level of detail for the rest. It looks
   twice, so nothing is ever missing from a picture.
+- It also skips parts of larger meshes. `create_mesh()` sorts their triangles for that, which takes about a sixth of a
+  second for a million of them, so call it on a background thread. `MeshDesc::keep_order` prevents it.
 - The sun has four shadow maps, which cover up to `Sun::shadow_distance`.
 - Up to 1024 lights may shine at once. Those with `Light::shadows` share `RendererOptions::light_shadows` maps.
 - Blended surfaces are sorted by the centre of their instance, cast no shadow and always use the finest level.

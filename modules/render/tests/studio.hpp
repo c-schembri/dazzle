@@ -3,6 +3,7 @@
 #include "support.hpp"
 #include <dazzle/gpu/image.hpp>
 #include <dazzle/render.hpp>
+#include <cmath>
 #include <format>
 
 namespace dazzle::test {
@@ -34,6 +35,37 @@ inline Shape box()
     }
     for (u32 index : {0, 1, 2, 0, 2, 3}) {
       out.indices.push_back(first + index);
+    }
+  }
+  return out;
+}
+
+/// With a radius of 1, from the top in rings.
+inline Shape ball(u32 rings = 24, u32 sides = 48)
+{
+  Shape out;
+  for (u32 ring = 0; ring <= rings; ++ring) {
+    auto down = static_cast<f32>(ring) / static_cast<f32>(rings);
+    for (u32 i = 0; i <= sides; ++i) {
+      auto around = static_cast<f32>(i) / static_cast<f32>(sides);
+      auto angle = around * 6.2831853f;
+      auto slope = down * 3.1415927f;
+      Vec3 normal{std::sin(slope) * std::sin(angle), std::cos(slope), std::sin(slope) * std::cos(angle)};
+      out.vertices.push_back({
+        .position = normal,
+        .normal = normal,
+        .tangent = {std::cos(angle), 0, -std::sin(angle), 1},
+        .uv = {around, down},
+      });
+    }
+  }
+  for (u32 ring = 0; ring < rings; ++ring) {
+    for (u32 i = 0; i < sides; ++i) {
+      auto corner = ring * (sides + 1) + i;
+      auto below = corner + sides + 1;
+      for (auto index : {corner, below, corner + 1, corner + 1, below, below + 1}) {
+        out.indices.push_back(index);
+      }
     }
   }
   return out;

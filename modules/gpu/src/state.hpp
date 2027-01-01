@@ -331,6 +331,7 @@ struct DeviceState {
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12CommandSignature> draw_arguments;
   ComPtr<ID3D12CommandSignature> draw_indexed_arguments;
+  ComPtr<ID3D12CommandSignature> batched_arguments;
   ComPtr<ID3D12CommandSignature> mesh_arguments;
   ComPtr<ID3D12CommandSignature> dispatch_arguments;
 

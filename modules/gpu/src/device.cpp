@@ -382,15 +382,15 @@ Result<void> DeviceState::create_root()
     return result;
   }
 
-  auto signature = [&](D3D12_INDIRECT_ARGUMENT_TYPE type, u32 size, ComPtr<ID3D12CommandSignature> &out) {
-    D3D12_INDIRECT_ARGUMENT_DESC arguments[2]{};
-    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    arguments[0].Constant = {root_draw, 0, 1};
-    arguments[1].Type = type;
-    bool constant = type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-    D3D12_COMMAND_SIGNATURE_DESC command{size, constant ? 2u : 1u, constant ? arguments : arguments + 1, 0};
-    return check(device->CreateCommandSignature(&command, constant ? root.Get() : nullptr, IID_PPV_ARGS(&out)));
-  };
+  auto signature =
+    [&](D3D12_INDIRECT_ARGUMENT_TYPE type, u32 size, ComPtr<ID3D12CommandSignature> &out, bool constant = true) {
+      D3D12_INDIRECT_ARGUMENT_DESC arguments[2]{};
+      arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+      arguments[0].Constant = {root_draw, 0, 1};
+      arguments[1].Type = type;
+      D3D12_COMMAND_SIGNATURE_DESC command{size, constant ? 2u : 1u, constant ? arguments : arguments + 1, 0};
+      return check(device->CreateCommandSignature(&command, constant ? root.Get() : nullptr, IID_PPV_ARGS(&out)));
+    };
   auto draws = signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(DrawArguments), draw_arguments);
   if (!draws) {
     return draws;
@@ -408,7 +408,15 @@ Result<void> DeviceState::create_root()
       return mesh;
     }
   }
-  return signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchArguments), dispatch_arguments);
+  auto batched = signature(
+    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    sizeof(BatchedArguments),
+    batched_arguments,
+    false);
+  if (!batched) {
+    return batched;
+  }
+  return signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchArguments), dispatch_arguments, false);
 }
 
 Result<void> DeviceState::create_slots()

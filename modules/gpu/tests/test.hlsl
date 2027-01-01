@@ -63,6 +63,15 @@ float4 ShiftVS(uint id : SV_VertexID) : SV_Position
   return float4(corners[id], 0.5, 1);
 }
 
+// A column of 8 for each instance, in a colour of its own.
+void ColumnVS(uint id : SV_VertexID, uint number : INSTANCE, out float4 position : SV_Position, out float4 color : COLOR)
+{
+  float left = number / 4.0 - 1;
+  float2 corners[3] = {{left, -1}, {left + 0.25, -1}, {left + 0.125, 3}};
+  position = float4(corners[id], 0.5, 1);
+  color = float4(number * 10 / 255.0, constants.value / 255.0, 0, 1);
+}
+
 float4 UniformPS() : SV_Target
 {
   return uniforms.color;

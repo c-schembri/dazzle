@@ -66,6 +66,12 @@ struct RendererOptions {
   u32 light_shadow_size = 512;
   /// A coarser level of a mesh is used when it strays by fewer pixels than this.
   f32 level_error = 0.5f;
+  /// Leave out parts of meshes that are out of view, face away or are hidden, and not only whole instances. Meshes that
+  /// move with joints or morph targets are still drawn whole.
+  bool meshlets = true;
+  /// Meshlets, each with up to 124 triangles, that one view or shadow map looks at. Instances beyond that are drawn
+  /// whole. Memory for this grows with the scene.
+  u32 meshlet_limit = 1 << 21;
   /// Smooth edges by blending each picture with earlier ones.
   bool antialiasing = true;
   /// Does that instead, if there is one. Ignored without antialiasing.
@@ -94,8 +100,10 @@ struct RenderStats {
   u32 instances = 0;
   /// Those that the GPU found in view of the camera, and not hidden behind others.
   u32 visible = 0;
-  /// Draws into all shadow maps.
+  /// Instances drawn into all shadow maps together.
   u32 shadow_draws = 0;
+  /// Triangles drawn for the camera.
+  u32 triangles = 0;
 };
 
 /// Draws scenes of physically based materials. The GPU picks the instances and levels of detail to draw.

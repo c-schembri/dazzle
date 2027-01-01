@@ -466,6 +466,63 @@ TEST_CASE("indirect draws bring one constant and keep the others")
   }
 }
 
+TEST_CASE("batched draws find their instance through an input")
+{
+  TestDevice device;
+  auto pipeline = device->create_pipeline(
+    GraphicsPipelineDesc{
+      .vertex = TestDevice::shader("ColumnVS"),
+      .pixel = TestDevice::shader("VertexPS"),
+      .inputs = {{.semantic = "INSTANCE", .format = Format::r32_uint, .per_instance = true}},
+      .colors = {{Format::rgba8_unorm}},
+      .cull = Cull::none,
+    });
+  BatchedArguments draws[] = {
+    {.indices = 3, .first_instance = 1},
+    {.indices = 3, .first_index = 3, .first_instance = 4},
+    {.indices = 3, .instances = 2, .first_instance = 6},
+    {.indices = 3, .first_instance = 0},
+  };
+  // The second draw starts later.
+  u32 order[] = {0, 1, 2, 2, 0, 1};
+  u32 numbers[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  u32 counts[] = {9, 3};
+  auto arguments = device->create_buffer(std::span<const BatchedArguments>(draws), "Draws");
+  auto indices = device->create_buffer(std::span<const u32>(order), "Indices", false);
+  auto instances = device->create_buffer(std::span<const u32>(numbers), "Numbers", false);
+  auto count = device->create_buffer(std::span<const u32>(counts), "Counts");
+  REQUIRE(pipeline);
+  REQUIRE(arguments);
+  REQUIRE(indices);
+  REQUIRE(instances);
+  REQUIRE(count);
+  if (!pipeline) {
+    return;
+  }
+  auto target = device.target(8, 1);
+  Readback readback;
+  device.frame([&](Frame &frame) {
+    {
+      auto pass = frame.render({
+        .name = "Columns",
+        .colors = {{.texture = target}},
+        .uses = {{*arguments, Access::indirect}, {*count, Access::indirect}},
+      });
+      pass.bind(*pipeline);
+      pass.constants(std::array<u32, 3>{0, 0, 200});
+      pass.indices(*indices);
+      pass.vertices(0, *instances, sizeof(u32));
+      pass.draw_indexed_batched(*arguments, 0, 4, *count, sizeof(u32));
+    }
+    readback = frame.read_back(target);
+  });
+  std::vector<u32> expected(8, 0);
+  for (u32 i : {1u, 4u, 6u, 7u}) {
+    expected[i] = rgba(i * 10, 200, 0);
+  }
+  CHECK(device.read<u32>(readback) == expected);
+}
+
 TEST_CASE("mesh shaders draw without vertices")
 {
   TestDevice device;

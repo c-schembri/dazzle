@@ -95,6 +95,7 @@ struct CullView {
   u32 pyramid;
   u32 hidden;
   Matrix pyramid_view;
+  Vec4 eye;
   Vec2 pyramid_projection;
   Vec2 pyramid_size;
   f32 pyramid_near;
@@ -102,6 +103,39 @@ struct CullView {
 
 // Matrices begin at a multiple of 16 bytes in HLSL.
 static_assert(offsetof(CullView, pyramid_view) % 16 == 0);
+
+struct CullConstants {
+  u32 count;
+  u32 arguments;
+  u32 counts;
+  u32 view;
+  u32 first_argument;
+  u32 first_two_sided;
+  u32 meshlets;
+  u32 jobs;
+  u32 first_job;
+  u32 job_limit;
+  u32 dispatches;
+};
+
+struct DrawCounts {
+  u32 one_sided;
+  u32 two_sided;
+  u32 instances;
+  u32 triangles;
+  u32 jobs;
+  std::array<u32, 3> unused;
+};
+
+/// Meshlets of an instance that the GPU looks at together.
+struct MeshletJob {
+  u32 instance;
+  u32 first;
+  std::array<u32, 2> mask;
+};
+
+/// At most this many draws come from a job: run_limit in cull.hlsl.
+constexpr u32 job_draws = 5;
 
 struct GpuInstance {
   Transform transform;
@@ -125,6 +159,8 @@ struct GpuMesh {
   u32 first_skin = 0;
   u32 first_morph = 0;
   u32 vertex_count = 0;
+  std::array<u32, level_limit> first_meshlet{};
+  std::array<u32, level_limit> meshlet_count{};
 };
 
 constexpr u32 cutout_flag = 1;

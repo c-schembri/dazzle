@@ -261,6 +261,13 @@ void RenderPass::draw_indexed_indirect(Buffer arguments, u64 offset, u32 limit, 
   execute_indirect(*state_, signature, arguments, offset, limit, count, count_offset);
 }
 
+void RenderPass::draw_indexed_batched(Buffer arguments, u64 offset, u32 limit, Buffer count, u64 count_offset)
+{
+  (void)list_of(state_);
+  auto *signature = state_->frame->device.batched_arguments.Get();
+  execute_indirect(*state_, signature, arguments, offset, limit, count, count_offset);
+}
+
 void RenderPass::draw_mesh_indirect(Buffer arguments, u64 offset, u32 limit, Buffer count, u64 count_offset)
 {
   (void)list_of(state_);

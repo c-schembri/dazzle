@@ -1,5 +1,6 @@
 #include "bounds.hpp"
 #include "environment.hpp"
+#include "meshlets.hpp"
 #include "ranges.hpp"
 #include "view.hpp"
 #include <dazzle/core/detail/pool.hpp>
@@ -7,6 +8,7 @@
 #include <AntialiasCS.h>
 #include <ClustersCS.h>
 #include <CullCS.h>
+#include <MeshletsCS.h>
 #include <CutoutPS.h>
 #include <ExposureCS.h>
 #include <GrowCS.h>
@@ -34,6 +36,7 @@
 #include <SpreadCS.h>
 #include <algorithm>
 #include <bit>
+#include <numeric>
 
 namespace dazzle {
 
@@ -59,6 +62,10 @@ struct MeshObject {
   u32 indices = 0;
   u32 skins = 0;
   u32 morph_vertices = 0;
+  u32 first_meshlet = 0;
+  u32 meshlets = 0;
+  /// What the level with the most of them needs.
+  u32 jobs = 0;
   MeshBounds bounds;
   /// Empty without ray-traced light.
   RayMesh rays;
@@ -84,6 +91,7 @@ struct OldMesh {
 
 struct Pipelines {
   Pipeline cull;
+  Pipeline meshlets;
   Pipeline pyramid;
   Pipeline clusters;
   Pipeline occlusion;
@@ -194,8 +202,16 @@ struct Renderer::Impl {
   Buffer indices;
   Buffer skins;
   Buffer morphs;
+  Buffer meshlets;
+  /// 0, 1, 2 and so on, from which each draw reads its instance.
+  Buffer numbers;
+  u32 number_limit = 0;
   Buffer arguments;
   u32 argument_limit = 0;
+  /// Meshlets to look at, and for each view how often to dispatch.
+  Buffer jobs;
+  u32 job_limit = 0;
+  Buffer dispatches;
   Buffer counts;
   Buffer clusters;
   Texture shadow_map;
@@ -240,6 +256,7 @@ struct Renderer::Impl {
   Ranges index_ranges;
   Ranges skin_ranges;
   Ranges morph_ranges;
+  Ranges meshlet_ranges;
   Pool<MeshObject, MeshTag> meshes;
   Pool<MaterialObject, MaterialTag> materials;
   Pool<EnvironmentObject, EnvironmentTag> environments;
@@ -259,7 +276,8 @@ struct Renderer::Impl {
 
   Impl(Device &device, const RendererOptions &options)
       : device(device), options(options), vertex_ranges(options.vertex_limit), index_ranges(options.index_limit),
-        skin_ranges(options.skin_limit), morph_ranges(options.morph_limit)
+        skin_ranges(options.skin_limit), morph_ranges(options.morph_limit),
+        meshlet_ranges(detail::meshlet_limit(options.index_limit))
   {
   }
 
@@ -273,7 +291,8 @@ struct Renderer::Impl {
     return sun_views + options.light_shadows + 1;
   }
 
-  Result<void> reserve_arguments(u32 count, u32 views);
+  Result<void> reserve_numbers(u32 instances);
+  Result<void> reserve_arguments(u32 instances, u32 draws, u32 looks);
   void build_pyramid(Frame &frame, Texture depth);
   Result<void> remember_size(u32 next_width, u32 next_height);
   void effect(
@@ -316,7 +335,20 @@ struct Renderer::Impl {
 
 Renderer::Impl::~Impl()
 {
-  for (auto buffer : {vertices, indices, skins, morphs, arguments, counts, clusters, histogram, exposure, hidden}) {
+  for (auto buffer :
+    {vertices,
+      indices,
+      skins,
+      morphs,
+      meshlets,
+      arguments,
+      jobs,
+      dispatches,
+      counts,
+      clusters,
+      histogram,
+      exposure,
+      hidden}) {
     device.destroy(buffer);
   }
   device.destroy(shadow_map);
@@ -342,6 +374,7 @@ Renderer::Impl::~Impl()
   auto &p = pipelines;
   for (auto pipeline :
     {p.cull,
+      p.meshlets,
       p.pyramid,
       p.occlusion,
       p.smooth,
@@ -383,6 +416,7 @@ Result<void> Renderer::Impl::make_pipelines()
     return made.value_or(Pipeline{});
   };
   pipelines.cull = keep(device.create_pipeline(ComputePipelineDesc{embedded(CullCS), "Cull"}));
+  pipelines.meshlets = keep(device.create_pipeline(ComputePipelineDesc{embedded(MeshletsCS), "Meshlets"}));
   pipelines.pyramid = keep(device.create_pipeline(ComputePipelineDesc{embedded(PyramidCS), "Depth pyramid"}));
   pipelines.clusters = keep(device.create_pipeline(ComputePipelineDesc{embedded(ClustersCS), "Light clusters"}));
   if (traces()) {
@@ -429,7 +463,11 @@ Result<void> Renderer::Impl::make_pipelines()
   pipelines.cloud_noise = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudNoiseCS), "Cloud noise"}));
   pipelines.clouds = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudsCS), "Clouds"}));
   for (u32 both : {0u, 1u}) {
-    GraphicsPipelineDesc depth{.vertex = embedded(SurfaceVS), .depth = depth_format};
+    GraphicsPipelineDesc depth{
+      .vertex = embedded(SurfaceVS),
+      .inputs = {{.semantic = "INSTANCE", .format = Format::r32_uint, .per_instance = true}},
+      .depth = depth_format,
+    };
     depth.cull = both ? Cull::none : Cull::back;
     auto surface = depth;
     if (both) {
@@ -481,8 +519,25 @@ Result<void> Renderer::Impl::open()
     .stride = sizeof(MorphVertex),
     .name = "Morphs",
   }));
-  counts = keep(
-    device.create_buffer({.size = u64{view_limit()} * 8, .stride = 4, .storage = true, .name = "Draw counts"}));
+  if (options.meshlets) {
+    meshlets = keep(device.create_buffer({
+      .size = u64{detail::meshlet_limit(options.index_limit)} * sizeof(GpuMeshlet),
+      .stride = sizeof(GpuMeshlet),
+      .name = "Meshlets",
+    }));
+  }
+  dispatches = keep(device.create_buffer({
+    .size = u64{view_limit()} * sizeof(DispatchArguments),
+    .stride = sizeof(DispatchArguments),
+    .storage = true,
+    .name = "Meshlet dispatches",
+  }));
+  counts = keep(device.create_buffer({
+    .size = u64{view_limit()} * sizeof(DrawCounts),
+    .stride = sizeof(DrawCounts),
+    .storage = true,
+    .name = "Draw counts",
+  }));
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
   clusters = keep(device.create_buffer(
     {.size = cluster_count * cluster_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
@@ -513,7 +568,24 @@ Result<void> Renderer::Impl::open()
   return result;
 }
 
-Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 views)
+Result<void> Renderer::Impl::reserve_numbers(u32 instances)
+{
+  if (numbers && instances <= number_limit) {
+    return {};
+  }
+  std::vector<u32> all_numbers(std::max({instances, number_limit * 2, 1024u}));
+  std::iota(all_numbers.begin(), all_numbers.end(), 0u);
+  auto made = device.create_buffer(std::span<const u32>(all_numbers), "Instance numbers");
+  if (!made) {
+    return fail(made.error());
+  }
+  device.destroy(numbers);
+  numbers = *made;
+  number_limit = static_cast<u32>(all_numbers.size());
+  return {};
+}
+
+Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 draws, u32 looks)
 {
   if (instances > hidden_limit) {
     auto limit = std::max({instances, hidden_limit * 2, 1024u});
@@ -525,14 +597,28 @@ Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 views)
     hidden = *made;
     hidden_limit = limit;
   }
-  auto count = instances * views;
-  if (count <= argument_limit) {
+  if (looks > job_limit) {
+    auto limit = std::max({looks, job_limit * 2, 256u});
+    auto made = device.create_buffer({
+      .size = u64{limit} * sizeof(MeshletJob),
+      .stride = sizeof(MeshletJob),
+      .storage = true,
+      .name = "Meshlet jobs",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    device.destroy(jobs);
+    jobs = *made;
+    job_limit = limit;
+  }
+  if (draws <= argument_limit) {
     return {};
   }
-  auto limit = std::max({count, argument_limit * 2, 1024u});
+  auto limit = std::max({draws, argument_limit * 2, 1024u});
   auto made = device.create_buffer({
-    .size = u64{limit} * sizeof(DrawIndexedArguments),
-    .stride = sizeof(DrawIndexedArguments),
+    .size = u64{limit} * sizeof(BatchedArguments),
+    .stride = sizeof(BatchedArguments),
     .storage = true,
     .name = "Draws",
   });
@@ -960,7 +1046,8 @@ bool Renderer::Impl::take_room(MeshObject &mesh)
   bool complete = take(vertex_ranges, mesh.vertices, found.gpu.first_vertex, found.vertices) &&
     take(index_ranges, mesh.indices, found.first_index, found.indices) &&
     take(skin_ranges, mesh.skins, found.gpu.first_skin, found.skins) &&
-    take(morph_ranges, mesh.morph_vertices, found.gpu.first_morph, found.morph_vertices);
+    take(morph_ranges, mesh.morph_vertices, found.gpu.first_morph, found.morph_vertices) &&
+    take(meshlet_ranges, mesh.meshlets, found.first_meshlet, found.meshlets);
   if (!complete) {
     give_back(found);
     return false;
@@ -969,6 +1056,7 @@ bool Renderer::Impl::take_room(MeshObject &mesh)
   mesh.first_index = found.first_index;
   mesh.gpu.first_skin = found.gpu.first_skin;
   mesh.gpu.first_morph = found.gpu.first_morph;
+  mesh.first_meshlet = found.first_meshlet;
   return true;
 }
 
@@ -983,6 +1071,7 @@ void Renderer::Impl::give_back(const MeshObject &mesh)
   give(index_ranges, mesh.first_index, mesh.indices);
   give(skin_ranges, mesh.gpu.first_skin, mesh.skins);
   give(morph_ranges, mesh.gpu.first_morph, mesh.morph_vertices);
+  give(meshlet_ranges, mesh.first_meshlet, mesh.meshlets);
 }
 
 void Renderer::Impl::collect_meshes()
@@ -1004,14 +1093,17 @@ void Renderer::Impl::read_counts()
     if (!bytes) {
       return false;
     }
-    std::vector<u32> values(bytes->size() / sizeof(u32));
-    std::memcpy(values.data(), bytes->data(), values.size() * sizeof(u32));
-    auto in_view = [&](u32 view) {
-      return values[view * 2] + values[view * 2 + 1];
+    std::vector<DrawCounts> views(bytes->size() / sizeof(DrawCounts));
+    std::memcpy(views.data(), bytes->data(), views.size() * sizeof(DrawCounts));
+    auto &first = views[0];
+    auto &second = views[entry.last_view];
+    stats = {
+      .instances = entry.instances,
+      .visible = first.instances + second.instances,
+      .triangles = first.triangles + second.triangles,
     };
-    stats = {.instances = entry.instances, .visible = in_view(0) + in_view(entry.last_view)};
     for (u32 i = 1; i < entry.last_view; ++i) {
-      stats.shadow_draws += in_view(i);
+      stats.shadow_draws += views[i].instances;
     }
     return true;
   });
@@ -1053,15 +1145,16 @@ void Renderer::Impl::draw_instances(
   pass.uniforms(1, frame_data);
   pass.constants(view);
   pass.indices(indices);
-  constexpr u64 stride = sizeof(DrawIndexedArguments);
+  pass.vertices(0, numbers, sizeof(u32));
+  constexpr u64 stride = sizeof(BatchedArguments);
   auto first = buckets.first * stride;
-  auto count = list * 2 * u64{sizeof(u32)};
+  auto count = list * u64{sizeof(DrawCounts)};
   if (buckets.one_sided && pass.bind(kinds[0])) {
-    pass.draw_indexed_indirect(arguments, first, buckets.one_sided, counts, count);
+    pass.draw_indexed_batched(arguments, first, buckets.one_sided, counts, count);
   }
   if (buckets.two_sided && pass.bind(kinds[1])) {
     first += buckets.one_sided * stride;
-    pass.draw_indexed_indirect(arguments, first, buckets.two_sided, counts, count + sizeof(u32));
+    pass.draw_indexed_batched(arguments, first, buckets.two_sided, counts, count + sizeof(u32));
   }
 }
 
@@ -1114,6 +1207,15 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   mesh.skins = static_cast<u32>(desc.skin.size());
   mesh.morph_vertices = static_cast<u32>(desc.morphs.size());
   mesh.bounds = mesh_bounds(desc);
+  auto indices = desc.indices;
+  std::vector<u32> sorted;
+  Meshlets meshlets;
+  if (impl.options.meshlets && !desc.keep_order) {
+    sorted.assign(indices.begin(), indices.end());
+    meshlets = build_meshlets(desc.vertices, sorted, levels);
+    indices = sorted;
+    mesh.meshlets = static_cast<u32>(meshlets.all.size());
+  }
   {
     std::scoped_lock lock(impl.mutex);
     if (!impl.take_room(mesh)) {
@@ -1126,6 +1228,14 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
     mesh.gpu.first_index[i] = mesh.first_index + levels[i].first_index;
     mesh.gpu.index_count[i] = levels[i].index_count;
     mesh.gpu.error[i] = levels[i].error;
+    if (mesh.meshlets) {
+      mesh.gpu.first_meshlet[i] = mesh.first_meshlet + meshlets.levels[i].first;
+      mesh.gpu.meshlet_count[i] = meshlets.levels[i].count;
+      mesh.jobs = std::max(mesh.jobs, (meshlets.levels[i].count + meshlet_group - 1) / meshlet_group);
+    }
+  }
+  for (auto &meshlet : meshlets.all) {
+    meshlet.first_index += mesh.first_index;
   }
   Result<void> filled;
   auto fill = [&](Buffer buffer, auto elements, u32 first) {
@@ -1135,9 +1245,12 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
     }
   };
   fill(impl.vertices, desc.vertices, mesh.gpu.first_vertex);
-  fill(impl.indices, desc.indices, mesh.first_index);
+  fill(impl.indices, indices, mesh.first_index);
   fill(impl.skins, desc.skin, mesh.gpu.first_skin);
   fill(impl.morphs, desc.morphs, mesh.gpu.first_morph);
+  if (mesh.meshlets) {
+    fill(impl.meshlets, std::span<const GpuMeshlet>(meshlets.all), mesh.first_meshlet);
+  }
   if (filled && impl.uses_rays()) {
     auto rays = impl.device.create_ray_mesh({
       .geometries = {{
@@ -1319,6 +1432,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   std::vector<RayInstance> rays;
   instances.reserve(scene.instances.size());
   u32 two_sided = 0;
+  /// Jobs for all meshlets of what shows one side, and of what shows both.
+  std::array<u64, 2> looks{};
   for (auto &instance : scene.instances) {
     auto *mesh = impl.meshes.find(instance.mesh);
     bool exists = mesh && impl.materials.find(instance.material) && instance.mesh.index < meshes.size() &&
@@ -1366,7 +1481,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
           .id = static_cast<u32>(instances.size()),
           .two_sided = true});
     }
-    two_sided += materials[out.material].flags != 0;
+    bool both = materials[out.material].flags != 0;
+    two_sided += both;
+    if (!posed && !out.morph_count) {
+      looks[both] += mesh->jobs;
+    }
     instances.push_back(out);
   }
   auto count = static_cast<u32>(instances.size());
@@ -1379,6 +1498,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
 
   std::vector<GpuLight> lights;
   std::vector<CameraView> light_views;
+  std::vector<Vec4> light_eyes;
   for (auto &light : scene.lights) {
     bool spot = light.outer_angle > 0;
     auto outer = std::cos(light.outer_angle);
@@ -1386,6 +1506,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     bool shadowed = light.shadows && count && first_view + (spot ? 1 : 6) <= impl.options.light_shadows;
     if (shadowed) {
       add_light_views(light, impl.options.light_shadow_size, light_views);
+      light_eyes.resize(light_views.size(), {light.position.x, light.position.y, light.position.z, 1});
     }
     lights.push_back({
       .position = light.position,
@@ -1487,7 +1608,26 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     return dot(emitter.position - scene.camera.position, ahead);
   });
   auto last_view = sun_views + static_cast<u32>(light_views.size());
-  if (auto reserved = impl.reserve_arguments(count, last_view + 1); !reserved) {
+  // The second look takes up what is left of each job of the first one, and may add as many of its own.
+  auto job_limit = static_cast<u32>(std::min<u64>(looks[0] + looks[1], impl.options.meshlet_limit / meshlet_group));
+  auto view_draws = [&](u32 whole, u64 needed, u32 room) {
+    return whole + static_cast<u32>(std::min<u64>(needed, room)) * job_draws;
+  };
+  auto one_view = view_draws(count - two_sided, looks[0], job_limit) + view_draws(two_sided, looks[1], job_limit);
+  auto buckets = [&](u32 view) {
+    auto room = view == last_view ? job_limit * 2 : job_limit;
+    return Buckets{
+      view * one_view,
+      view_draws(count - two_sided, looks[0], room),
+      view_draws(two_sided, looks[1], room),
+    };
+  };
+  auto final_bucket = buckets(last_view);
+  auto draw_limit = final_bucket.first + final_bucket.one_sided + final_bucket.two_sided;
+  if (auto reserved = impl.reserve_numbers(static_cast<u32>(instances.size())); !reserved) {
+    return reserved;
+  }
+  if (auto reserved = impl.reserve_arguments(count, draw_limit, job_limit * (last_view + 1)); !reserved) {
     return reserved;
   }
 
@@ -1645,65 +1785,100 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
   auto frame_data = frame.uniforms(data);
 
-  auto buckets = [&](u32 view) {
-    return Buckets{view * count, count - two_sided, two_sided};
+  // The jobs of one view may become draws of another.
+  auto constants_for = [&](u32 view, u32 job_view, bool writes) {
+    auto places = buckets(view);
+    return CullConstants{
+      .count = count,
+      .arguments = device.storage(impl.arguments),
+      .counts = device.storage(impl.counts),
+      .view = view,
+      .first_argument = places.first,
+      .first_two_sided = places.one_sided,
+      .meshlets = job_limit ? device.sampled(impl.meshlets) : no_index,
+      .jobs = job_limit ? device.storage(impl.jobs) : no_index,
+      .first_job = job_view * job_limit,
+      .job_limit = job_limit,
+      .dispatches = writes ? device.storage(impl.dispatches) : no_index,
+    };
   };
-  auto cull = [&](ComputePass &pass, u32 view, CullView settings) {
+  auto set = [&](ComputePass &pass, CullView settings) {
     settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
     settings.pyramid_size = {static_cast<f32>(impl.pyramid_desc.width), static_cast<f32>(impl.pyramid_desc.height)};
-    struct {
-      u32 count;
-      u32 arguments;
-      u32 counts;
-      u32 first_argument;
-      u32 first_two_sided;
-      u32 view;
-    } constants{
-      count,
-      device.storage(impl.arguments),
-      device.storage(impl.counts),
-      view * count,
-      count - two_sided,
-      view,
-    };
     pass.uniforms(2, settings);
-    pass.constants(constants);
+  };
+  auto cull = [&](ComputePass &pass, u32 view, const CullView &settings) {
+    set(pass, settings);
+    pass.constants(constants_for(view, view, true));
     pass.dispatch((count + 63) / 64);
   };
+  auto divide = [&](ComputePass &pass, u32 view, u32 job_view, const CullView &settings) {
+    set(pass, settings);
+    pass.constants(constants_for(view, job_view, false));
+    pass.dispatch_indirect(impl.dispatches, job_view * sizeof(DispatchArguments));
+  };
+  auto eye = scene.camera.position;
   if (count) {
     {
-      auto pass = frame.copy({.name = "Reset draws", .uses = {{impl.counts, Access::copy_destination}}});
-      std::vector<std::byte> zero(u64{impl.view_limit()} * 8);
-      pass.write(impl.counts, zero);
+      auto pass = frame.copy({
+        .name = "Reset draws",
+        .uses = {{impl.counts, Access::copy_destination}, {impl.dispatches, Access::copy_destination}},
+      });
+      std::vector<DrawCounts> no_draws(impl.view_limit());
+      std::vector<DispatchArguments> no_dispatches(impl.view_limit());
+      pass.write(impl.counts, std::as_bytes(std::span(no_draws)));
+      pass.write(impl.dispatches, std::as_bytes(std::span(no_dispatches)));
     }
-    std::vector<Use> uses{
-      {impl.arguments, Access::storage},
-      {impl.counts, Access::storage},
-      {impl.hidden, Access::storage},
+    std::vector<CullView> views{{
+      .planes = camera.planes,
+      .mode = 1,
+      .pyramid = continues ? device.sampled(impl.pyramid) : no_index,
+      .hidden = device.storage(impl.hidden),
+      .pyramid_view = impl.last_camera.view,
+      .eye = {eye.x, eye.y, eye.z, 1},
+      .pyramid_projection = impl.last_camera.projection,
+      .pyramid_near = impl.last_near,
+    }};
+    auto sun = normalize(scene.sun.direction);
+    for (auto &cascade : cascades) {
+      views.push_back({.planes = cascade.planes, .eye = {sun.x, sun.y, sun.z, 0}});
+    }
+    for (std::size_t i = 0; i < light_views.size(); ++i) {
+      views.push_back({.planes = light_views[i].planes, .eye = light_eyes[i]});
+    }
+    auto for_each_view = [&](auto &&look) {
+      for (u32 i = 0; i < views.size(); ++i) {
+        if (shadows || i == 0 || i >= sun_views) {
+          look(i, views[i]);
+        }
+      }
     };
+    std::vector<Use> uses{{impl.arguments, Access::storage}, {impl.counts, Access::storage}};
     if (continues) {
       uses.emplace_back(impl.pyramid, Access::sampled);
     }
-    auto pass = frame.compute({.name = "Cull", .uses = uses});
-    pass.bind(impl.pipelines.cull);
-    pass.uniforms(1, frame_data);
-    cull(
-      pass,
-      0,
-      {
-        .planes = camera.planes,
-        .mode = 1,
-        .pyramid = continues ? device.sampled(impl.pyramid) : no_index,
-        .hidden = device.storage(impl.hidden),
-        .pyramid_view = impl.last_camera.view,
-        .pyramid_projection = impl.last_camera.projection,
-        .pyramid_near = impl.last_near,
-      });
-    for (u32 i = 0; shadows && i < cascade_count; ++i) {
-      cull(pass, i + 1, {.planes = cascades[i].planes});
+    if (job_limit) {
+      uses.emplace_back(impl.jobs, Access::storage);
     }
-    for (u32 i = 0; i < light_views.size(); ++i) {
-      cull(pass, sun_views + i, {.planes = light_views[i].planes});
+    auto cull_uses = uses;
+    cull_uses.emplace_back(impl.hidden, Access::storage);
+    cull_uses.emplace_back(impl.dispatches, Access::storage);
+    {
+      auto pass = frame.compute({.name = "Cull", .uses = cull_uses});
+      pass.bind(impl.pipelines.cull);
+      pass.uniforms(1, frame_data);
+      for_each_view([&](u32 view, const CullView &settings) {
+        cull(pass, view, settings);
+      });
+    }
+    if (job_limit) {
+      uses.emplace_back(impl.dispatches, Access::indirect);
+      auto pass = frame.compute({.name = "Cull meshlets", .uses = uses});
+      pass.bind(impl.pipelines.meshlets);
+      pass.uniforms(1, frame_data);
+      for_each_view([&](u32 view, const CullView &settings) {
+        divide(pass, view, view, settings);
+      });
     }
   }
   if (!lights.empty() || !decals.empty()) {
@@ -1755,31 +1930,40 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   if (count) {
     // What was hidden in the last picture may have come into view since, so this looks again.
     impl.build_pyramid(frame, *depth);
+    CullView again{
+      .planes = camera.planes,
+      .mode = 2,
+      .pyramid = device.sampled(impl.pyramid),
+      .hidden = device.sampled(impl.hidden),
+      .pyramid_view = camera.view,
+      .eye = {eye.x, eye.y, eye.z, 1},
+      .pyramid_projection = camera.projection,
+      .pyramid_near = scene.camera.near_distance,
+    };
+    std::vector<Use> uses{
+      {impl.arguments, Access::storage},
+      {impl.counts, Access::storage},
+      {impl.pyramid, Access::sampled},
+    };
+    if (job_limit) {
+      uses.emplace_back(impl.jobs, Access::storage);
+    }
+    auto cull_uses = uses;
+    cull_uses.emplace_back(impl.hidden, Access::sampled);
+    cull_uses.emplace_back(impl.dispatches, Access::storage);
     {
-      auto pass = frame.compute({
-        .name = "Cull again",
-        .uses =
-          {
-            {impl.arguments, Access::storage},
-            {impl.counts, Access::storage},
-            {impl.hidden, Access::sampled},
-            {impl.pyramid, Access::sampled},
-          },
-      });
+      auto pass = frame.compute({.name = "Cull again", .uses = cull_uses});
       pass.bind(impl.pipelines.cull);
       pass.uniforms(1, frame_data);
-      cull(
-        pass,
-        last_view,
-        {
-          .planes = camera.planes,
-          .mode = 2,
-          .pyramid = device.sampled(impl.pyramid),
-          .hidden = device.sampled(impl.hidden),
-          .pyramid_view = camera.view,
-          .pyramid_projection = camera.projection,
-          .pyramid_near = scene.camera.near_distance,
-        });
+      cull(pass, last_view, again);
+    }
+    if (job_limit) {
+      uses.emplace_back(impl.dispatches, Access::indirect);
+      auto pass = frame.compute({.name = "Cull meshlets again", .uses = uses});
+      pass.bind(impl.pipelines.meshlets);
+      pass.uniforms(1, frame_data);
+      divide(pass, last_view, 0, again);
+      divide(pass, last_view, last_view, again);
     }
     auto pass = frame.render({
       .name = "Depth again",
@@ -1869,12 +2053,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     }
     pass.constants(0u);
     pass.indices(impl.indices);
+    pass.vertices(0, impl.numbers, sizeof(u32));
     for (u32 i = count; i < instances.size(); ++i) {
       auto &mesh = meshes[instances[i].mesh];
       bool both = materials[instances[i].material].flags & two_sided_flag;
       if (pass.bind(both ? impl.pipelines.blended_two_sided : impl.pipelines.blended)) {
-        pass.draw_constant(i);
-        pass.draw_indexed(mesh.index_count[0], 1, mesh.first_index[0]);
+        pass.draw_indexed(mesh.index_count[0], 1, mesh.first_index[0], 0, i);
       }
     }
     if (!particles.empty() && pass.bind(impl.pipelines.particles)) {

@@ -7,38 +7,6 @@ using namespace dazzle::test;
 
 namespace {
 
-Shape ball()
-{
-  constexpr u32 rings = 24;
-  constexpr u32 sides = 48;
-  Shape out;
-  for (u32 ring = 0; ring <= rings; ++ring) {
-    auto down = static_cast<f32>(ring) / rings;
-    for (u32 i = 0; i <= sides; ++i) {
-      auto around = static_cast<f32>(i) / sides;
-      auto angle = around * 6.2831853f;
-      auto slope = down * 3.1415927f;
-      Vec3 normal{std::sin(slope) * std::sin(angle), std::cos(slope), std::sin(slope) * std::cos(angle)};
-      out.vertices.push_back({
-        .position = normal,
-        .normal = normal,
-        .tangent = {std::cos(angle), 0, -std::sin(angle), 1},
-        .uv = {around, down},
-      });
-    }
-  }
-  for (u32 ring = 0; ring < rings; ++ring) {
-    for (u32 i = 0; i < sides; ++i) {
-      auto corner = ring * (sides + 1) + i;
-      auto below = corner + sides + 1;
-      for (auto index : {corner, below, corner + 1, corner + 1, below, below + 1}) {
-        out.indices.push_back(index);
-      }
-    }
-  }
-  return out;
-}
-
 /// Compare with a stored picture, which came from software rendering. With DAZZLE_UPDATE_PICTURES set, store this one.
 void compare(const Picture &picture, const char *name)
 {
