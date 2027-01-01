@@ -60,6 +60,8 @@ struct RayInstance {
   u32 hit_group = 0;
   /// Rays also hit the back of triangles.
   bool two_sided = false;
+  /// Ask shaders about every hit, even where the geometry is opaque. For one mesh with and without cut-out textures.
+  bool ask_shaders = false;
 };
 
 /// What happens when a ray hits something. Names are functions in the library, and may be empty.

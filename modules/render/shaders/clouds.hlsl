@@ -12,6 +12,9 @@ struct Constants {
   float cover;
   float density;
   float scale;
+  // The middle and half the side of the square that shadows are drawn for.
+  float2 center;
+  float reach;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
@@ -175,4 +178,19 @@ void CloudsCS(uint3 id : SV_DispatchThreadID)
     }
   }
   target[id.xy] = now;
+}
+
+// The part of the sun that gets through the whole layer, for places on its lower side.
+[numthreads(8, 8, 1)]
+void CloudShadowCS(uint3 id : SV_DispatchThreadID)
+{
+  RWTexture2D<float> target = ResourceDescriptorHeap[constants.target];
+  float2 across = constants.center + ((id.xy + 0.5) / constants.size * 2 - 1) * constants.reach;
+  float3 stride = float3(frame.sun_direction.x, 0, frame.sun_direction.z) / max(frame.sun_direction.y, 0.05);
+  stride = (stride + float3(0, 1, 0)) * (constants.top - constants.bottom) / constants.steps;
+  float depth = 0;
+  for (uint i = 0; i < constants.steps; ++i) {
+    depth += thickness(float3(across.x, constants.bottom, across.y) + stride * (i + 0.5), false) * length(stride);
+  }
+  target[id.xy] = exp(-depth);
 }

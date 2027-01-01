@@ -115,10 +115,11 @@ struct RendererOptions {
   /// Needs antialiasing.
   bool screen_reflections = true;
   /// Follow light from surface to surface with rays, so that lit walls light a room and closed rooms are dark. Takes
-  /// the place of ambient occlusion. Things with joints or morph weights and blended surfaces do not take part, and
-  /// cutouts have no holes. Does nothing without Capabilities::inline_ray_tracing.
+  /// the place of ambient occlusion. Blended surfaces do not take part. Each instance with joints or morph weights
+  /// costs more, because rays need to learn its shape anew for every picture. Does nothing without
+  /// Capabilities::inline_ray_tracing.
   bool ray_traced_light = false;
-  /// Follow rays to what smooth surfaces mirror, where the last picture does not show it. Leaves out the same things,
+  /// Follow rays to what smooth surfaces mirror, where the last picture does not show it. Leaves out blended surfaces,
   /// and shows metal as if it were painted. Does nothing without Capabilities::inline_ray_tracing.
   bool ray_traced_reflections = false;
   /// Find out how large the textures of each material need to be, for texels().

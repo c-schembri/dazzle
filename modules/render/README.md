@@ -38,10 +38,14 @@ scene, for example from a physics step, while another draws this one.
   missing.
 - `Scene::emitters` are fountains, fires and smoke that the GPU moves. They keep nothing between pictures: the time alone
   says where each particle is.
-- `Scene::clouds` fills a part of the sky with clouds that the sun lights.
+- `Scene::clouds` fills a part of the sky with clouds that the sun lights, and that cast shadows on what is below them.
+- `MaterialDesc::height_map` carves bricks and cobbles into flat surfaces. This is parallax occlusion mapping: the picture
+  shifts as if it were deep, but the outline of things stays flat.
 - `RendererOptions::ray_traced_reflections` mirrors what the picture does not show, such as things behind the camera.
 - `RendererOptions::ray_traced_light` lets light bounce from surface to surface. It averages over about 30 pictures, so a
   lamp that goes out fades within half a second.
+- Rays see skeletons, morph targets and the holes of cutouts, but no blended surfaces. They need the shape of every posed
+  instance anew for each picture, so crowds cost time.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - `RendererOptions::measure_detail` finds out how large the textures of each material need to be. `texels()` hands that
   to a [`TextureStreamer`](../streaming/README.md).

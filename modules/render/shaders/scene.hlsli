@@ -1,3 +1,4 @@
+#pragma once
 // The layouts of src/layout.hpp.
 #include <dazzle/bindings.hlsli>
 
@@ -88,7 +89,13 @@ struct FrameData {
   uint clouds;
   // Takes what each material needs of its textures, or no_index.
   uint detail;
-  uint3 unused;
+  // How much sun gets through the clouds: a picture of the ground plane at their lower side, or no_index.
+  uint cloud_shadow;
+  float2 cloud_center;
+  float cloud_reach;
+  float cloud_bottom;
+  float cloud_darkness;
+  uint unused;
   float4 environment_waves[9];
 };
 
@@ -107,6 +114,8 @@ struct Instance {
   uint last_joints;
   uint morph_weights;
   uint morph_count;
+  // A buffer with its vertices for rays, or no_index if they are those of the mesh.
+  uint posed;
 };
 
 struct Mesh {
@@ -133,6 +142,11 @@ struct MorphVertex {
   float3 normal;
 };
 
+struct PosedVertex {
+  float3 position;
+  float3 normal;
+};
+
 static const uint cutout = 1;
 static const uint two_sided = 2;
 
@@ -147,6 +161,8 @@ struct Material {
   uint normal_map;
   uint emission_map;
   uint flags;
+  uint height_map;
+  float height;
 };
 
 struct Light {
@@ -214,6 +230,28 @@ float3 through_fog(float3 light, float3 direction, float distance)
   float ahead = saturate(dot(direction, frame.sun_direction));
   float3 haze = frame.fog_color + frame.sun_color * frame.fog_sun * pow(ahead, 8);
   return lerp(haze, light, left);
+}
+
+// The part of the light of the sun that clouds let through to a place.
+float cloud_light(float3 world)
+{
+  if (frame.cloud_shadow == no_index) {
+    return 1;
+  }
+  Texture2D<float> map = ResourceDescriptorHeap[frame.cloud_shadow];
+  float2 shift = frame.sun_direction.xz / max(frame.sun_direction.y, 0.05);
+  float2 place = world.xz + shift * max(frame.cloud_bottom - world.y, 0) - frame.cloud_center;
+  float light = map.SampleLevel(linear_clamp, place / frame.cloud_reach * 0.5 + 0.5, 0);
+  float edge = max(abs(place.x), abs(place.y)) / frame.cloud_reach;
+  if (edge > 0.5) {
+    // Nobody can tell single clouds so far away, so their average does.
+    float mean = 0;
+    for (uint i = 0; i < 64; ++i) {
+      mean += map.SampleLevel(linear_clamp, (float2(i % 8, i / 8) + 0.5) / 8, 0) / 64;
+    }
+    light = lerp(light, mean, smoothstep(0.5, 1, edge));
+  }
+  return lerp(1, light, frame.cloud_darkness);
 }
 
 float3 turn_environment(float3 direction)

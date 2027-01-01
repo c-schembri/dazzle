@@ -18,7 +18,9 @@
 #include <EmitterVS.h>
 #include <CloudNoiseCS.h>
 #include <CloudsCS.h>
+#include <CloudShadowCS.h>
 #include <ParticleVS.h>
+#include <PoseCS.h>
 #include <PyramidCS.h>
 #include <ScreenVS.h>
 #include <ShrinkCS.h>
@@ -37,6 +39,7 @@
 #include <algorithm>
 #include <bit>
 #include <numeric>
+#include <optional>
 
 namespace dazzle {
 
@@ -75,7 +78,7 @@ struct MaterialObject {
   GpuMaterial gpu;
   Surface surface = Surface::solid;
   /// Textures whose index may change, in the order of the maps in GpuMaterial.
-  std::array<Texture, 4> streamed{};
+  std::array<Texture, 5> streamed{};
 };
 
 struct EnvironmentObject {
@@ -111,6 +114,8 @@ struct Pipelines {
   Pipeline emitters;
   Pipeline cloud_noise;
   Pipeline clouds;
+  Pipeline cloud_shadow;
+  Pipeline pose;
   Pipeline bounce;
   Pipeline gather;
   Pipeline spread;
@@ -154,6 +159,8 @@ struct CloudConstants {
   f32 cover = 0;
   f32 density = 0;
   f32 scale = 1;
+  Vec2 center;
+  f32 reach = 1;
 };
 
 /// What the entries of bounce.hlsl read.
@@ -174,6 +181,29 @@ struct BuiltMesh {
   Mesh mesh;
   u64 frame = 0;
 };
+
+/// An instance that joints or morph targets move, as rays see it. The next picture uses it again for the same mesh.
+struct PosedMesh {
+  Mesh mesh;
+  /// Like MorphVertex.
+  Buffer vertices;
+  RayMesh rays;
+  /// When it was last in a picture.
+  u64 frame = 0;
+  u32 updates = 0;
+};
+
+/// Vertices that the GPU has to move before rays can hit them.
+struct PoseJob {
+  u32 instance = 0;
+  u32 vertices = 0;
+  /// In Impl::posed.
+  std::size_t place = 0;
+};
+
+/// Texels along the side of the shadows of clouds, and half of that side in metres.
+constexpr u32 cloud_shadow_size = 768;
+constexpr f32 cloud_shadow_reach = 20000;
 
 /// Part of a sequence that fills the space between 0 and 1 evenly.
 f32 halton(u32 index, u32 base)
@@ -239,6 +269,7 @@ struct Renderer::Impl {
   /// Shapes that clouds are made of, and what they looked like in this picture and the last.
   Texture cloud_noise;
   std::array<Texture, 2> clouds;
+  Texture cloud_shadow;
   /// The step that last drew them.
   u32 clouds_step = 0;
   std::array<Texture, 2> bounced;
@@ -247,6 +278,7 @@ struct Renderer::Impl {
   std::array<Texture, 2> recent;
   RayScene ray_scene;
   u32 ray_limit = 0;
+  std::vector<PosedMesh> posed;
   /// Meshes that may still shrink.
   std::vector<BuiltMesh> built;
   u32 width = 0;
@@ -315,18 +347,29 @@ struct Renderer::Impl {
   Result<void> prepare(Frame &frame, EnvironmentObject &environment);
   /// Get the textures for clouds ready, for pictures of this size.
   Result<void> prepare_clouds(Frame &frame, u32 picture_width, u32 picture_height);
-  void draw_clouds(Frame &frame, const Clouds &desc, bool continues, Texture sky, u64 frame_data);
+  void draw_clouds(
+    Frame &frame,
+    const Clouds &desc,
+    bool continues,
+    Texture sky,
+    std::optional<Vec2> shadow_center,
+    u64 frame_data);
   /// Whether light bounces.
   bool traces() const;
   /// Whether anything needs rays.
   bool uses_rays() const;
-  Result<void> build_rays(Frame &frame, std::span<const RayInstance> instances);
+  Result<void> reserve_rays(std::size_t instances);
+  /// Find a place for the vertices of an instance with this pose, or make one.
+  Result<std::size_t> take_posed(Mesh handle, const MeshObject &mesh, u64 number);
+  void pose_meshes(Frame &frame, std::span<const PoseJob> jobs, u64 frame_data);
+  void build_rays(Frame &frame, std::span<const RayInstance> instances);
   void bounce(
     Frame &frame,
     Texture depth,
     const std::array<Texture, 2> &rooms,
     Texture past,
     bool continues,
+    std::span<const Use> more,
     u64 frame_data);
   bool take_room(MeshObject &mesh);
   void give_back(const MeshObject &mesh);
@@ -369,10 +412,23 @@ Renderer::Impl::~Impl()
   device.destroy(history[0]);
   device.destroy(history[1]);
   for (auto texture :
-    {bounced[0], bounced[1], guides[0], guides[1], recent[0], recent[1], clouds[0], clouds[1], cloud_noise}) {
+    {bounced[0],
+      bounced[1],
+      guides[0],
+      guides[1],
+      recent[0],
+      recent[1],
+      clouds[0],
+      clouds[1],
+      cloud_noise,
+      cloud_shadow}) {
     device.destroy(texture);
   }
   device.destroy(ray_scene);
+  for (auto &entry : posed) {
+    device.destroy(entry.rays);
+    device.destroy(entry.vertices);
+  }
   meshes.each([&](Mesh, const MeshObject &mesh) {
     device.destroy(mesh.rays);
   });
@@ -404,6 +460,8 @@ Renderer::Impl::~Impl()
       p.emitters,
       p.cloud_noise,
       p.clouds,
+      p.cloud_shadow,
+      p.pose,
       p.bounce,
       p.gather,
       p.spread,
@@ -474,6 +532,10 @@ Result<void> Renderer::Impl::make_pipelines()
   pipelines.emitters = keep(device.create_pipeline(particles));
   pipelines.cloud_noise = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudNoiseCS), "Cloud noise"}));
   pipelines.clouds = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudsCS), "Clouds"}));
+  pipelines.cloud_shadow = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudShadowCS), "Cloud shadows"}));
+  if (uses_rays()) {
+    pipelines.pose = keep(device.create_pipeline(ComputePipelineDesc{embedded(PoseCS), "Pose"}));
+  }
   for (u32 both : {0u, 1u}) {
     GraphicsPipelineDesc depth{
       .vertex = embedded(SurfaceVS),
@@ -799,6 +861,19 @@ Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32
     pass.constants(CloudConstants{.target = device.storage(cloud_noise)});
     pass.dispatch(size / 4, size / 4, size / 4);
   }
+  if (!cloud_shadow) {
+    auto made = device.create_texture({
+      .format = Format::r8_unorm,
+      .width = cloud_shadow_size,
+      .height = cloud_shadow_size,
+      .storage = true,
+      .name = "Cloud shadows",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    cloud_shadow = *made;
+  }
   auto half_width = (picture_width + 1) / 2;
   auto half_height = (picture_height + 1) / 2;
   for (auto &texture : clouds) {
@@ -824,7 +899,13 @@ Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32
   return {};
 }
 
-void Renderer::Impl::draw_clouds(Frame &frame, const Clouds &desc, bool continues, Texture sky, u64 frame_data)
+void Renderer::Impl::draw_clouds(
+  Frame &frame,
+  const Clouds &desc,
+  bool continues,
+  Texture sky,
+  std::optional<Vec2> shadow_center,
+  u64 frame_data)
 {
   auto next = step % 2;
   auto size = device.description(clouds[next]);
@@ -853,6 +934,24 @@ void Renderer::Impl::draw_clouds(Frame &frame, const Clouds &desc, bool continue
   pass.uniforms(1, frame_data);
   pass.constants(constants);
   pass.dispatch((size.width + 7) / 8, (size.height + 7) / 8);
+  pass.end();
+  if (!shadow_center) {
+    return;
+  }
+  constexpr auto side = static_cast<f32>(cloud_shadow_size);
+  constants.target = device.storage(cloud_shadow);
+  constants.steps = 16;
+  constants.size = {side, side};
+  constants.center = *shadow_center;
+  constants.reach = cloud_shadow_reach;
+  auto shadows = frame.compute({
+    .name = "Cloud shadows",
+    .uses = {{cloud_shadow, Access::storage}, {cloud_noise, Access::sampled}},
+  });
+  shadows.bind(pipelines.cloud_shadow);
+  shadows.uniforms(1, frame_data);
+  shadows.constants(constants);
+  shadows.dispatch(cloud_shadow_size / 8, cloud_shadow_size / 8);
 }
 
 bool Renderer::Impl::traces() const
@@ -865,10 +964,10 @@ bool Renderer::Impl::uses_rays() const
   return (options.ray_traced_light || options.ray_traced_reflections) && device.capabilities().inline_ray_tracing;
 }
 
-Result<void> Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstance> instances)
+Result<void> Renderer::Impl::reserve_rays(std::size_t instances)
 {
-  if (instances.size() > ray_limit || !ray_limit) {
-    auto limit = std::max({static_cast<u32>(instances.size()), ray_limit * 2, 256u});
+  if (instances > ray_limit || !ray_limit) {
+    auto limit = std::max({static_cast<u32>(instances), ray_limit * 2, 256u});
     auto made = device.create_ray_scene(limit, "Scene for rays");
     if (!made) {
       return fail(made.error());
@@ -877,6 +976,87 @@ Result<void> Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstanc
     ray_scene = *made;
     ray_limit = limit;
   }
+  return {};
+}
+
+Result<std::size_t> Renderer::Impl::take_posed(Mesh handle, const MeshObject &mesh, u64 number)
+{
+  for (std::size_t i = 0; i < posed.size(); ++i) {
+    if (posed[i].mesh == handle && posed[i].frame != number) {
+      posed[i].frame = number;
+      return i;
+    }
+  }
+  auto moved = device.create_buffer({
+    .size = u64{mesh.vertices} * sizeof(MorphVertex),
+    .stride = sizeof(MorphVertex),
+    .storage = true,
+    .name = "Posed vertices",
+  });
+  if (!moved) {
+    return fail(moved.error());
+  }
+  auto rays = device.create_ray_mesh({
+    .geometries = {{
+      .vertices = *moved,
+      .vertex_count = mesh.vertices,
+      .vertex_stride = sizeof(MorphVertex),
+      .indices = indices,
+      .index_count = mesh.gpu.index_count[0],
+      .index_offset = u64{mesh.gpu.first_index[0]} * sizeof(u32),
+    }},
+    .updatable = true,
+    .name = "Posed mesh for rays",
+  });
+  if (!rays) {
+    device.destroy(*moved);
+    return fail(rays.error());
+  }
+  posed.push_back({.mesh = handle, .vertices = *moved, .rays = *rays, .frame = number});
+  return posed.size() - 1;
+}
+
+void Renderer::Impl::pose_meshes(Frame &frame, std::span<const PoseJob> pose_jobs, u64 frame_data)
+{
+  if (!pose_jobs.empty()) {
+    std::vector<Use> uses;
+    for (auto &job : pose_jobs) {
+      uses.emplace_back(posed[job.place].vertices, Access::storage);
+    }
+    auto pass = frame.compute({.name = "Pose meshes", .uses = std::move(uses)});
+    pass.bind(pipelines.pose);
+    pass.uniforms(1, frame_data);
+    for (auto &job : pose_jobs) {
+      pass.constants(std::array{device.storage(posed[job.place].vertices), job.instance, job.vertices});
+      pass.dispatch((job.vertices + 63) / 64);
+    }
+  }
+  // Following is fast, but the farther a pose is from the one that was built, the slower rays get. So build anew now
+  // and then, and not all in the same picture.
+  constexpr u32 rebuild_after = 64;
+  std::vector<RayMesh> fresh;
+  std::vector<RayMesh> following;
+  for (auto &job : pose_jobs) {
+    auto &entry = posed[job.place];
+    bool follows = entry.updates && (entry.updates + job.place) % rebuild_after;
+    (follows ? following : fresh).push_back(entry.rays);
+    ++entry.updates;
+  }
+  frame.build(fresh);
+  frame.update(following);
+  constexpr u64 keep = 16;
+  std::erase_if(posed, [&](const PosedMesh &entry) {
+    bool old = entry.frame + keep < frame.number() || !meshes.find(entry.mesh);
+    if (old) {
+      device.destroy(entry.rays);
+      device.destroy(entry.vertices);
+    }
+    return old;
+  });
+}
+
+void Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstance> instances)
+{
   // The sizes of new meshes arrive after a few frames.
   std::erase_if(built, [&](const BuiltMesh &mesh) {
     return mesh.frame + 2 * frame_delay < frame.number() || !meshes.find(mesh.mesh);
@@ -887,7 +1067,6 @@ Result<void> Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstanc
   }
   frame.compact(shrinking);
   frame.build(ray_scene, instances);
-  return {};
 }
 
 void Renderer::Impl::bounce(
@@ -896,6 +1075,7 @@ void Renderer::Impl::bounce(
   const std::array<Texture, 2> &rooms,
   Texture past,
   bool continues,
+  std::span<const Use> more,
   u64 frame_data)
 {
   auto next = step % 2;
@@ -920,6 +1100,7 @@ void Renderer::Impl::bounce(
     {rooms[0], Access::storage},
     {guides[next], Access::storage},
   };
+  uses.insert(uses.end(), more.begin(), more.end());
   if (past) {
     uses.emplace_back(past, Access::sampled);
   }
@@ -1176,6 +1357,8 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
     .surface_map = index(desc.surface_map),
     .normal_map = index(desc.normal_map),
     .emission_map = index(desc.emission_map),
+    .height_map = index(desc.height > 0 ? desc.height_map : Texture{}),
+    .height = desc.height,
   };
   if (desc.surface == Surface::cutout) {
     gpu.flags |= cutout_flag;
@@ -1184,7 +1367,7 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
     gpu.flags |= two_sided_flag;
   }
   MaterialObject out{.gpu = gpu, .surface = desc.surface};
-  Texture maps[] = {desc.color_map, desc.surface_map, desc.normal_map, desc.emission_map};
+  Texture maps[] = {desc.color_map, desc.surface_map, desc.normal_map, desc.emission_map, desc.height_map};
   for (std::size_t i = 0; i < std::size(maps); ++i) {
     if (maps[i] && device.description(maps[i]).sparse) {
       out.streamed[i] = maps[i];
@@ -1503,9 +1686,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       surfaces.resize(handle.index + 1);
       auto &gpu = materials[handle.index];
       gpu = material.gpu;
-      u32 *maps[] = {&gpu.color_map, &gpu.surface_map, &gpu.normal_map, &gpu.emission_map};
+      u32 *maps[] = {&gpu.color_map, &gpu.surface_map, &gpu.normal_map, &gpu.emission_map, &gpu.height_map};
       for (u32 i = 0; i < std::size(maps); ++i) {
-        if (material.streamed[i]) {
+        if (material.streamed[i] && *maps[i] != no_index) {
           *maps[i] = device.sampled(material.streamed[i]);
         }
       }
@@ -1519,6 +1702,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   std::vector<Transform> joints;
   std::vector<f32> morph_weights;
   std::vector<RayInstance> rays;
+  std::vector<PoseJob> pose_jobs;
+  /// What shaders read when a ray hits something.
+  std::vector<Use> ray_uses;
   instances.reserve(scene.instances.size());
   u32 two_sided = 0;
   /// Jobs for all meshlets of what shows one side, and of what shows both.
@@ -1544,6 +1730,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .last_joints = no_index,
       .morph_weights = no_index,
       .morph_count = static_cast<u32>(std::min(mesh->bounds.morphs.size(), instance.morph_weights.size())),
+      .posed = no_index,
     };
     if (posed) {
       out.joints = static_cast<u32>(joints.size());
@@ -1563,12 +1750,26 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       blended.emplace_back(length(apply(instance.transform, bounds.center) - scene.camera.position), out);
       continue;
     }
-    if (mesh->rays && !posed && !out.morph_count) {
-      rays.push_back(
-        {.mesh = mesh->rays,
-          .transform = instance.transform,
-          .id = static_cast<u32>(instances.size()),
-          .two_sided = true});
+    if (mesh->rays) {
+      RayInstance hit{
+        .mesh = mesh->rays,
+        .transform = instance.transform,
+        .id = static_cast<u32>(instances.size()),
+        .two_sided = true,
+        .ask_shaders = (materials[out.material].flags & cutout_flag) != 0,
+      };
+      if (posed || out.morph_count) {
+        auto place = impl.take_posed(instance.mesh, *mesh, frame.number());
+        if (!place) {
+          return fail(place.error());
+        }
+        auto &entry = impl.posed[*place];
+        hit.mesh = entry.rays;
+        out.posed = device.sampled(entry.vertices);
+        ray_uses.emplace_back(entry.vertices, Access::sampled);
+        pose_jobs.push_back({.instance = hit.id, .vertices = mesh->vertices, .place = *place});
+      }
+      rays.push_back(hit);
     }
     bool both = materials[out.material].flags != 0;
     two_sided += both;
@@ -1789,9 +1990,22 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   bool looks_back = continues && impl.options.antialiasing;
   bool reflects = looks_back && impl.options.screen_reflections;
   if (uses_rays) {
-    if (auto ready = impl.build_rays(frame, rays); !ready) {
+    if (auto ready = impl.reserve_rays(rays.size()); !ready) {
       return ready;
     }
+  }
+  auto sun = normalize(scene.sun.direction);
+  std::optional<Vec2> cloud_center;
+  if (cloudy && scene.clouds.shadows > 0 && sun.y > 0) {
+    // Where the sun shines at the camera from. Whole texels keep the edges of shadows still when the camera moves.
+    auto eye_position = scene.camera.position;
+    auto way = std::max(scene.clouds.bottom - eye_position.y, 0.0f) / std::max(sun.y, 0.05f);
+    constexpr auto texel = 2 * cloud_shadow_reach / cloud_shadow_size;
+    cloud_center = {
+      std::round((eye_position.x + sun.x * way) / texel) * texel,
+      std::round((eye_position.z + sun.z * way) / texel) * texel,
+    };
+    ray_uses.emplace_back(impl.cloud_shadow, Access::sampled);
   }
   auto cascades = sun_cascades(scene.camera, aspect, scene.sun, impl.options.shadow_size);
   bool shadows = scene.sun.shadows && count;
@@ -1817,7 +2031,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .view = camera.view,
     .camera = scene.camera.position,
     .exposure = scene.exposure,
-    .sun_direction = normalize(scene.sun.direction),
+    .sun_direction = sun,
     .shadows = shadows,
     .sun_color = scene.sun.color * scene.sun.intensity,
     .shadow_map = device.sampled(impl.shadow_map),
@@ -1874,6 +2088,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .mirrors = reflects,
     .clouds = cloudy ? device.sampled(impl.clouds[impl.step % 2]) : no_index,
     .detail = measures ? device.storage(impl.detail_buffer) : no_index,
+    .cloud_shadow = cloud_center ? device.sampled(impl.cloud_shadow) : no_index,
+    .cloud_center = cloud_center.value_or(Vec2{}),
+    .cloud_reach = cloud_shadow_reach,
+    .cloud_bottom = scene.clouds.bottom,
+    .cloud_darkness = std::clamp(scene.clouds.shadows, 0.0f, 1.0f),
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   impl.last_view_projection = camera.view_projection;
@@ -1884,6 +2103,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     data.cascade_ends[i] = cascades[i].end;
   }
   auto frame_data = frame.uniforms(data);
+  if (uses_rays) {
+    impl.pose_meshes(frame, pose_jobs, frame_data);
+    impl.build_rays(frame, rays);
+  }
 
   // The jobs of one view may become draws of another.
   auto constants_for = [&](u32 view, u32 job_view, bool writes) {
@@ -1939,7 +2162,6 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .pyramid_projection = impl.last_camera.projection,
       .pyramid_near = impl.last_near,
     }};
-    auto sun = normalize(scene.sun.direction);
     for (auto &cascade : cascades) {
       views.push_back({.planes = cascade.planes, .eye = {sun.x, sun.y, sun.z, 0}});
     }
@@ -2073,10 +2295,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.draw_instances(pass, impl.pipelines.depth, 0, last_view, buckets(last_view), frame_data);
   }
   if (cloudy) {
-    impl.draw_clouds(frame, scene.clouds, continues, environment ? environment->cube : Texture{}, frame_data);
+    impl.draw_clouds(
+      frame,
+      scene.clouds,
+      continues,
+      environment ? environment->cube : Texture{},
+      cloud_center,
+      frame_data);
   }
   if (traces) {
-    impl.bounce(frame, *depth, rooms, looks_back ? past : Texture{}, continues, frame_data);
+    impl.bounce(frame, *depth, rooms, looks_back ? past : Texture{}, continues, ray_uses, frame_data);
   }
   if (*occlusion) {
     impl.effect(
@@ -2119,6 +2347,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     }
     if (ray_mirrors) {
       uses.emplace_back(device.buffer(impl.ray_scene), Access::rays);
+      uses.insert(uses.end(), ray_uses.begin(), ray_uses.end());
+    } else if (cloud_center) {
+      uses.emplace_back(impl.cloud_shadow, Access::sampled);
     }
     if (ray_mirrors && traces && continues) {
       uses.emplace_back(impl.guides[1 - impl.step % 2], Access::sampled);

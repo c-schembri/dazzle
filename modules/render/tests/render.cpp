@@ -1590,3 +1590,274 @@ TEST_CASE("meshes share the memory there is")
   meshes.update();
   meshes.remove(names[0]);
 }
+
+TEST_CASE("height maps carve surfaces that nobody drew")
+{
+  Studio studio;
+  constexpr u32 size = 64;
+  auto texture = [&](auto &&color) {
+    std::vector<u32> texels;
+    for (u32 i = 0; i < size * size; ++i) {
+      texels.push_back(color(i % size, i / size));
+    }
+    return studio.texture(size, size, texels);
+  };
+  auto flat = [&](u32 value) {
+    return texture([&](u32, u32) {
+      return rgba(value, value, value);
+    });
+  };
+  // A cross of green lines on black.
+  auto lines = texture([](u32 x, u32 y) {
+    bool line = (x >= 44 && x < 48) || (y >= 16 && y < 20);
+    return line ? rgba(0, 255, 0) : rgba(0, 0, 0);
+  });
+  MaterialDesc desc{.color = {0, 0, 0, 1}, .emission = {1, 1, 1}, .emission_map = lines};
+  auto material = studio.material(desc);
+  // The camera looks at the front of a box from the side and from above.
+  Instance instance{studio.cube, material, transform({0, 0, -5})};
+  Vec3 eye{2.5f, 1.8f, -1.5f};
+  Scene scene{
+    .camera = {.position = eye, .rotation = look_at(eye, {0, 0, -4}), .field_of_view = 0.8f},
+    .instances = std::span(&instance, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto camera = detail::camera_view(scene.camera, 1);
+  // Places on the lines, away from where they cross, as far behind the front of the box as given.
+  auto upright = [](f32 depth) {
+    return Vec3{46.0f / size * 2 - 1, -0.1f, -4 - depth};
+  };
+  auto level = [](f32 depth) {
+    return Vec3{-0.1f, 1 - 18.0f / size * 2, -4 - depth};
+  };
+  // The texture is two metres wide, so its bottom lies 0.3 metres deep.
+  constexpr f32 height = 0.15f;
+  constexpr f32 bottom = height * 2;
+  auto plain = studio.draw(scene);
+  CHECK(shown(plain, camera, upright(0), 1) > 200);
+  CHECK(shown(plain, camera, level(0), 1) > 200);
+  CHECK(shown(plain, camera, upright(bottom), 1) < 60);
+  CHECK(shown(plain, camera, level(bottom), 1) < 60);
+
+  desc.height = height;
+  desc.height_map = flat(0);
+  studio.renderer().update(material, desc);
+  auto deep = studio.draw(scene);
+  CHECK(shown(deep, camera, upright(bottom), 1) > 200);
+  CHECK(shown(deep, camera, level(bottom), 1) > 200);
+  CHECK(shown(deep, camera, upright(0), 1) < 60);
+  CHECK(shown(deep, camera, level(0), 1) < 60);
+
+  desc.height_map = flat(128);
+  studio.renderer().update(material, desc);
+  CHECK(shown(studio.draw(scene), camera, upright(bottom / 2), 1) > 200);
+
+  // White is level with the surface.
+  desc.height_map = flat(255);
+  studio.renderer().update(material, desc);
+  auto white = studio.draw(scene);
+  u32 changed = 0;
+  for (std::size_t i = 0; i < plain.pixels.size(); ++i) {
+    changed += std::abs(static_cast<i32>(plain.pixels[i] >> 8 & 255) - static_cast<i32>(white.pixels[i] >> 8 & 255)) >
+      40;
+  }
+  CHECK(changed < plain.pixels.size() / 200);
+
+  // A ditch down the middle. Light from the side leaves the near part of it in the dark.
+  auto ditch = texture([](u32 x, u32) {
+    return x >= 20 && x < 44 ? rgba(0, 0, 0) : rgba(255, 255, 255);
+  });
+  studio.renderer().update(
+    material,
+    {.color = {0.8f, 0.8f, 0.8f, 1}, .roughness = 1, .height_map = ditch, .height = 0.1f});
+  scene.camera = {.position = {0, 0, 0}, .field_of_view = 0.8f};
+  camera = detail::camera_view(scene.camera, 1);
+  auto at = [](u32 x) {
+    return Vec3{(static_cast<f32>(x) + 0.5f) / size * 2 - 1, 0.03f, -4};
+  };
+  for (f32 side_of_sun : {-1.0f, 1.0f}) {
+    CAPTURE(side_of_sun);
+    scene.sun = {.direction = normalize({side_of_sun, 0, 1}), .intensity = 3, .shadows = false};
+    auto picture = studio.draw(scene);
+    auto left = shown(picture, camera, at(23), 1);
+    auto right = shown(picture, camera, at(40), 1);
+    CHECK((side_of_sun < 0 ? left : right) < 40);
+    CHECK((side_of_sun < 0 ? right : left) > 120);
+    CHECK(shown(picture, camera, at(10), 1) > 120);
+    CHECK(shown(picture, camera, at(54), 1) > 120);
+  }
+}
+
+TEST_CASE("clouds cast their shadows where they hide the sun")
+{
+  Studio studio;
+  Instance ground{studio.cube, studio.white, {}};
+  Scene scene{
+    .instances = std::span(&ground, 1),
+    .sun = {.direction = normalize({0.5f, 1, 0.3f}), .color = {1, 0, 0}, .intensity = 5, .shadows = false},
+    .sky = {{0, 0, 0.5f}, {0, 0, 0.5f}, {0, 0, 0.5f}},
+  };
+  // What the sun gives to the ground at a place, and how red the sky is where the sun stands, which only clouds make
+  // it.
+  auto look = [&](Vec3 place) {
+    ground.transform = transform(place + Vec3{0, -1, 0}, {}, {4, 1, 4});
+    scene.cut = true;
+    scene.camera = {.position = place + Vec3{0, 2, 0}, .rotation = look_at({0, 2, 0}, {0, 0, -0.1f})};
+    auto sun_there = studio.draw(scene).at(0.5f, 0.5f, 0);
+    scene.camera.rotation = look_at({}, scene.sun.direction);
+    scene.camera.field_of_view = 0.05f;
+    auto sky = studio.draw(scene);
+    i32 red = 0;
+    for (u32 i = 0; i < 64; ++i) {
+      red += sky.at((static_cast<f32>(i % 8) + 0.5f) / 8, (static_cast<f32>(i / 8) + 0.5f) / 8, 0);
+    }
+    return std::pair{sun_there, red / 64};
+  };
+  auto clear = look({0, 50, 0});
+  CHECK(clear.first > 150);
+  CHECK(clear.second < 5);
+
+  scene.clouds = {.cover = 0.5f};
+  u32 dark = 0;
+  u32 bright = 0;
+  u32 wrong = 0;
+  for (i32 i = 0; i < 24; ++i) {
+    Vec3 place{static_cast<f32>(i % 6) * 2700 - 6000, static_cast<f32>(i % 5) * 200, static_cast<f32>(i) * 800 - 9000};
+    CAPTURE(i);
+    auto [sun_there, red] = look(place);
+    bool shade = sun_there < clear.first / 4;
+    bool open = sun_there > clear.first * 9 / 10;
+    dark += shade;
+    bright += open;
+    wrong += (shade && red < 10) || (open && red > 60);
+  }
+  CHECK(dark >= 4);
+  CHECK(bright >= 4);
+  CHECK(wrong <= 1);
+
+  // They end where they are told to, and clouds that fill the sky leave next to nothing.
+  scene.clouds.cover = 1;
+  CHECK(look({0, 50, 0}).first < 40);
+  scene.clouds.shadows = 0;
+  CHECK(std::abs(look({0, 50, 0}).first - clear.first) <= 1);
+
+  // Far from the camera an average takes over, which is the same on every side.
+  scene.clouds = {.cover = 0.6f};
+  scene.sun.direction = {0, 1, 0};
+  ground.transform = transform({0, -1, 0}, {}, {90000, 1, 90000});
+  scene.camera = {.position = {0, 60000, 0}, .rotation = look_at({0, 60000, 0}, {0, 0, -1}), .field_of_view = 1.2f};
+  scene.clouds.bottom = 70000;
+  scene.clouds.top = 72000;
+  auto far_off = studio.draw(scene);
+  CHECK(far_off.at(0.03f, 0.5f, 0) > 5);
+  CHECK(far_off.at(0.03f, 0.5f, 0) < clear.first);
+  CHECK(std::abs(far_off.at(0.03f, 0.5f, 0) - far_off.at(0.97f, 0.5f, 0)) <= 1);
+}
+
+TEST_CASE("rays hit what joints move, and pass through holes")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  options.ray_traced_reflections = true;
+  Studio studio(options);
+  if (!studio.device->capabilities().inline_ray_tracing) {
+    return;
+  }
+  auto shape = box();
+  std::vector<SkinVertex> skin(shape.vertices.size());
+  std::vector<MorphVertex> morphs(shape.vertices.size(), {.position = {0, 0, 0}});
+  for (std::size_t i = 0; i < morphs.size(); ++i) {
+    morphs[i].position.y = shape.vertices[i].position.y > 0 ? 4.0f : 0.0f;
+  }
+  auto figure = studio.mesh({.vertices = shape.vertices, .indices = shape.indices, .skin = skin, .morphs = morphs});
+  auto floor = studio.material({.color = {0.9f, 0.9f, 0.9f, 1}, .roughness = 0.05f, .metalness = 1});
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.6f, 0, 0}});
+  std::vector<Instance> instances{
+    {studio.cube, floor, transform({0, -1, -10}, {}, {20, 1, 20})},
+    {figure, glow, transform({0, 3, -6}, {}, {0.5f, 0.5f, 0.5f})},
+  };
+  // The camera looks down, and only mirror images are in the picture.
+  Scene scene{
+    .camera = {.position = {0, 2, 0}, .rotation = look_at({0, 2, 0}, {0, 0, -4}), .field_of_view = 1},
+    .instances = instances,
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto camera = detail::camera_view(scene.camera, 1);
+  auto settle = [&] {
+    Picture picture;
+    for (u32 i = 0; i < 12; ++i) {
+      picture = studio.draw(scene);
+    }
+    return picture;
+  };
+  auto image = [](f32 x, f32 y = 3) {
+    return Vec3{x, -y - 0.2f, -5.5f};
+  };
+  // In the pose that it was made in, and then two metres to the side.
+  CHECK(shown(settle(), camera, image(0), 0) > 100);
+  Transform joint = transform({4, 0, 0});
+  Transform last = joint;
+  instances[1].joints = std::span(&joint, 1);
+  instances[1].last_joints = std::span(&last, 1);
+  auto picture = settle();
+  CHECK(shown(picture, camera, image(0), 0) < 20);
+  CHECK(shown(picture, camera, image(2), 0) > 100);
+
+  // It walks for longer than it takes until rays learn its shape from scratch, with a second one beside it.
+  instances.push_back(instances[1]);
+  auto other = transform({-4, 0, 0});
+  instances[2].joints = std::span(&other, 1);
+  instances[2].last_joints = {};
+  scene.instances = instances;
+  for (u32 i = 0; i < 90; ++i) {
+    last = joint;
+    joint = transform({4 - static_cast<f32>(i) * 4 / 89, 0, 0});
+    picture = studio.draw(scene);
+  }
+  last = joint;
+  picture = settle();
+  CHECK(shown(picture, camera, image(0), 0) > 100);
+  CHECK(shown(picture, camera, image(-2), 0) > 100);
+  CHECK(shown(picture, camera, image(2), 0) < 20);
+
+  // Morph targets do the same: two metres higher, where its lower half was not.
+  f32 weight = 0;
+  instances[1].morph_weights = std::span(&weight, 1);
+  Vec3 above = image(0, 4.5f);
+  CHECK(shown(settle(), camera, above, 0) < 20);
+  weight = 1;
+  CHECK(shown(settle(), camera, above, 0) > 100);
+
+  // Gone is gone, and the mesh may go too.
+  instances.resize(1);
+  scene.instances = instances;
+  studio.renderer().destroy(figure);
+  CHECK(shown(settle(), camera, image(0), 0) < 20);
+
+  // A box with holes in the left half of its texture.
+  std::array<u32, 4> texels{rgba(255, 255, 255, 0), rgba(255, 255, 255), rgba(255, 255, 255, 0), rgba(255, 255, 255)};
+  auto half = studio.texture(2, 2, texels);
+  auto fence = studio.material(
+    {.color = {0, 0, 0, 1}, .color_map = half, .emission = {0.6f, 0, 0}, .surface = Surface::cutout});
+  instances.push_back({studio.cube, fence, transform({0, 3, -6}, {}, {1, 1, 0.01f})});
+  scene.instances = instances;
+  auto behind = [](f32 x) {
+    return Vec3{x, -3, -6};
+  };
+  picture = settle();
+  CHECK(shown(picture, camera, behind(0.75f), 0) > 100);
+  CHECK(shown(picture, camera, behind(-0.75f), 0) < 20);
+
+  // Light gets through holes as well. The sun shines from behind the camera at a box, past a wall.
+  auto green = studio.material({.color = {0.05f, 0.8f, 0.05f, 1}, .roughness = 1});
+  auto sieve = studio.material({.color = {1, 1, 1, 0}, .surface = Surface::cutout});
+  instances[1] = {studio.cube, green, transform({0, 3, -6}, {}, {0.5f, 0.5f, 0.5f})};
+  instances.push_back({studio.cube, sieve, transform({0, 6, 8}, {}, {6, 6, 0.1f})});
+  scene.instances = instances;
+  scene.sun = {.direction = {0, 0.3f, 1}, .intensity = 4, .shadows = false};
+  CHECK(shown(settle(), camera, image(0), 1) > 100);
+  instances[2].material = studio.white;
+  CHECK(shown(settle(), camera, image(0), 1) < 40);
+}

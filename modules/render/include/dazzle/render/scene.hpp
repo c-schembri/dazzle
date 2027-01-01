@@ -77,6 +77,12 @@ struct MaterialDesc {
   Texture normal_map;
   Vec3 emission;
   Texture emission_map;
+  /// Carves the surface: white is level with it, and black lies deepest. Only red is read, so bc4_unorm suits it. The
+  /// picture shifts with the view as if it were deep, and the sun casts shadows in there, but edges, other shadows and
+  /// the holes of cutouts stay as they are. Costs more the flatter the view.
+  Texture height_map;
+  /// How deep black lies, as a part of the width of the texture.
+  f32 height = 0.03f;
   Surface surface = Surface::solid;
   f32 cutoff = 0.5f;
   /// Show the back of triangles too. Cutouts always do.
@@ -179,7 +185,7 @@ struct Sky {
 };
 
 /// A layer of clouds that the sun and the sky light. They are always behind every surface, so nothing can fly into
-/// them, and they cast no shadows. Mirrors and bounced light do not know them.
+/// them. Mirrors and bounced light show a sky without them.
 struct Clouds {
   /// About how much of the sky they fill, from 0 to 1. Zero means none.
   f32 cover = 0;
@@ -192,6 +198,9 @@ struct Clouds {
   f32 size = 12000;
   /// Moves them. Use the wind multiplied by the time.
   Vec3 offset;
+  /// How dark their shadows are, from 0 to 1. Within about 15 kilometres each cloud casts its own, and beyond that only
+  /// their average counts.
+  f32 shadows = 1;
 };
 
 /// Haze that gets thinner with height.

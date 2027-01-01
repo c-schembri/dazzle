@@ -83,12 +83,18 @@ struct FrameData {
   u32 mirrors;
   u32 clouds;
   u32 detail;
-  std::array<u32, 3> unused;
+  u32 cloud_shadow;
+  Vec2 cloud_center;
+  f32 cloud_reach;
+  f32 cloud_bottom;
+  f32 cloud_darkness;
+  u32 unused;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(offsetof(FrameData, environment_waves) % 16 == 0);
+static_assert(offsetof(FrameData, cloud_center) % 16 == 8);
 
 struct CullView {
   std::array<Vec4, 6> planes;
@@ -150,6 +156,7 @@ struct GpuInstance {
   u32 last_joints;
   u32 morph_weights;
   u32 morph_count;
+  u32 posed;
 };
 
 struct GpuMesh {
@@ -179,6 +186,8 @@ struct GpuMaterial {
   u32 normal_map = 0;
   u32 emission_map = 0;
   u32 flags = 0;
+  u32 height_map = 0;
+  f32 height = 0;
 };
 
 struct GpuDecal {

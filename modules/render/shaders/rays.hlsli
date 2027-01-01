@@ -1,3 +1,4 @@
+#pragma once
 // Following rays through the scene, for shaders on devices with inline ray tracing.
 #include "scene.hlsli"
 
@@ -29,13 +30,44 @@ float3 to_last(float3 world)
   return float3(last.xy / last.w * float2(0.5, -0.5) + 0.5, last.w);
 }
 
+float2 texture_place(Mesh mesh, uint triangle_index, float2 b)
+{
+  StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
+  StructuredBuffer<uint> indices = ResourceDescriptorHeap[frame.indices];
+  uint first = mesh.first_index[0] + triangle_index * 3;
+  return vertices[mesh.first_vertex + indices[first]].uv * (1 - b.x - b.y) +
+    vertices[mesh.first_vertex + indices[first + 1]].uv * b.x +
+    vertices[mesh.first_vertex + indices[first + 2]].uv * b.y;
+}
+
+// Whether a ray goes through a hole in a cutout.
+bool is_hole(uint instance_index, uint triangle_index, float2 b)
+{
+  StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
+  StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
+  StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
+  Instance instance = instances[instance_index];
+  Material material = materials[instance.material];
+  float alpha = material.color.a;
+  if (material.color_map != no_index) {
+    Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(material.color_map)];
+    alpha *= map.SampleLevel(linear_repeat, texture_place(meshes[instance.mesh], triangle_index, b), 0).a;
+  }
+  return alpha < material.cutoff;
+}
+
 bool blocked(float3 from, float3 direction, float distance)
 {
   RaytracingAccelerationStructure scene = ResourceDescriptorHeap[frame.ray_scene];
   RayDesc ray = {from, 0, direction, distance};
-  RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
   query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
-  query.Proceed();
+  // Only cutouts ask.
+  while (query.Proceed()) {
+    if (!is_hole(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics())) {
+      query.CommitNonOpaqueTriangleHit();
+    }
+  }
   return query.CommittedStatus() != COMMITTED_NOTHING;
 }
 
@@ -111,7 +143,7 @@ float3 light_from(
   float3 start = position + normal * (0.001 * distance + 0.005);
   float facing = dot(normal, frame.sun_direction);
   if (facing > 0 && any(frame.sun_color > 0) && !blocked(start, frame.sun_direction, 1e4)) {
-    light += color / pi * facing * frame.sun_color;
+    light += color / pi * facing * frame.sun_color * cloud_light(start);
   }
   if (frame.light_count) {
     light += color * light_of_all(start, normal, sharp ? 16 : 1, seed);
@@ -127,9 +159,13 @@ float4 trace_scene(float3 from, float3 direction, bool sharp, inout uint seed)
 {
   RaytracingAccelerationStructure scene = ResourceDescriptorHeap[frame.ray_scene];
   RayDesc ray = {from, 0, direction, 1e4};
-  RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+  RayQuery<RAY_FLAG_NONE> query;
   query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
-  query.Proceed();
+  while (query.Proceed()) {
+    if (!is_hole(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics())) {
+      query.CommitNonOpaqueTriangleHit();
+    }
+  }
   if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
     return float4(sky_color(direction), 0);
   }
@@ -143,11 +179,15 @@ float4 trace_scene(float3 from, float3 direction, bool sharp, inout uint seed)
   float2 b = query.CommittedTriangleBarycentrics();
   float3 parts = float3(1 - b.x - b.y, b.x, b.y);
   float3 normal = 0;
-  float2 uv = 0;
+  float2 uv = texture_place(mesh, query.CommittedPrimitiveIndex(), b);
   for (uint i = 0; i < 3; ++i) {
-    Vertex vertex = vertices[mesh.first_vertex + indices[first + i]];
-    normal += vertex.normal * parts[i];
-    uv += vertex.uv * parts[i];
+    uint id = indices[first + i];
+    if (instance.posed != no_index) {
+      StructuredBuffer<PosedVertex> posed = ResourceDescriptorHeap[NonUniformResourceIndex(instance.posed)];
+      normal += posed[id].normal * parts[i];
+    } else {
+      normal += vertices[mesh.first_vertex + id].normal * parts[i];
+    }
   }
   normal = normalize(mul((float3x3)instance.transform, normal));
   normal *= dot(normal, direction) > 0 ? -1 : 1;

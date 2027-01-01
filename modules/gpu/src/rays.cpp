@@ -378,6 +378,9 @@ void Frame::build(RayScene scene, std::span<const RayInstance> instances, bool a
     native.InstanceContributionToHitGroupIndex = instance.hit_group & 0xffffff;
     native.Flags = instance.two_sided ? D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE
                                       : D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+    if (instance.ask_shaders) {
+      native.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+    }
     native.AccelerationStructure = storage.address;
     // The memory is slow to read, so it is only ever written, and once.
     std::memcpy(out++, &native, sizeof(native));

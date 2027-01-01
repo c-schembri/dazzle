@@ -1,8 +1,7 @@
 #ifdef TRACED
 #include "rays.hlsli"
-#else
-#include "scene.hlsli"
 #endif
+#include "pose.hlsli"
 
 struct Constants {
   // 0 for the camera, then the cascades of the sun, then the maps of the lights.
@@ -10,10 +9,6 @@ struct Constants {
 };
 
 ConstantBuffer<Constants> constants : register(b0);
-
-struct JointTransform {
-  row_major float3x4 transform;
-};
 
 struct Corner {
   // Exact, because the depth and the surface pass must agree.
@@ -33,48 +28,13 @@ struct Pixel {
   float2 motion : SV_Target1;
 };
 
-// Where the joints of a skeleton carry a vertex.
-float3x4 blend_joints(uint joints, SkinVertex skin)
-{
-  StructuredBuffer<JointTransform> all = ResourceDescriptorHeap[frame.joints];
-  float3x4 sum = 0;
-  for (uint i = 0; i < 4; ++i) {
-    uint joint = skin.joints[i / 2] >> (i % 2 * 16) & 0xffff;
-    sum += all[joints + joint].transform * skin.weights[i];
-  }
-  return sum;
-}
-
 Corner SurfaceVS(uint id : SV_VertexID, uint number : INSTANCE)
 {
   StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
   StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
-  StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
   Instance instance = instances[number];
-  Mesh mesh = meshes[instance.mesh];
-  Vertex vertex = vertices[mesh.first_vertex + id];
-  if (instance.morph_weights != no_index) {
-    StructuredBuffer<MorphVertex> morphs = ResourceDescriptorHeap[frame.morphs];
-    StructuredBuffer<float> weights = ResourceDescriptorHeap[frame.morph_weights];
-    for (uint i = 0; i < instance.morph_count; ++i) {
-      float weight = weights[instance.morph_weights + i];
-      if (weight != 0) {
-        MorphVertex morph = morphs[mesh.first_morph + i * mesh.vertex_count + id];
-        vertex.position += morph.position * weight;
-        vertex.normal += morph.normal * weight;
-      }
-    }
-  }
-  float3 last_position = vertex.position;
-  if (instance.joints != no_index) {
-    StructuredBuffer<SkinVertex> skins = ResourceDescriptorHeap[frame.skins];
-    SkinVertex skin = skins[mesh.first_skin + id];
-    last_position = mul(blend_joints(instance.last_joints, skin), float4(vertex.position, 1));
-    float3x4 pose = blend_joints(instance.joints, skin);
-    vertex.position = mul(pose, float4(vertex.position, 1));
-    vertex.normal = mul((float3x3)pose, vertex.normal);
-    vertex.tangent.xyz = mul((float3x3)pose, vertex.tangent.xyz);
-  }
+  float3 last_position;
+  Vertex vertex = posed_vertex(instance, meshes[instance.mesh], id, last_position);
   float3x3 turn = (float3x3)instance.transform;
   precise float3 world = mul(instance.transform, float4(vertex.position, 1));
   precise float4 position;
@@ -103,13 +63,30 @@ Corner SurfaceVS(uint id : SV_VertexID, uint number : INSTANCE)
   return output;
 }
 
-float4 sample_map(uint map, float2 uv)
+// A place on a texture. Once moved, it no longer changes evenly from pixel to pixel, so it brings along how it did.
+struct Place {
+  float2 uv;
+  float2 right;
+  float2 down;
+  bool moved;
+};
+
+float4 sample_map(uint map, Place place)
 {
   if (map == no_index) {
     return 1;
   }
   Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(map)];
-  return image.SampleBias(anisotropic_repeat, uv, frame.mip_bias);
+  if (place.moved) {
+    return image.SampleGrad(anisotropic_repeat, place.uv, place.right, place.down);
+  }
+  return image.SampleBias(anisotropic_repeat, place.uv, frame.mip_bias);
+}
+
+Place place_at(float2 uv)
+{
+  Place place = {uv, 0.0.xx, 0.0.xx, false};
+  return place;
 }
 
 // Only depth, with the holes of cutouts.
@@ -118,8 +95,80 @@ void CutoutPS(Corner input)
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Material material = materials[input.material];
   if (material.flags & cutout) {
-    clip(material.color.a * sample_map(material.color_map, input.uv).a - material.cutoff);
+    clip(material.color.a * sample_map(material.color_map, place_at(input.uv)).a - material.cutoff);
   }
+}
+
+// Carvings of a material, seen from a direction or lit from one. Both directions are along the tangent, the third axis
+// and the normal.
+struct Relief {
+  uint map;
+  float level;
+  // How far down the map goes, as a part of the texture along each side.
+  float2 scale;
+  // Where the look ends, from 0 at the surface to 1 at the bottom.
+  float depth;
+};
+
+float relief_depth(Relief relief, float2 uv)
+{
+  Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(relief.map)];
+  return 1 - map.SampleLevel(linear_repeat, uv, relief.level).r;
+}
+
+Relief relief_of(Material material, float2 uv)
+{
+  Relief relief = {material.height_map, 0, 0.0.xx, 0};
+  if (relief.map == no_index) {
+    return relief;
+  }
+  Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(relief.map)];
+  float2 size;
+  float levels;
+  map.GetDimensions(0, size.x, size.y, levels);
+  relief.level = max(map.CalculateLevelOfDetail(linear_repeat, uv) + frame.mip_bias, 0);
+  // Far away it is less deep than a pixel. Let it sink into the surface before that.
+  float pixels = material.height * size.x * exp2(-relief.level);
+  relief.scale = material.height * smoothstep(0.5, 2, pixels) * float2(1, size.x / size.y);
+  return relief;
+}
+
+// Follow the view into the carvings until it meets them.
+float2 look_into(inout Relief relief, float2 uv, float3 view)
+{
+  float2 across = float2(-view.x, view.y) / max(view.z, 0.15) * relief.scale;
+  uint steps = uint(lerp(40, 10, saturate(view.z)));
+  float last_gap = relief_depth(relief, uv);
+  for (uint i = 1; i <= steps; ++i) {
+    float depth = float(i) / steps;
+    float gap = relief_depth(relief, uv + across * depth) - depth;
+    if (gap <= 0) {
+      // Somewhere since the last step it went under. Take both for the ends of a straight slope.
+      relief.depth = depth - -gap / max(last_gap - gap, 1e-5) / steps;
+      return uv + across * relief.depth;
+    }
+    last_gap = gap;
+  }
+  relief.depth = 1;
+  return uv + across;
+}
+
+// The part of the light that other carvings let through to a place among them.
+float relief_light(Relief relief, float2 uv, float3 light)
+{
+  if (relief.scale.x <= 0 || relief.depth <= 0 || light.z <= 0) {
+    return 1;
+  }
+  float2 across = float2(light.x, -light.y) / max(light.z, 0.15) * relief.scale * relief.depth;
+  const uint steps = 16;
+  float blocked = 0;
+  for (uint i = 1; i < steps; ++i) {
+    float part = float(i) / steps;
+    float above = relief.depth * (1 - part) - relief_depth(relief, uv + across * part);
+    // The farther away an edge is, the softer its shadow.
+    blocked = max(blocked, above / (0.02 + 0.15 * part * relief.depth));
+  }
+  return saturate(1 - blocked);
 }
 
 struct Shading {
@@ -327,15 +376,29 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   }
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Material material = materials[input.material];
-  float4 color = material.color * sample_map(material.color_map, input.uv);
-  float3 surface = sample_map(material.surface_map, input.uv).rgb;
-  float3 emission = material.emission * sample_map(material.emission_map, input.uv).rgb;
   float3 normal = normalize(input.normal) * (front ? 1 : -1);
-  if (material.normal_map != no_index) {
-    float2 slope = sample_map(material.normal_map, input.uv).xy * 2 - 1;
+  float3 view = normalize(frame.camera - input.world);
+  Place place = place_at(input.uv);
+  float sun_left = cloud_light(input.world);
+  float3x3 axes = 0;
+  if (material.normal_map != no_index || material.height_map != no_index) {
     float3 tangent = normalize(input.tangent.xyz - normal * dot(normal, input.tangent.xyz));
-    float3 third = cross(normal, tangent) * input.tangent.w;
-    normal = normalize(tangent * slope.x + third * slope.y + normal * sqrt(saturate(1 - dot(slope, slope))));
+    axes = float3x3(tangent, cross(normal, tangent) * input.tangent.w, normal);
+  }
+  Relief relief = relief_of(material, input.uv);
+  if (relief.scale.x > 0) {
+    place.right = ddx(input.uv) * exp2(frame.mip_bias);
+    place.down = ddy(input.uv) * exp2(frame.mip_bias);
+    place.moved = true;
+    place.uv = look_into(relief, input.uv, mul(axes, view));
+    sun_left *= relief_light(relief, place.uv, mul(axes, frame.sun_direction));
+  }
+  float4 color = material.color * sample_map(material.color_map, place);
+  float3 surface = sample_map(material.surface_map, place).rgb;
+  float3 emission = material.emission * sample_map(material.emission_map, place).rgb;
+  if (material.normal_map != no_index) {
+    float2 slope = sample_map(material.normal_map, place).xy * 2 - 1;
+    normal = normalize(mul(float3(slope, sqrt(saturate(1 - dot(slope, slope)))), axes));
   }
 
   float metalness = saturate(material.metalness * surface.b);
@@ -354,9 +417,9 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
       while (bits) {
         Decal decal = decals[part * 32 + firstbitlow(bits)];
         bits &= bits - 1;
-        float3 place = mul(decal.inverse, float4(input.world, 1));
+        float3 inside = mul(decal.inverse, float4(input.world, 1));
         float facing = smoothstep(0.1, 0.4, dot(normal, decal.from));
-        if (any(abs(place) > 1) || facing <= 0) {
+        if (any(abs(inside) > 1) || facing <= 0) {
           continue;
         }
         float4 paint = decal.color;
@@ -365,7 +428,7 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
           Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(decal.color_map)];
           paint *= map.SampleGrad(
             anisotropic_clamp,
-            place.xy * float2(0.5, -0.5) + 0.5,
+            inside.xy * float2(0.5, -0.5) + 0.5,
             mul((float2x3)decal.inverse, right) * half_size,
             mul((float2x3)decal.inverse, down) * half_size);
         }
@@ -379,14 +442,14 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   roughness = clamp(roughness, 0.045, 1);
   Shading s;
   s.normal = normal;
-  s.view = normalize(frame.camera - input.world);
+  s.view = view;
   s.diffuse = color.rgb * (1 - metalness);
   s.specular = lerp(0.04, color.rgb, metalness);
   s.alpha = roughness * roughness;
   s.n_v = max(abs(dot(normal, s.view)), 1e-4);
 
   float3 light = emission;
-  light += reflect_light(s, frame.sun_direction) * frame.sun_color * sun_visibility(input.world, normal, depth);
+  light += reflect_light(s, frame.sun_direction) * frame.sun_color * sun_left * sun_visibility(input.world, normal, depth);
 
   if (frame.light_count) {
     StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];

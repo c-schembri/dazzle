@@ -113,6 +113,18 @@ public:
     return made.value_or(Mesh{});
   }
 
+  /// With colours as they are, and no smaller levels.
+  Texture texture(u32 width, u32 height, std::span<const u32> texels)
+  {
+    auto made = device->create_texture({.format = Format::rgba8_unorm, .width = width, .height = height});
+    REQUIRE(made);
+    if (!made) {
+      return {};
+    }
+    CHECK(device->upload(*made, std::as_bytes(texels)));
+    return *made;
+  }
+
   Material material(const MaterialDesc &desc)
   {
     auto made = renderer_->create_material(desc);

@@ -162,3 +162,54 @@ TEST_CASE("light and mirrors that use rays look as they did")
   table.scene.instances = table.instances;
   compare(settle(studio, table.scene, 48), "rays");
 }
+
+TEST_CASE("bricks carved by a height map look as they did")
+{
+  Studio studio(RendererOptions{});
+  // Rows of two bricks, each row half a brick further, with round edges and mortar between them.
+  constexpr u32 size = 128;
+  std::vector<u32> colors;
+  std::vector<u32> heights;
+  for (u32 i = 0; i < size * size; ++i) {
+    auto row = i / size / 32;
+    auto x = (i % size + row % 2 * 32) % 64;
+    auto y = i / size % 32;
+    auto edge = static_cast<f32>(std::min({x, 63 - x, y, 31 - y}));
+    auto height = std::clamp((edge - 1) / 4, 0.0f, 1.0f);
+    bool brick = height > 0.1f;
+    colors.push_back(brick ? rgba(170, 75 + row * 8, 55) : rgba(150, 145, 135));
+    auto level = static_cast<u32>(std::sqrt(height) * 255);
+    heights.push_back(rgba(level, level, level));
+  }
+  auto wall = studio.material({
+    .color_map = studio.texture(size, size, colors),
+    .roughness = 0.8f,
+    .height_map = studio.texture(size, size, heights),
+    .height = 0.06f,
+  });
+  Instance instances[] = {
+    {studio.cube, wall, transform({-1.2f, 0, -4}, rotation({0, 1, 0}, 0.9f))},
+    {studio.cube, wall, transform({1.5f, 0, -4.5f}, rotation({0, 1, 0}, -0.2f))},
+    {studio.cube, studio.white, transform({0, -1.5f, -4}, {}, {6, 0.5f, 6})},
+  };
+  Scene scene{
+    .camera = {.position = {0, 0.8f, 0}, .rotation = look_at({0, 0.8f, 0}, {0, -0.1f, -4}), .field_of_view = 1},
+    .instances = instances,
+    .sun = {.direction = normalize({0.8f, 0.7f, 0.6f}), .intensity = 3},
+  };
+  compare(settle(studio, scene), "bricks");
+}
+
+TEST_CASE("the shadows of clouds on land look as they did")
+{
+  Studio studio(RendererOptions{});
+  auto land = studio.material({.color = {0.25f, 0.4f, 0.15f, 1}, .roughness = 1});
+  Instance ground{studio.cube, land, transform({0, -1, 0}, {}, {30000, 1, 30000})};
+  Scene scene{
+    .camera = {.position = {0, 900, 0}, .rotation = look_at({0, 900, 0}, {0, 500, -2000}), .field_of_view = 1.1f},
+    .instances = std::span(&ground, 1),
+    .sun = {.direction = normalize({0.4f, 1, -0.5f}), .intensity = 3, .shadows = false},
+    .clouds = {.cover = 0.45f},
+  };
+  compare(settle(studio, scene, 32), "land");
+}
