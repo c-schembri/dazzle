@@ -16,6 +16,10 @@
 #include <dazzle/gpu.hpp>
 #endif
 
+#ifdef DAZZLE_HAS_COMPRESS
+#include <dazzle/compress.hpp>
+#endif
+
 #ifdef DAZZLE_HAS_SHADERS
 #include <dazzle/shaders.hpp>
 #endif

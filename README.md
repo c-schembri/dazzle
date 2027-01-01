@@ -54,7 +54,7 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
-Visual Studio 2022 is all you need. CMake downloads the Direct3D runtime, the shader compiler and the memory allocator.
+Visual Studio 2022 is all you need. CMake downloads the Direct3D runtime, the shader compiler and the other libraries.
 
 ## More
 
@@ -62,6 +62,7 @@ Visual Studio 2022 is all you need. CMake downloads the Direct3D runtime, the sh
 - [Windows and input](modules/window/README.md)
 - [Drawing a scene](modules/render/README.md)
 - [Shaders at run time](modules/shaders/README.md)
+- [Compressed textures](modules/compress/README.md)
 - [Dear ImGui](modules/imgui/README.md)
 - [Threads](docs/threads.md)
 - [What is done and what is not](docs/status.md)

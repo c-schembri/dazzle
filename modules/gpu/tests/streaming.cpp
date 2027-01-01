@@ -136,6 +136,60 @@ TEST_CASE("evicted objects come back with their content")
   CHECK(device.read<u32>(readback) == values);
 }
 
+TEST_CASE("textures leave memory when there is no room, and come back when they are used")
+{
+  TestDevice device;
+  constexpr u32 side = 256;
+  std::vector<Texture> textures;
+  for (u32 i = 0; i < 4; ++i) {
+    auto texture = device->create_texture({.width = side, .height = side, .evictable = true});
+    REQUIRE(texture);
+    textures.push_back(texture.value_or(Texture{}));
+    std::vector<u32> pixels(side * side, i + 1);
+    CHECK(device->upload(textures.back(), std::as_bytes(std::span(pixels))));
+  }
+  auto size = device->memory(textures[0]);
+  CHECK(size >= side * side * 4);
+  Residency residency(*device, size * 5 / 2);
+  for (auto texture : textures) {
+    residency.add(texture);
+  }
+  // Only two fit. Whichever a frame reads holds what it always did.
+  auto read = [&](std::vector<u32> wanted, u32 leaving) {
+    std::vector<Readback> readbacks;
+    device.frame([&](Frame &frame) {
+      for (auto i : wanted) {
+        CHECK(residency.use(textures[i]));
+        readbacks.push_back(frame.read_back(textures[i]));
+      }
+      CHECK(residency.update() == leaving);
+    });
+    for (std::size_t i = 0; i < wanted.size(); ++i) {
+      auto pixels = device.read<u32>(readbacks[i]);
+      CHECK(pixels.front() == wanted[i] + 1);
+      CHECK(pixels.back() == wanted[i] + 1);
+    }
+  };
+  // More are in use than fit, and nothing can go.
+  read({0, 1, 2, 3}, 0);
+  read({3}, 2);
+  CHECK_FALSE(residency.resident(textures[0]));
+  CHECK_FALSE(residency.resident(textures[1]));
+  CHECK(residency.resident(textures[2]));
+  read({0}, 1);
+  CHECK_FALSE(residency.resident(textures[2]));
+  CHECK(residency.resident(textures[3]));
+  read({1, 2}, 2);
+  read({1, 2}, 0);
+  CHECK(residency.remove(textures[3]));
+  CHECK_FALSE(residency.resident(textures[3]));
+  Readback readback;
+  device.frame([&](Frame &frame) {
+    readback = frame.read_back(textures[3]);
+  });
+  CHECK(device.read<u32>(readback).front() == 4);
+}
+
 TEST_CASE("work graphs start their own work")
 {
   TestDevice device;

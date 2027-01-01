@@ -26,7 +26,10 @@ if("gpu" IN_LIST DAZZLE_ENABLED_MODULES)
   endif()
 endif()
 
-if(DAZZLE_BUILD_TESTS AND "render" IN_LIST DAZZLE_ENABLED_MODULES AND "imgui" IN_LIST DAZZLE_ENABLED_MODULES)
+# The program in there uses every module.
+list(LENGTH DAZZLE_ENABLED_MODULES enabled_count)
+list(LENGTH DAZZLE_ALL_MODULES all_count)
+if(DAZZLE_BUILD_TESTS AND enabled_count EQUAL all_count)
   add_test(NAME dazzle_package_tests COMMAND "${CMAKE_COMMAND}"
     "-DDAZZLE_BINARY_DIR=${PROJECT_BINARY_DIR}"
     "-DDAZZLE_WORK=${PROJECT_BINARY_DIR}/package-tests/$<CONFIG>"

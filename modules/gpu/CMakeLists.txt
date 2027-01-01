@@ -10,7 +10,7 @@ target_compile_options(dazzle_memory_allocator PRIVATE /W0 /EHs-c-)
 target_compile_definitions(dazzle_memory_allocator PRIVATE _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX)
 
 add_library(dazzle_gpu STATIC
-  src/copy.cpp src/device.cpp src/format.cpp src/frame.cpp src/image.cpp src/mips.cpp src/pass.cpp src/pipeline.cpp src/rays.cpp src/resource.cpp
+  src/copy.cpp src/device.cpp src/format.cpp src/frame.cpp src/image.cpp src/mips.cpp src/pass.cpp src/pipeline.cpp src/rays.cpp src/residency.cpp src/resource.cpp
   src/streaming.cpp src/swapchain.cpp src/temporary.cpp $<TARGET_OBJECTS:dazzle_memory_allocator>)
 dazzle_module(gpu)
 target_include_directories(dazzle_gpu PRIVATE "${DAZZLE_agility_DIR}/include" "${DAZZLE_memory_DIR}/include")

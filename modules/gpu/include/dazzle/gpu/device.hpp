@@ -82,6 +82,8 @@ public:
 
   const Capabilities &capabilities() const noexcept;
   MemoryInfo memory() const;
+  /// Bytes that one texture takes. Zero for sparse textures.
+  u64 memory(Texture texture) const;
 
   Result<Texture> create_texture(const TextureDesc &desc);
   Result<Buffer> create_buffer(const BufferDesc &desc);
@@ -129,7 +131,7 @@ public:
   Result<Texture> create_feedback(Texture texture, u32 region);
 
   /// Move something evictable out of video memory once the GPU has finished with it, or back in, which blocks. Frames
-  /// must not use it in between. Every evict() needs one make_resident().
+  /// must not use it in between. Every evict() needs one make_resident(). Residency does this by itself.
   void evict(Texture texture);
   void evict(Buffer buffer);
   Result<void> make_resident(Texture texture);

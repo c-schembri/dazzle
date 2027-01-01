@@ -6,7 +6,7 @@ Tested on an AMD Radeon RX 9070 XT and on WARP, both with validation. Nothing ha
 | --- | --- | --- |
 | Window | Own thread, DPI, displays, borderless, raw mouse, text, input methods, clipboard, drops, XInput with rumble, DualShock 4 and DualSense (never tried with a real one) | Other controllers |
 | Device | Card choice, capabilities, Agility SDK, validation, crash reports, loss | |
-| Resources | All texture kinds, bindless, uploads, readback, temporary memory, budgets, sparse textures, sampler feedback, eviction by hand | Automatic eviction, DirectStorage, block compression |
+| Resources | All texture kinds, bindless, uploads, readback, temporary memory, budgets, sparse textures, sampler feedback, eviction by hand or by use, block compression | DirectStorage, compressing HDR pictures |
 | Passes | Graphics, compute, async compute, copies, parallel recording, indirect, mesh shaders, shading rate, ray tracing, work graphs | Upscalers from card makers, frame generation |
 | Shaders | Build step, variants, background pipelines, disk cache, replacing pipelines, compiling at run time, reflection, watching files | |
 | Display | VSync, tearing, latency, HDR, frame limiter | |

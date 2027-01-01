@@ -26,7 +26,7 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
 ## Modules
 
 - `core <- window`, `core <- gpu`. The window and GPU modules do not know each other.
-- `gpu <- shaders`, `gpu <- render`, `{window, gpu} <- imgui`. These three are optional.
+- `gpu <- shaders`, `gpu <- render`, `gpu <- compress`, `{window, gpu} <- imgui`. These are optional.
 - Never let an indirect draw replace only some values of a root parameter: the AMD driver clears the others.
 - Add every new public header to `modules/core/umbrella/dazzle`, unless another header there includes it.
 - Each module lives in `modules/<name>/` with its headers, sources, tests and examples.

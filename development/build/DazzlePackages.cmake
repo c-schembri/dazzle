@@ -40,3 +40,22 @@ if("imgui" IN_LIST DAZZLE_MODULES)
   FetchContent_MakeAvailable(dazzle_imgui_source)
   set(DAZZLE_imgui_DIR "${dazzle_imgui_source_SOURCE_DIR}" CACHE INTERNAL "")
 endif()
+
+if("compress" IN_LIST DAZZLE_MODULES)
+  # Only the few files of the encoder that are needed, because the repository is full of pictures.
+  set(DAZZLE_bc7enc_DIR "${PROJECT_BINARY_DIR}/_deps/bc7enc" CACHE INTERNAL "")
+  set(bc7enc_files
+    bc7enc.cpp b90444a091530a13c61fa6375583fcc9bc9ca47e474fd71f818876de68c1b581
+    bc7enc.h f40f4a956ed6a8845b7909e83831de09512424408b32ca29551bf49aee2fecf6
+    rgbcx.cpp 059243ce8e8e3ec634bc1e3da3996115aaf36196a8d75a24d3dbb3c8bfe0ca98
+    rgbcx.h 111bd4c0211eca172bec9d757e2e597a47c4e4731bb122c9e8761dca85711bba
+    rgbcx_table4.h 5051cf4ce17cb1f9d011ef788b7c8d174f2270532da0514c9f394830bab72f36
+    rgbcx_table4_small.h d484802656fb7f2249674263bbb14399ab9ccb2a997ac0030e51b17a4bf8595f
+    LICENSE b3e843763e8d3bdeb0f469ecd4107fc32b5fa27ebee1af10d2066bc339292800)
+  while(bc7enc_files)
+    list(POP_FRONT bc7enc_files file hash)
+    file(DOWNLOAD
+      "https://raw.githubusercontent.com/richgel999/bc7enc_rdo/2ec7ff3da56b174336d581a75cace56ebb3d68ff/${file}"
+      "${DAZZLE_bc7enc_DIR}/${file}" EXPECTED_HASH SHA256=${hash} TLS_VERIFY ON)
+  endwhile()
+endif()
