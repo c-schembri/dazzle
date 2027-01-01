@@ -830,6 +830,84 @@ TEST_CASE("a smaller picture grows into nearly the same as a full one")
   CHECK(difference(grown) < difference(rough) * 0.5);
 }
 
+TEST_CASE("another upscaler can finish the picture")
+{
+  struct Swap {
+    Studio *studio = nullptr;
+    Pipeline pipeline;
+    std::vector<UpscaleInput> seen;
+  };
+
+  Swap swap;
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  options.upscaler = {
+    .record =
+      [](void *context, ComputePass &pass, const UpscaleInput &input) {
+        auto &swap = *static_cast<Swap *>(context);
+        auto &device = swap.studio->device;
+        swap.seen.push_back(input);
+        pass.bind(swap.pipeline);
+
+        struct {
+          u32 source;
+          u32 motion;
+          u32 depth;
+          u32 target;
+          Vec2 size;
+        } constants{
+          device->sampled(input.light),
+          device->sampled(input.motion),
+          device->sampled(input.depth),
+          device->storage(input.output),
+          {static_cast<f32>(input.output_width), static_cast<f32>(input.output_height)},
+        };
+
+        pass.constants(constants);
+        pass.dispatch((input.output_width + 7) / 8, (input.output_height + 7) / 8);
+      },
+    .context = &swap,
+  };
+  Studio studio(options);
+  swap.studio = &studio;
+  swap.pipeline = studio.device.compute("SwapCS");
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0, 0}});
+  Instance instance{studio.cube, glow, transform({0, 0, -6})};
+  Scene scene{
+    .camera = {.field_of_view = 1},
+    .instances = std::span(&instance, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+    .render_scale = 0.5f,
+  };
+  auto picture = studio.draw(scene);
+  CHECK(picture.at(0.5f, 0.5f, 0) < 20);
+  CHECK(picture.at(0.5f, 0.5f, 1) < 20);
+  CHECK(picture.at(0.5f, 0.5f, 2) > 150);
+  CHECK(picture.at(0.1f, 0.5f, 2) == 0);
+  // It moved half a metre to the left, which is about 0.09 of the picture at this distance.
+  instance.transform = transform({-0.5f, 0, -6});
+  instance.last_transform = transform({0, 0, -6});
+  picture = studio.draw(scene);
+  CHECK(picture.at(0.45f, 0.5f, 1) > 150);
+  scene.cut = true;
+  studio.draw(scene);
+
+  REQUIRE(swap.seen.size() == 3);
+  if (swap.seen.size() == 3) {
+    CHECK(swap.seen[0].width == side / 2);
+    CHECK(swap.seen[0].output_height == side);
+    CHECK(swap.seen[0].reset);
+    CHECK_FALSE(swap.seen[1].reset);
+    CHECK(swap.seen[2].reset);
+    CHECK(swap.seen[0].output != swap.seen[1].output);
+    for (auto &input : swap.seen) {
+      CHECK(std::abs(input.jitter.x) <= 0.5f);
+      CHECK(std::abs(input.jitter.y) <= 0.5f);
+    }
+  }
+}
+
 TEST_CASE("the scaler finds a size that fits the time")
 {
   ResolutionScaler scaler(10, 0.5f, 1);

@@ -1898,24 +1898,46 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       {*depth, Access::sampled},
       {finished, Access::storage},
     };
-    if (continues) {
-      uses.emplace_back(past, Access::sampled);
+    if (auto &upscaler = impl.options.upscaler) {
+      auto pass = frame.compute({.name = "Upscale", .uses = uses});
+      upscaler.record(
+        upscaler.context,
+        pass,
+        {
+          .light = *light,
+          .depth = *depth,
+          .motion = *motion,
+          .output = finished,
+          .width = width,
+          .height = height,
+          .output_width = description.width,
+          .output_height = description.height,
+          .jitter = {jitter.x * 0.5f * target_size.x, jitter.y * -0.5f * target_size.y},
+          .near_distance = scene.camera.near_distance,
+          .field_of_view = scene.camera.field_of_view,
+          .seconds = scene.seconds,
+          .reset = !continues,
+        });
+    } else {
+      if (continues) {
+        uses.emplace_back(past, Access::sampled);
+      }
+      impl.effect(
+        frame,
+        "Antialias",
+        impl.pipelines.antialias,
+        uses,
+        {
+          .source = device.sampled(*light),
+          .target = device.storage(finished),
+          .depth = device.sampled(*depth),
+          .motion = device.sampled(*motion),
+          .history = device.sampled(past),
+          .flag = continues,
+          .size = output_size,
+        },
+        frame_data);
     }
-    impl.effect(
-      frame,
-      "Antialias",
-      impl.pipelines.antialias,
-      uses,
-      {
-        .source = device.sampled(*light),
-        .target = device.storage(finished),
-        .depth = device.sampled(*depth),
-        .motion = device.sampled(*motion),
-        .history = device.sampled(past),
-        .flag = continues,
-        .size = output_size,
-      },
-      frame_data);
   }
   if (impl.options.automatic_exposure) {
     impl.effect(

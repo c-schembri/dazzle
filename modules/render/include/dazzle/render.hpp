@@ -7,6 +7,44 @@
 
 namespace dazzle {
 
+/// What an Upscaler makes a finished picture from.
+struct UpscaleInput {
+  /// Linear light in rgba16_float, before exposure and tone mapping.
+  Texture light;
+  /// Runs from 1 at the near distance to 0 infinitely far away.
+  Texture depth;
+  /// How far each place moved since the last picture, as a part of the width and height, to the right and down.
+  /// Subtract it to find where the place was. Leaves out the jitter.
+  Texture motion;
+  /// Write linear light to this one, in rgba16_float. It keeps its content for one more picture.
+  Texture output;
+  u32 width = 0;
+  u32 height = 0;
+  u32 output_width = 0;
+  u32 output_height = 0;
+  /// How far the samples of this picture moved everything, in drawn pixels, to the right and down.
+  Vec2 jitter;
+  f32 near_distance = 0;
+  /// From the lower to the upper edge, in radians.
+  f32 field_of_view = 0;
+  f32 seconds = 0;
+  /// This picture has nothing to do with the last one.
+  bool reset = false;
+};
+
+/// Takes the place of the antialiasing and scaling of Dazzle, for libraries such as DLSS, FSR and XeSS.
+struct Upscaler {
+  /// Called in every draw() with a pass that may read the inputs and write the output. Libraries record into
+  /// Pass::native_list() with Device::native_resource(), and need not put back any state.
+  void (*record)(void *context, ComputePass &pass, const UpscaleInput &input) = nullptr;
+  void *context = nullptr;
+
+  explicit operator bool() const noexcept
+  {
+    return record;
+  }
+};
+
 struct RendererOptions {
   /// Of the texture that draw() draws into.
   Format target = Format::rgba8_srgb;
@@ -30,6 +68,8 @@ struct RendererOptions {
   f32 level_error = 0.5f;
   /// Smooth edges by blending each picture with earlier ones.
   bool antialiasing = true;
+  /// Does that instead, if there is one. Ignored without antialiasing.
+  Upscaler upscaler;
   /// Darken corners and creases that little light of the sky gets into.
   bool ambient_occlusion = true;
   /// Mirror what the last picture showed in smooth surfaces. Things outside of it are missing, and give way to the sky.

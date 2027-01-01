@@ -28,6 +28,7 @@ scene, for example from a physics step, while another draws this one.
 - `Scene::decals` paint surfaces, and `Scene::particles` are flat pictures that the program moves.
 - `Scene::render_scale` draws fewer pixels and lets antialiasing fill in the rest. `ResolutionScaler` picks it from the time
   that the GPU took.
+- `RendererOptions::upscaler` hands the picture to another library, such as DLSS, FSR or XeSS. Dazzle brings none of them.
 - `create_environment()` takes an HDR picture of the whole world. Put it into `Sky::environment` to show it and light the
   scene with it. Loading picture files is up to the program.
 - Smooth surfaces mirror what the last picture showed. That needs antialiasing, and things outside the picture are
