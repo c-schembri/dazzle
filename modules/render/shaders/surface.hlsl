@@ -273,6 +273,32 @@ float4 trace_picture(float3 start, float3 normal, float3 direction, float2 pixel
   return 0;
 }
 
+// Light that arrives from other surfaces and the sky, from a smaller picture. Alpha is zero where that shows something
+// else than this surface.
+float4 bounced_light(float2 uv, float3 position, float3 normal)
+{
+  Texture2D<float4> light = ResourceDescriptorHeap[frame.bounced];
+  Texture2D<float4> guides = ResourceDescriptorHeap[frame.bounce_guide];
+  float2 size;
+  light.GetDimensions(size.x, size.y);
+  float2 place = uv * size - 0.5;
+  int2 corner = int2(floor(place));
+  float2 part = place - corner;
+  float distance = dot(position - frame.camera, -frame.view[2].xyz);
+  float3 sum = 0;
+  float weights = 0;
+  for (uint i = 0; i < 4; ++i) {
+    int2 step = int2(i & 1, i >> 1);
+    int2 texel = clamp(corner + step, 0, int2(size) - 1);
+    float4 guide = guides.Load(int3(texel, 0));
+    float2 weight = lerp(1 - part, part, step) + 0.01;
+    float alike = saturate(1 - abs(guide.w - distance) / (0.05 * distance)) * saturate(dot(guide.xyz, normal));
+    sum += light.Load(int3(texel, 0)).rgb * weight.x * weight.y * alike;
+    weights += weight.x * weight.y * alike;
+  }
+  return float4(sum / max(weights, 1e-5), saturate(weights * 20));
+}
+
 Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 {
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
@@ -369,6 +395,10 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 
   // The sky lights the rest. Rough surfaces see a wide part of it.
   float3 around = sky_light(normal) * open;
+  if (frame.bounced != no_index) {
+    float4 bounced = bounced_light(input.position.xy / frame.size, input.world, normal);
+    around = lerp(around, bounced.rgb * surface.r, bounced.a);
+  }
   float3 way = reflect(-s.view, normal);
   float3 mirrored = 0;
   if (frame.environment != no_index) {

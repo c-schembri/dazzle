@@ -75,7 +75,10 @@ struct FrameData {
   // The last picture before tone mapping, or no_index.
   uint last_light;
   uint scene_depth;
-  uint3 padding;
+  // Light that bounced, with its guide, and the indices of all triangles.
+  uint bounced;
+  uint bounce_guide;
+  uint indices;
   float4 environment_waves[9];
 };
 
@@ -239,4 +242,32 @@ float3 sky_color(float3 direction)
   float up = direction.y;
   float3 above = lerp(frame.horizon, frame.zenith, sqrt(saturate(up)));
   return lerp(above, frame.ground, smoothstep(0, 0.05, -up));
+}
+
+// Where a pixel is in front of the camera, with y up and z backwards.
+float3 view_position(Texture2D<float> depths, float2 uv)
+{
+  float distance = frame.near_distance / max(depths.SampleLevel(nearest_clamp, uv, 0), 1e-7);
+  return float3((uv * float2(2, -2) + float2(-1, 1) - frame.jitter) / frame.projection * distance, -distance);
+}
+
+float3 view_normal(Texture2D<float> depths, float2 uv, float3 center)
+{
+  float2 pixel = 1 / frame.size;
+  // The nearer neighbour on each axis, so edges do not bend the normal.
+  float3 right = view_position(depths, uv + float2(pixel.x, 0)) - center;
+  float3 left = center - view_position(depths, uv - float2(pixel.x, 0));
+  float3 up = view_position(depths, uv - float2(0, pixel.y)) - center;
+  float3 down = center - view_position(depths, uv + float2(0, pixel.y));
+  // There is nothing beyond the border of the picture.
+  bool2 first = uv < pixel;
+  bool2 last = uv > 1 - pixel;
+  bool use_right = first.x || (!last.x && abs(right.z) < abs(left.z));
+  bool use_up = last.y || (!first.y && abs(up.z) < abs(down.z));
+  return normalize(cross(use_right ? right : left, use_up ? up : down));
+}
+
+float3 view_to_world(float3 position)
+{
+  return mul(transpose((float3x3)frame.view), position) + frame.camera;
 }

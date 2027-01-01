@@ -75,7 +75,9 @@ struct FrameData {
   f32 environment_strength;
   u32 last_light;
   u32 scene_depth;
-  std::array<u32, 3> padding;
+  u32 bounced;
+  u32 bounce_guide;
+  u32 indices;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 

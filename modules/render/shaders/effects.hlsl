@@ -19,13 +19,6 @@ float luminance(float3 color)
   return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
-// Where a pixel is in front of the camera, with y up and z backwards.
-float3 view_position(Texture2D<float> depths, float2 uv)
-{
-  float distance = frame.near_distance / max(depths.SampleLevel(nearest_clamp, uv, 0), 1e-7);
-  return float3((uv * float2(2, -2) + float2(-1, 1) - frame.jitter) / frame.projection * distance, -distance);
-}
-
 // How much of the sky nearby surfaces hide, found by walking over the depth in a few directions and measuring how
 // high the horizon rises on both sides.
 [numthreads(8, 8, 1)]
@@ -38,14 +31,8 @@ void OcclusionCS(uint3 id : SV_DispatchThreadID)
     target[id.xy] = 1;
     return;
   }
-  float2 pixel = 1 / frame.size;
   float3 center = view_position(depths, uv);
-  // The nearer neighbour on each axis, so edges do not bend the normal.
-  float3 right = view_position(depths, uv + float2(pixel.x, 0)) - center;
-  float3 left = center - view_position(depths, uv - float2(pixel.x, 0));
-  float3 up = view_position(depths, uv - float2(0, pixel.y)) - center;
-  float3 down = center - view_position(depths, uv + float2(0, pixel.y));
-  float3 normal = normalize(cross(abs(right.z) < abs(left.z) ? right : left, abs(up.z) < abs(down.z) ? up : down));
+  float3 normal = view_normal(depths, uv, center);
   float3 view = normalize(-center);
 
   const float radius = 1.5;

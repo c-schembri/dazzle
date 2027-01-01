@@ -1,8 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "ranges.hpp"
 #include "support.hpp"
+#include "view.hpp"
 #include <dazzle/gpu/image.hpp>
 #include <dazzle/render.hpp>
+#include <format>
 
 using namespace dazzle;
 using namespace dazzle::test;
@@ -98,7 +100,9 @@ public:
       readback = frame.read_back(target);
     });
     Picture out{device.read<u32>(readback)};
-    if (auto *path = std::getenv("DAZZLE_TEST_PICTURE")) {
+    if (auto *folder = std::getenv("DAZZLE_TEST_PICTURE")) {
+      static u32 number = 0;
+      auto path = std::format("{}/{:03}.png", folder, number++);
       CHECK(save_png(path, std::as_bytes(std::span(out.pixels)), side, side));
     }
     return out;
@@ -932,4 +936,78 @@ TEST_CASE("smooth floors mirror what the picture shows")
   CHECK(with.at(0.5f, 0.5f + 2 * 0.0832f, 0) < 30);
   CHECK(draw(false, 0.05f).at(0.5f, mirrored, 0) < 20);
   CHECK(draw(true, 0.9f).at(0.5f, mirrored, 0) < 20);
+}
+
+TEST_CASE("rays carry light from surface to surface and into the shade")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  options.ray_traced_light = true;
+  Studio studio(options);
+  if (!studio.device->capabilities().inline_ray_tracing) {
+    return;
+  }
+  auto red = studio.material({.color = {0.9f, 0.05f, 0.05f, 1}, .roughness = 1});
+  auto lamp = studio.material({.color = {0, 0, 0, 1}, .emission = {0, 0, 3}});
+  std::vector<Instance> instances{
+    {studio.cube, studio.white, transform({0, -2, -10}, {}, {8, 1, 8})},
+    {studio.cube, red, transform({3, 1, -10}, {}, {0.2f, 2, 4})},
+  };
+  // The sun shines along the floor, and only the wall gets any.
+  Scene scene{
+    .camera = {.position = {-3, 5, -2}, .rotation = look_at({-3, 5, -2}, {1, -1, -10}), .field_of_view = 1},
+    .instances = instances,
+    .sun = {.direction = {-1, 0, 0}, .color = {1, 1, 1}, .intensity = 4, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto camera = detail::camera_view(scene.camera, 1);
+  auto settle = [&] {
+    Picture picture;
+    for (u32 i = 0; i < 40; ++i) {
+      picture = studio.draw(scene);
+    }
+    return picture;
+  };
+  auto at = [&](const Picture &picture, Vec3 p, u32 channel) {
+    auto &m = camera.view_projection;
+    auto sum = [&](f32 Vec4::*part) {
+      return m[0].*part * p.x + m[1].*part * p.y + m[2].*part * p.z + m[3].*part;
+    };
+    auto w = sum(&Vec4::w);
+    return picture.at(sum(&Vec4::x) / w * 0.5f + 0.5f, 0.5f - sum(&Vec4::y) / w * 0.5f, channel);
+  };
+  Vec3 near_wall{1.8f, -1, -10};
+  Vec3 far_off{-4, -1, -12};
+  auto picture = settle();
+  CHECK(at(picture, near_wall, 0) > 60);
+  CHECK(at(picture, near_wall, 0) > at(picture, near_wall, 1) + 30);
+  CHECK(at(picture, near_wall, 0) > at(picture, far_off, 0) + 20);
+  // Most rays from here miss the wall, and what the few others bring must not get lost. It is 0.019 of full light.
+  CHECK(picture.at(0.07f, 0.42f, 0) >= 20);
+  // The border has no neighbours on one side, and must look like the rows next to it.
+  CHECK(std::abs(picture.at(0.5f, 0.999f, 0) - picture.at(0.5f, 0.98f, 0)) < 8);
+
+  // Glowing surfaces light others, and stop when they are gone.
+  instances.push_back({studio.cube, lamp, transform({-4, 0, -12}, {}, {0.5f, 0.5f, 0.5f})});
+  scene.instances = instances;
+  scene.sun.intensity = 0;
+  picture = settle();
+  CHECK(at(picture, {-3, -1, -11}, 2) > 60);
+  CHECK(at(picture, {-3, -1, -11}, 2) > at(picture, {-3, -1, -11}, 0) + 50);
+  instances.pop_back();
+  scene.instances = instances;
+  scene.cut = true;
+  studio.draw(scene);
+  scene.cut = false;
+  CHECK(at(settle(), {-3, -1, -11}, 2) < 20);
+
+  // Under a roof there is less light from the sky than outside.
+  instances[1] = {studio.cube, studio.white, transform({2.5f, 0.5f, -10}, {}, {2.5f, 0.2f, 4})};
+  scene.sky = {{0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}};
+  scene.camera = {.position = {-6, 1, -10}, .rotation = look_at({-6, 1, -10}, {0, -1, -10}), .field_of_view = 1};
+  camera = detail::camera_view(scene.camera, 1);
+  picture = settle();
+  CHECK(at(picture, {-2, -1, -10}, 1) > 110);
+  CHECK(at(picture, {2.5f, -1, -10}, 1) < at(picture, {-2, -1, -10}, 1) * 0.8f);
+  CHECK(at(picture, {2.5f, -1, -10}, 1) > 10);
 }

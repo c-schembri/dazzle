@@ -35,6 +35,10 @@ struct RendererOptions {
   /// Mirror what the last picture showed in smooth surfaces. Things outside of it are missing, and give way to the sky.
   /// Needs antialiasing.
   bool screen_reflections = true;
+  /// Follow light from surface to surface with rays, so that lit walls light a room and closed rooms are dark. Takes
+  /// the place of ambient occlusion. Things with joints or morph weights and blended surfaces do not take part, and
+  /// cutouts have no holes. Does nothing without Capabilities::inline_ray_tracing.
+  bool ray_traced_light = false;
   /// Part of the light that spreads around bright places. Zero turns it off.
   f32 bloom = 0.04f;
   /// Adapt to how bright the scene is, like an eye.

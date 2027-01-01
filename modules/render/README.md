@@ -32,6 +32,8 @@ scene, for example from a physics step, while another draws this one.
   scene with it. Loading picture files is up to the program.
 - Smooth surfaces mirror what the last picture showed. That needs antialiasing, and things outside the picture are
   missing.
+- `RendererOptions::ray_traced_light` lets light bounce from surface to surface. It averages over about 30 pictures, so a
+  lamp that goes out fades within half a second.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 
