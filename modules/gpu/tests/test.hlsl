@@ -129,3 +129,104 @@ void FullMS(uint id : SV_GroupThreadID, out vertices Varyings corners[3], out in
   corners[id].color = float4(0, 1, 0, 1);
   triangles[0] = uint3(0, 1, 2);
 }
+
+// A strip of full meshlets, as large as they may be: 64 vertices and 124 triangles, half of which have no area. The
+// amplification shader runs in two groups of 32 threads, which start 32 meshes each.
+struct StripPayload {
+  uint first;
+  uint places[32];
+};
+
+groupshared StripPayload strips;
+groupshared uint strip_count;
+
+[numthreads(32, 1, 1)]
+void StripsAS(uint index : SV_GroupIndex, uint group : SV_GroupID)
+{
+  if (index == 0) {
+    strip_count = 0;
+    strips.first = group * 32;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (group < 2) {
+    uint slot;
+    InterlockedAdd(strip_count, 1, slot);
+    strips.places[slot] = index;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  DispatchMesh(strip_count, 1, 1, strips);
+}
+
+[outputtopology("triangle")]
+[numthreads(64, 1, 1)]
+void StripsMS(
+  uint index : SV_GroupIndex,
+  uint group : SV_GroupID,
+  in payload StripPayload input,
+  out vertices Varyings corners[64],
+  out indices uint3 triangles[124])
+{
+  SetMeshOutputCounts(64, 124);
+  float place = (input.first + input.places[group] + (index >> 1) / 31.0) / 32 - 1;
+  corners[index].position = float4(place, index & 1 ? 1 : -1, 0.5, 1);
+  corners[index].color = float4(0, 1, 0, 1);
+  for (uint i = index; i < 124; i += 64) {
+    triangles[i] = i < 62 ? uint3(i, i + 1, i + 2) : uint3(0, 0, 0);
+  }
+}
+
+// One pixel of 16 for each mesh shader. The constant holds the pixel in its second byte and how many there are in the
+// first. Nothing here can run for long, whatever the constant is.
+struct CellPayload {
+  uint constant;
+};
+
+groupshared CellPayload cells;
+
+[numthreads(1, 1, 1)]
+void CellsAS()
+{
+  cells.constant = draw_constant;
+  DispatchMesh(draw_constant & 3, 1, 1, cells);
+}
+
+Varyings cell(uint place, uint seen, uint vertex)
+{
+  Varyings corner;
+  float left = (place % 16) / 8.0 - 1;
+  corner.position = float4(left + (vertex & 1) / 8.0, vertex & 2 ? 1 : -1, 0.5, 1);
+  // What the amplification and the mesh shader found.
+  corner.color = float4((seen >> 16 & 255) / 255.0, (draw_constant >> 16 & 255) / 255.0, 0, 1);
+  return corner;
+}
+
+[outputtopology("triangle")]
+[numthreads(4, 1, 1)]
+void CellsMS(
+  uint id : SV_GroupThreadID,
+  uint group : SV_GroupID,
+  in payload CellPayload input,
+  out vertices Varyings corners[4],
+  out indices uint3 triangles[2])
+{
+  SetMeshOutputCounts(4, 2);
+  corners[id] = cell((input.constant >> 8) + group, input.constant, id);
+  if (id < 2) {
+    triangles[id] = uint3(id, id + 1, id + 2);
+  }
+}
+
+[outputtopology("triangle")]
+[numthreads(4, 1, 1)]
+void AloneMS(
+  uint id : SV_GroupThreadID,
+  uint group : SV_GroupID,
+  out vertices Varyings corners[4],
+  out indices uint3 triangles[2])
+{
+  SetMeshOutputCounts(4, 2);
+  corners[id] = cell((draw_constant >> 8) + group, draw_constant, id);
+  if (id < 2) {
+    triangles[id] = uint3(id, id + 1, id + 2);
+  }
+}

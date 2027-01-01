@@ -492,6 +492,143 @@ TEST_CASE("mesh shaders draw without vertices")
   CHECK(device.read<u32>(readback) == std::vector<u32>(16, rgba(0, 255, 0)));
 }
 
+TEST_CASE("indirect mesh draws bring one constant to every stage")
+{
+  TestDevice device;
+  if (!device->capabilities().mesh_shaders) {
+    return;
+  }
+  auto constant = [](u32 value, u32 place, u32 count) {
+    return value << 16 | place << 8 | count;
+  };
+  for (bool amplified : {false, true}) {
+    GraphicsPipelineDesc desc{.cull = Cull::none};
+    if (amplified) {
+      desc.amplification = TestDevice::shader("CellsAS");
+    }
+    desc.mesh = TestDevice::shader(amplified ? "CellsMS" : "AloneMS");
+    desc.pixel = TestDevice::shader("VertexPS");
+    desc.colors = {{Format::rgba8_unorm}};
+    auto pipeline = device->create_pipeline(desc);
+    REQUIRE(pipeline);
+    if (!pipeline) {
+      return;
+    }
+    // Without the other stage, the draw itself says how many there are.
+    auto groups = [&](u32 count) {
+      return amplified ? 1 : count;
+    };
+    MeshArguments draws[] = {
+      {.constant = constant(50, 1, 2), .x = groups(2)},
+      {.constant = constant(90, 5, 1), .x = groups(1)},
+      {.constant = constant(130, 8, 0), .x = groups(0)},
+      {.constant = constant(170, 11, 3), .x = groups(3)},
+      {.constant = constant(210, 15, 1), .x = groups(1)},
+    };
+    u32 counts[] = {4};
+    auto arguments = device->create_buffer(std::span<const MeshArguments>(draws), "Draws");
+    auto count = device->create_buffer(std::span<const u32>(counts), "Count");
+    REQUIRE(arguments);
+    REQUIRE(count);
+    for (bool indirect : {false, true}) {
+      CAPTURE(amplified);
+      CAPTURE(indirect);
+      auto target = device.target(16, 1);
+      Readback readback;
+      device.frame([&](Frame &frame) {
+        {
+          auto pass = frame.render({
+            .name = "Cells",
+            .colors = {{.texture = target}},
+            .uses = {{*arguments, Access::indirect}, {*count, Access::indirect}},
+          });
+          pass.bind(*pipeline);
+          if (indirect) {
+            pass.draw_mesh_indirect(*arguments, 0, 5, *count);
+          } else {
+            for (auto i : {0, 1, 3}) {
+              pass.draw_constant(draws[i].constant);
+              pass.draw_mesh(draws[i].x);
+            }
+          }
+        }
+        readback = frame.read_back(target);
+      });
+      std::vector<u32> expected(16);
+      for (auto place : {1, 2}) {
+        expected[place] = rgba(50, 50, 0);
+      }
+      expected[5] = rgba(90, 90, 0);
+      for (auto place : {11, 12, 13}) {
+        expected[place] = rgba(170, 170, 0);
+      }
+      auto found = device.read<u32>(readback);
+      CHECK(found == expected);
+      device->destroy(target);
+    }
+  }
+}
+
+TEST_CASE("full meshlets fill a picture, with and without colours")
+{
+  TestDevice device;
+  if (!device->capabilities().mesh_shaders) {
+    return;
+  }
+  GraphicsPipelineDesc desc{.cull = Cull::none};
+  desc.amplification = TestDevice::shader("StripsAS");
+  desc.mesh = TestDevice::shader("StripsMS");
+  desc.pixel = TestDevice::shader("VertexPS");
+  desc.colors = {{Format::rgba8_unorm}};
+  auto colored = device->create_pipeline(desc);
+  desc.pixel = {};
+  desc.colors = {};
+  desc.depth = Format::d32_float;
+  auto depth_only = device->create_pipeline(desc);
+  REQUIRE(colored);
+  REQUIRE(depth_only);
+  if (!colored || !depth_only) {
+    return;
+  }
+  MeshArguments draws[] = {{.x = 2}};
+  auto arguments = device->create_buffer(std::span<const MeshArguments>(draws), "Draws");
+  auto depth = device->create_texture({.format = Format::d32_float, .width = 64, .height = 64});
+  REQUIRE(arguments);
+  REQUIRE(depth);
+  for (bool indirect : {false, true}) {
+    CAPTURE(indirect);
+    auto target = device.target(64, 64);
+    Readback colors;
+    Readback depths;
+    device.frame([&](Frame &frame) {
+      auto draw = [&](RenderPass &pass) {
+        if (indirect) {
+          pass.draw_mesh_indirect(*arguments, 0, 1);
+        } else {
+          pass.draw_mesh(2);
+        }
+      };
+      {
+        auto pass = frame.render(
+          {.name = "Depth", .depth = {.texture = *depth}, .uses = {{*arguments, Access::indirect}}});
+        pass.bind(*depth_only);
+        draw(pass);
+      }
+      {
+        auto pass = frame.render(
+          {.name = "Colours", .colors = {{.texture = target}}, .uses = {{*arguments, Access::indirect}}});
+        pass.bind(*colored);
+        draw(pass);
+      }
+      colors = frame.read_back(target);
+      depths = frame.read_back(*depth);
+    });
+    CHECK(device.read<u32>(colors) == std::vector<u32>(64 * 64, rgba(0, 255, 0)));
+    CHECK(device.read<f32>(depths) == std::vector<f32>(64 * 64, 0.5f));
+    device->destroy(target);
+  }
+}
+
 TEST_CASE("depth can be tested and sampled in the same pass")
 {
   TestDevice device;
