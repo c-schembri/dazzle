@@ -33,6 +33,18 @@ if("streaming" IN_LIST DAZZLE_ENABLED_MODULES)
   install(FILES "${DAZZLE_storage_DIR}/../LICENSE.txt" DESTINATION share/dazzle/licenses RENAME DirectStorage-LICENSE)
 endif()
 
+if("latency" IN_LIST DAZZLE_ENABLED_MODULES)
+  install(FILES "${DAZZLE_antilag_DIR}/LICENSE.txt" DESTINATION share/dazzle/licenses RENAME AntiLag2-LICENSE)
+  install(FILES "${DAZZLE_nvapi_DIR}/License.txt" DESTINATION share/dazzle/licenses RENAME NVAPI-LICENSE)
+endif()
+
+if("fsr" IN_LIST DAZZLE_ENABLED_MODULES)
+  install(FILES "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
+    "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
+    "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll" DESTINATION share/dazzle/fsr/signedbin)
+  install(FILES "${DAZZLE_fsr_DIR}/docs/license.md" DESTINATION share/dazzle/licenses RENAME FidelityFX-LICENSE)
+endif()
+
 # The program in there uses every module.
 list(LENGTH DAZZLE_ENABLED_MODULES enabled_count)
 list(LENGTH DAZZLE_ALL_MODULES all_count)

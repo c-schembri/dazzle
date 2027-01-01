@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include <dazzle/gpu/swapchain.hpp>
 #include <algorithm>
+#include <ranges>
 
 namespace dazzle {
 
@@ -39,6 +40,8 @@ struct Swapchain::Impl final : detail::Presenter {
   SwapchainOptions options;
   detail::ComPtr<IDXGISwapChain4> chain;
   HANDLE ready = nullptr;
+  /// Those after one that failed hear of nothing else.
+  i64 opened_hooks = 0;
   /// Signalled after each present, which is work of its own that no frame waits for.
   detail::ComPtr<ID3D12Fence> presented;
   u64 presents = 0;
@@ -57,6 +60,12 @@ struct Swapchain::Impl final : detail::Presenter {
   ~Impl() override
   {
     release();
+    for (auto &hook : options.hooks | std::views::take(opened_hooks) | std::views::reverse) {
+      if (hook.closing) {
+        hook.closing(hook.context);
+      }
+    }
+    chain.Reset();
     if (ready) {
       CloseHandle(ready);
     }
@@ -78,6 +87,17 @@ struct Swapchain::Impl final : detail::Presenter {
   Texture current() const override
   {
     return acquired;
+  }
+
+  std::vector<Texture> overlays() const override
+  {
+    std::vector<Texture> out;
+    for (auto &hook : options.hooks) {
+      if (auto texture = hook.overlay ? hook.overlay(hook.context) : Texture{}) {
+        out.push_back(texture);
+      }
+    }
+    return out;
   }
 };
 
@@ -114,6 +134,18 @@ Result<void> Swapchain::Impl::open()
   if (auto result = device.checked(first.As(&chain)); !result) {
     return result;
   }
+  first.Reset();
+  for (auto &hook : options.hooks) {
+    if (hook.opened) {
+      void *replaced = chain.Detach();
+      auto opened = hook.opened(hook.context, &replaced, queue);
+      chain.Attach(static_cast<IDXGISwapChain4 *>(replaced));
+      if (!opened) {
+        return opened;
+      }
+    }
+    ++opened_hooks;
+  }
   chain->SetMaximumFrameLatency(std::clamp(options.maximum_latency, 1u, 16u));
   ready = chain->GetFrameLatencyWaitableObject();
   return take_pictures();
@@ -130,6 +162,11 @@ void Swapchain::Impl::release()
   // Without an event this blocks until the fence arrives, or until the device is lost.
   if (presents) {
     presented->SetEventOnCompletion(presents, nullptr);
+  }
+  for (auto &hook : options.hooks | std::views::take(opened_hooks)) {
+    if (hook.pausing) {
+      hook.pausing(hook.context);
+    }
   }
   for (auto picture : pictures) {
     detail::TextureObject object;
@@ -176,12 +213,22 @@ Result<void> Swapchain::Impl::present()
     return {};
   }
   acquired = {};
+  for (auto &hook : options.hooks) {
+    if (hook.before) {
+      hook.before(hook.context);
+    }
+  }
   bool tear = !options.vsync && device.capabilities.tearing;
   auto result = chain->Present(options.vsync ? 1 : 0, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
   occluded = result == DXGI_STATUS_OCCLUDED;
   auto *queue = device.queues[detail::graphics_queue].queue.Get();
   if (SUCCEEDED(queue->Signal(presented.Get(), presents + 1))) {
     ++presents;
+  }
+  for (auto &hook : options.hooks) {
+    if (hook.after) {
+      hook.after(hook.context);
+    }
   }
   return device.checked(result);
 }
@@ -273,6 +320,11 @@ DisplayInfo Swapchain::display() const
     }
   }
   return {};
+}
+
+void *Swapchain::native_swapchain() const noexcept
+{
+  return impl_->chain.Get();
 }
 
 Result<Texture> Frame::acquire(Swapchain &swapchain)

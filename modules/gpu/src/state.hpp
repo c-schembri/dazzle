@@ -501,6 +501,8 @@ struct Presenter {
   virtual ~Presenter() = default;
   virtual Result<void> present() = 0;
   virtual Texture current() const = 0;
+  /// What else is read while presenting.
+  virtual std::vector<Texture> overlays() const = 0;
 };
 
 struct PassState {

@@ -35,6 +35,11 @@ void run()
     throw std::runtime_error("The data was unpacked wrongly");
   }
 
+  auto upscaler = take(dazzle::FsrUpscaler::create(device));
+  if (dazzle::LatencyReducer(device).method() != dazzle::LatencyMethod::none) {
+    throw std::runtime_error("WARP cannot reduce latency");
+  }
+
   auto frame = take(device.begin_frame());
   {
     auto pass = frame.compute({.name = "Double", .uses = {{output, dazzle::Access::storage}}});

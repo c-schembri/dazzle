@@ -22,7 +22,7 @@ endfunction()
 # Put the Direct3D 12 runtime beside a program and tell Windows to load it. Every executable that links
 # dazzle::gpu needs this once. WARP adds the software renderer for DeviceOptions::software.
 function(dazzle_deploy target)
-  cmake_parse_arguments(ARG "WARP" "" "" ${ARGN})
+  cmake_parse_arguments(ARG "WARP;FSR" "" "" ${ARGN})
   set(exports "${PROJECT_BINARY_DIR}/dazzle_agility_exports.cpp")
   file(CONFIGURE OUTPUT "${exports}" @ONLY CONTENT [[
 extern "C" {
@@ -46,6 +46,16 @@ __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
     add_custom_command(TARGET ${target} POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_storage_DIR}/bin/x64/dstorage.dll"
         "${DAZZLE_storage_DIR}/bin/x64/dstoragecore.dll" "$<TARGET_FILE_DIR:${target}>"
+      VERBATIM)
+  endif()
+  if(ARG_FSR)
+    if(NOT DAZZLE_fsr_DIR)
+      message(FATAL_ERROR "This Dazzle was built without the fsr module")
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
+        "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
+        "${DAZZLE_fsr_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll" "$<TARGET_FILE_DIR:${target}>"
       VERBATIM)
   endif()
   if(ARG_WARP)

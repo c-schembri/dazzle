@@ -17,7 +17,7 @@ target_include_directories(dazzle_gpu PRIVATE "${DAZZLE_agility_DIR}/include" "$
 target_link_libraries(dazzle_gpu PUBLIC dazzle::core PRIVATE d3d12 dxgi dxguid ole32 user32 windowscodecs)
 dazzle_add_shaders(dazzle_gpu SOURCE shaders/mips.hlsl ENTRIES MipFlatCS MipVolumeCS EMBED)
 if(DAZZLE_BUILD_TESTS)
-  dazzle_add_test(dazzle_gpu_tests tests/gpu.cpp tests/lost.cpp tests/rays.cpp tests/streaming.cpp
+  dazzle_add_test(dazzle_gpu_tests tests/gpu.cpp tests/lost.cpp tests/rays.cpp tests/streaming.cpp tests/hooks.cpp
     ARGUMENTS --last=15)
   target_link_libraries(dazzle_gpu_tests PRIVATE dazzle::gpu dazzle::window)
   target_include_directories(dazzle_gpu_tests PRIVATE "${DAZZLE_agility_DIR}/include")

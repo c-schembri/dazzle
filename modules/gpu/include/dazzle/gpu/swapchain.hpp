@@ -13,6 +13,24 @@ enum class ColorSpace : u8 {
   linear,
 };
 
+/// Lets a library take part in presenting, such as to add pictures in between or to shorten the delay. Every function
+/// may be missing. All of them run on the thread that uses the Swapchain, and the context must outlive it.
+struct PresentHook {
+  /// A swap chain was made. A library may put its own in the place of the IDXGISwapChain4, and then owns the old one.
+  /// Nothing else holds a reference to either. The queue is the ID3D12CommandQueue that presents.
+  Result<void> (*opened)(void *context, void **swapchain, void *queue) = nullptr;
+  /// The size is about to change, or the swap chain to close. Finish whatever still uses its pictures.
+  void (*pausing)(void *context) = nullptr;
+  /// The swap chain goes away as soon as this returns. Only for those that opened() let through.
+  void (*closing)(void *context) = nullptr;
+  /// Around each present. All work of the frame was handed to the GPU before.
+  void (*before)(void *context) = nullptr;
+  void (*after)(void *context) = nullptr;
+  /// A texture that the library reads in before(), or none. Shaders may sample it then.
+  Texture (*overlay)(void *context) = nullptr;
+  void *context = nullptr;
+};
+
 struct SwapchainOptions {
   ColorSpace color_space = ColorSpace::srgb;
   /// With srgb, let the hardware convert linear light when drawing. Turn off if the shader does it.
@@ -21,6 +39,8 @@ struct SwapchainOptions {
   bool vsync = true;
   /// Pictures that may wait for the display. One gives the shortest delay.
   u32 maximum_latency = 1;
+  /// Called in this order, and for closing in the opposite one.
+  std::vector<PresentHook> hooks;
 };
 
 /// What the display under the window can show.
@@ -54,6 +74,9 @@ public:
   /// The last picture was not visible. Draw less often until this changes.
   bool occluded() const noexcept;
   DisplayInfo display() const;
+
+  /// The IDXGISwapChain4, which may be that of a PresentHook.
+  void *native_swapchain() const noexcept;
 
 private:
   friend class Frame;

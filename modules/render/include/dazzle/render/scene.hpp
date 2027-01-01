@@ -270,7 +270,7 @@ struct Scene {
   Fog fog;
   /// Multiplies all light before it becomes a colour, on top of what automatic exposure finds.
   f32 exposure = 1;
-  /// Since the last picture, for automatic exposure.
+  /// Since the last picture, for automatic exposure and the libraries of card makers.
   f32 seconds = 1.0f / 60;
   /// Draw this part of the width and height, from 0.25 to 1, and let antialiasing fill in the rest over a few pictures.
   /// May change all the time. Without antialiasing it is always 1.

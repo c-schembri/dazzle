@@ -454,6 +454,9 @@ Result<void> FrameState::submit()
   for (auto *presenter : presents) {
     if (auto texture = presenter->current()) {
       need(device.texture(texture), {}, D3D12_RESOURCE_STATE_PRESENT);
+      for (auto overlay : presenter->overlays()) {
+        need(device.texture(overlay), {}, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      }
       presents_something = true;
     }
   }

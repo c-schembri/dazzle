@@ -2177,6 +2177,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     }
   }
   auto finished = *light;
+  Vec2 moved{jitter.x * 0.5f * target_size.x, jitter.y * -0.5f * target_size.y};
   if (impl.options.antialiasing) {
     finished = impl.history[(impl.step + 1) % 2];
     std::vector<Use> uses{
@@ -2199,7 +2200,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
           .height = height,
           .output_width = description.width,
           .output_height = description.height,
-          .jitter = {jitter.x * 0.5f * target_size.x, jitter.y * -0.5f * target_size.y},
+          .jitter = moved,
+          .exposure = impl.options.automatic_exposure ? 0 : scene.exposure,
           .near_distance = scene.camera.near_distance,
           .field_of_view = scene.camera.field_of_view,
           .seconds = scene.seconds,
@@ -2274,6 +2276,28 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (pass.bind(impl.pipelines.tone_map)) {
       pass.draw(3);
     }
+  }
+  if (auto &generator = impl.options.frame_generator) {
+    std::vector<Use> uses{{*depth, Access::sampled}, {*motion, Access::sampled}};
+    auto pass = frame.compute({.name = "Frame generation", .uses = uses});
+    generator.record(
+      generator.context,
+      pass,
+      {
+        .depth = *depth,
+        .motion = *motion,
+        .width = width,
+        .height = height,
+        .output_width = description.width,
+        .output_height = description.height,
+        .jitter = moved,
+        .position = scene.camera.position,
+        .rotation = scene.camera.rotation,
+        .near_distance = scene.camera.near_distance,
+        .field_of_view = scene.camera.field_of_view,
+        .seconds = scene.seconds,
+        .reset = !continues,
+      });
   }
   for (auto texture : {*bloom, *occlusion, *rough_occlusion, *motion, rooms[0], rooms[1]}) {
     if (texture) {

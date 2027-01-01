@@ -48,10 +48,20 @@ if("streaming" IN_LIST DAZZLE_MODULES)
   set(DAZZLE_storage_DIR "${DAZZLE_storage_DIR}/../../native" CACHE INTERNAL "")
 endif()
 
+# Single files of a repository that holds much more: pairs of a path and a hash after the address and the folder.
+function(dazzle_files url folder)
+  set(files ${ARGN})
+  while(files)
+    list(POP_FRONT files file hash)
+    file(DOWNLOAD "https://raw.githubusercontent.com/${url}/${file}" "${folder}/${file}"
+      EXPECTED_HASH SHA256=${hash} TLS_VERIFY ON)
+  endwhile()
+endfunction()
+
 if("compress" IN_LIST DAZZLE_MODULES)
   # Only the few files of the encoder that are needed, because the repository is full of pictures.
   set(DAZZLE_bc7enc_DIR "${PROJECT_BINARY_DIR}/_deps/bc7enc" CACHE INTERNAL "")
-  set(bc7enc_files
+  dazzle_files(richgel999/bc7enc_rdo/2ec7ff3da56b174336d581a75cace56ebb3d68ff "${DAZZLE_bc7enc_DIR}"
     bc7enc.cpp b90444a091530a13c61fa6375583fcc9bc9ca47e474fd71f818876de68c1b581
     bc7enc.h f40f4a956ed6a8845b7909e83831de09512424408b32ca29551bf49aee2fecf6
     rgbcx.cpp 059243ce8e8e3ec634bc1e3da3996115aaf36196a8d75a24d3dbb3c8bfe0ca98
@@ -59,10 +69,41 @@ if("compress" IN_LIST DAZZLE_MODULES)
     rgbcx_table4.h 5051cf4ce17cb1f9d011ef788b7c8d174f2270532da0514c9f394830bab72f36
     rgbcx_table4_small.h d484802656fb7f2249674263bbb14399ab9ccb2a997ac0030e51b17a4bf8595f
     LICENSE b3e843763e8d3bdeb0f469ecd4107fc32b5fa27ebee1af10d2066bc339292800)
-  while(bc7enc_files)
-    list(POP_FRONT bc7enc_files file hash)
-    file(DOWNLOAD
-      "https://raw.githubusercontent.com/richgel999/bc7enc_rdo/2ec7ff3da56b174336d581a75cace56ebb3d68ff/${file}"
-      "${DAZZLE_bc7enc_DIR}/${file}" EXPECTED_HASH SHA256=${hash} TLS_VERIFY ON)
-  endwhile()
+endif()
+
+if("latency" IN_LIST DAZZLE_MODULES)
+  set(DAZZLE_antilag_DIR "${PROJECT_BINARY_DIR}/_deps/antilag" CACHE INTERNAL "")
+  dazzle_files(GPUOpen-LibrariesAndSDKs/AntiLag2-SDK/390aa4a8c8655d0ae6e90079db2c85e103a96da3 "${DAZZLE_antilag_DIR}"
+    LICENSE.txt 020463d3b92d6d901c9b9d93a432359529be76883bb48f76eaeeecaea2f15c71
+    ffx_antilag2_dx12.h 0554c804cfb02442974b90cf1887031bfd18d41fba2054a2cd23c8ee65e6265f)
+  set(DAZZLE_nvapi_DIR "${PROJECT_BINARY_DIR}/_deps/nvapi" CACHE INTERNAL "")
+  dazzle_files(NVIDIA/nvapi/51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e "${DAZZLE_nvapi_DIR}"
+    License.txt 84726b60c17fe0f71f92a6c074c3d4087370886eba5d21ccc4ec55db37d6c8ba
+    nvapi.h 9f301d0b362a017143d833ccb64d55b2d9cbd6a5c9705c11032c1d74335a6858
+    nvapi_interface.h 57dc6d5651b5811b5e76e3ad07b37b40dc1a16b50da571f262f20ae3f31326bb
+    nvapi_lite_common.h 06ad8425f599025043fd8acb9ac35ab41b4f25dd314edd5ededed14f93884dde
+    nvapi_lite_d3dext.h 2322db28a2f7384ff6df6fd1110b48e99660fa29956a2cbcd28a9d7157017e1a
+    nvapi_lite_salend.h 92017f8e26f585601f4eaac475fa9e542eaa2f99a80e376dde52f2f73ab18e67
+    nvapi_lite_salstart.h 9db770e52947b33d68b0c1f17bc21edd9d736b824ccecee2c5c527d48a89be93
+    nvapi_lite_sli.h 2a9c75faecb32bc7a5237a4b83cc28a6a488c75493e44bf28688abf3fec01a34
+    nvapi_lite_stereo.h bd6fe69136cff36c73a9967a7cef37186791d9b7c3eb3ae7ac61b4efa628325b
+    nvapi_lite_surround.h 197ad1e4762b2243904b0a13418747436ae70e4824099bf56be4804c4c29956f)
+endif()
+
+if("fsr" IN_LIST DAZZLE_MODULES)
+  # Version 2.4.0. The libraries are signed by AMD, which its drivers insist on. Together they have 87 MB.
+  set(DAZZLE_fsr_DIR "${PROJECT_BINARY_DIR}/_deps/fsr" CACHE INTERNAL "")
+  dazzle_files(
+    GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX "${DAZZLE_fsr_DIR}"
+    api/include/ffx_api.h 4d9dcf243ef5efbf03340a02f16b51a22053243a22e8a9a0b3ce91c26982b4bf
+    api/include/ffx_api_types.h 53f07c113a9ba493f297656e4481b6539aed0afc9f3cc8da682aa477d270c46c
+    api/include/dx12/ffx_api_dx12.h c9afbc3c4c673723e9e5369a666f0ff54560543b5a93537f8ff453bf1c3bf530
+    upscalers/include/ffx_upscale.h 13091e7fe5fd9c82b1fb7c044b9f08f664d9653f599d2ea500738709236fca4d
+    framegeneration/include/ffx_framegeneration.h bc78a18aa95f5157b4699b0602700592b624788c5bc55d1762cb46a1b6557ca1
+    framegeneration/include/ffx_framegeneration_api_types.h 396596af3df63310674e8036abd2ad0fcd061e61334e7a2c76653a2be3c686b4
+    framegeneration/include/dx12/ffx_api_framegeneration_dx12.h 8ddb1cb78f83caf3598509df4968e84c851504cd6c00d9923261a5fc2c7ef0ed
+    signedbin/amd_fidelityfx_loader_dx12.dll e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb
+    signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace
+    signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6
+    docs/license.md 32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb)
 endif()

@@ -24,6 +24,14 @@
 #include <dazzle/streaming.hpp>
 #endif
 
+#ifdef DAZZLE_HAS_LATENCY
+#include <dazzle/latency.hpp>
+#endif
+
+#ifdef DAZZLE_HAS_FSR
+#include <dazzle/fsr.hpp>
+#endif
+
 #ifdef DAZZLE_HAS_SHADERS
 #include <dazzle/shaders.hpp>
 #endif

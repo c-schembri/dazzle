@@ -24,6 +24,8 @@ struct UpscaleInput {
   u32 output_height = 0;
   /// How far the samples of this picture moved everything, in drawn pixels, to the right and down.
   Vec2 jitter;
+  /// What the light will be multiplied by before tone mapping, or zero if the GPU finds that out later.
+  f32 exposure = 1;
   f32 near_distance = 0;
   /// From the lower to the upper edge, in radians.
   f32 field_of_view = 0;
@@ -37,6 +39,36 @@ struct Upscaler {
   /// Called in every draw() with a pass that may read the inputs and write the output. Libraries record into
   /// Pass::native_list() with Device::native_resource(), and need not put back any state.
   void (*record)(void *context, ComputePass &pass, const UpscaleInput &input) = nullptr;
+  void *context = nullptr;
+
+  explicit operator bool() const noexcept
+  {
+    return record;
+  }
+};
+
+/// What a FrameGenerator needs to know about a picture. The members mean the same as in UpscaleInput.
+struct FrameInput {
+  Texture depth;
+  Texture motion;
+  u32 width = 0;
+  u32 height = 0;
+  u32 output_width = 0;
+  u32 output_height = 0;
+  Vec2 jitter;
+  Vec3 position;
+  Quat rotation;
+  f32 near_distance = 0;
+  f32 field_of_view = 0;
+  f32 seconds = 0;
+  bool reset = false;
+};
+
+/// Lets a library make more pictures in between two that were drawn. Such a library usually needs a PresentHook of the
+/// Swapchain too, to show them.
+struct FrameGenerator {
+  /// Called at the end of every draw() with a pass that may read the inputs, as for an Upscaler.
+  void (*record)(void *context, ComputePass &pass, const FrameInput &input) = nullptr;
   void *context = nullptr;
 
   explicit operator bool() const noexcept
@@ -76,6 +108,7 @@ struct RendererOptions {
   bool antialiasing = true;
   /// Does that instead, if there is one. Ignored without antialiasing.
   Upscaler upscaler;
+  FrameGenerator frame_generator;
   /// Darken corners and creases that little light of the sky gets into.
   bool ambient_occlusion = true;
   /// Mirror what the last picture showed in smooth surfaces. Things outside of it are missing, and give way to the sky.
