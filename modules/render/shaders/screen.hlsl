@@ -70,7 +70,7 @@ float4 ToneMapPS(Corner input) : SV_Target
   float3 light = source.Load(int3(input.position.xy, 0)).rgb;
   if (constants.bloom != no_index) {
     Texture2D<float4> bloom = ResourceDescriptorHeap[constants.bloom];
-    light = lerp(light, bloom.SampleLevel(linear_clamp, input.position.xy / frame.size, 0).rgb, frame.bloom);
+    light = lerp(light, bloom.SampleLevel(linear_clamp, input.position.xy / frame.output_size, 0).rgb, frame.bloom);
   }
   float exposure = frame.exposure;
   if (frame.auto_exposure != no_index) {

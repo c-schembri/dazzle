@@ -747,3 +747,51 @@ TEST_CASE("pictures survive a trip through a file")
   CHECK_FALSE(load_image(bytes));
   CHECK_FALSE(save_png(path, bytes, 30, 20));
 }
+
+TEST_CASE("coarse shading covers blocks of pixels, for a whole draw or by tile")
+{
+  TestDevice device;
+  auto &capabilities = device->capabilities();
+  if (!capabilities.shading_rate) {
+    return;
+  }
+  auto pipeline = device.graphics("FullVS", "PlacePS");
+  auto tile = std::max(capabilities.shading_rate_tile, 8u);
+  auto width = tile * 2;
+  auto target = device.target(width, tile);
+  // The right tile is coarse.
+  std::array<u8, 2> rates{static_cast<u8>(ShadingRate::full), static_cast<u8>(ShadingRate::two_by_two)};
+  auto image = device->create_texture({.format = Format::r8_uint, .width = 2, .height = 1});
+  REQUIRE(image);
+  CHECK(device->upload(*image, std::as_bytes(std::span(rates))));
+  auto draw = [&](ShadingRate rate, bool by_tile) {
+    Readback readback;
+    device.frame([&](Frame &frame) {
+      {
+        std::vector<Use> uses;
+        if (by_tile) {
+          uses.emplace_back(*image, Access::shading_rate);
+        }
+        auto pass = frame.render({.name = "Rate", .colors = {{.texture = target}}, .uses = uses});
+        pass.bind(pipeline);
+        pass.shading_rate(rate);
+        if (by_tile) {
+          pass.shading_rate_image(*image);
+        }
+        pass.draw(3);
+      }
+      readback = frame.read_back(target);
+    });
+    return device.read<u32>(readback);
+  };
+  auto block = [&](const std::vector<u32> &pixels, u32 x) {
+    return pixels[x] == pixels[x + 1] && pixels[x] == pixels[x + width] && pixels[x] == pixels[x + width + 1];
+  };
+  CHECK_FALSE(block(draw(ShadingRate::full, false), 0));
+  CHECK(block(draw(ShadingRate::two_by_two, false), 0));
+  if (capabilities.shading_rate_image) {
+    auto pixels = draw(ShadingRate::full, true);
+    CHECK_FALSE(block(pixels, 0));
+    CHECK(block(pixels, tile));
+  }
+}

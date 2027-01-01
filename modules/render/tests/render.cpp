@@ -683,3 +683,157 @@ TEST_CASE("HDR keeps what is brighter than white")
   auto code = std::pow((0.8359375f + 18.8515625f * p) / (1 + 18.6875f * p), 78.84375f);
   CHECK(static_cast<f32>(draw(0.5f) & 1023) / 1023 == doctest::Approx(code).epsilon(0.01));
 }
+
+TEST_CASE("decals paint the surfaces in their box that face them")
+{
+  Studio studio;
+  Instance floor{studio.cube, studio.white, transform({0, -1, 0}, {}, {20, 1, 20})};
+  // Left half red, right half clear, seen from above with the top of the picture to the north.
+  std::array<u32, 2> texels{rgba(255, 0, 0), rgba(0, 255, 0, 0)};
+  auto map = studio.device->create_texture({.format = Format::rgba8_srgb, .width = 2, .height = 1});
+  REQUIRE(map);
+  CHECK(studio.device->upload(*map, std::as_bytes(std::span(texels))));
+  auto down = rotation({1, 0, 0}, -1.5707963f);
+  std::vector<Decal> decals(40, {.transform = transform({0, -50, 0})});
+  decals.push_back({.transform = transform({-4, 0, 0}, down, {3, 3, 0.5f}), .color_map = *map});
+  decals.push_back({.transform = transform({6, 0, 0}, down, {2, 2, 0.5f}), .color = {0, 0, 1, 1}});
+  // Above the floor, and from below.
+  decals.push_back({.transform = transform({0, 3, 7}, down, {2, 2, 0.5f}), .color = {0, 0, 0, 1}});
+  decals.push_back(
+    {.transform = transform({0, 0, -7}, rotation({1, 0, 0}, 1.5707963f), {2, 2, 0.5f}), .color = {0, 0, 0, 1}});
+  Scene scene{
+    .camera = {.position = {0, 20, 0}, .rotation = look_at({0, 20, 0}, {}), .field_of_view = 1},
+    .instances = std::span(&floor, 1),
+    .decals = decals,
+    .sun = {.direction = {0, 1, 0}, .color = {1, 1, 1}, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto picture = studio.draw(scene);
+  auto at = [&](f32 x, f32 z, u32 channel) {
+    return picture.at(0.5f + x / 21.85f, 0.5f + z / 21.85f, channel);
+  };
+  CHECK(at(-6, 0, 0) > at(-6, 0, 1) + 80);
+  CHECK(std::abs(at(-2, 0, 0) - at(-2, 0, 1)) < 10);
+  CHECK(at(6, 0, 2) > at(6, 0, 0) + 80);
+  CHECK(at(0, 7, 0) > 100);
+  CHECK(at(0, -7, 0) > 100);
+  studio.device->destroy(*map);
+}
+
+TEST_CASE("particles are sorted, hide behind surfaces and fade out near them")
+{
+  Studio studio;
+  std::array<u32, 1> texel{rgba(255, 255, 255)};
+  auto map = studio.device->create_texture({.format = Format::rgba8_srgb});
+  REQUIRE(map);
+  CHECK(studio.device->upload(*map, std::as_bytes(std::span(texel))));
+  auto dark = studio.material({.color = {0, 0, 0, 1}, .roughness = 1});
+  Instance wall{studio.cube, dark, transform({0, 0, -11}, {}, {20, 20, 1})};
+  auto square = [&](Vec3 place, std::array<f32, 4> color, f32 glow = 0, f32 softness = 0) {
+    return Particle{.position = place, .size = 1, .color = color, .map = *map, .glow = glow, .softness = softness};
+  };
+  Particle particles[] = {
+    // Green in front of red, listed first.
+    square({-2, 0, -5}, {0, 0.5f, 0, 0.75f}),
+    square({-2, 0, -6}, {0.5f, 0, 0, 1}),
+    // Two that add up.
+    square({0, 0, -5}, {0.2f, 0, 0, 1}, 1),
+    square({0, 0, -5}, {0, 0, 0.2f, 1}, 1),
+    // Behind the wall.
+    square({0, 6, -15}, {0.5f, 0.5f, 0.5f, 1}),
+    // Right at the wall, hard and soft.
+    square({2, 3, -9.9f}, {0.5f, 0.5f, 0.5f, 1}),
+    square({5, 3, -9.9f}, {0.5f, 0.5f, 0.5f, 1}, 0, 2),
+  };
+  Scene scene{
+    .camera = {.field_of_view = 1},
+    .instances = std::span(&wall, 1),
+    .particles = particles,
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto picture = studio.draw(scene);
+  // Where a place in the world shows up.
+  auto at = [&](Vec3 p, u32 channel) {
+    auto reach = -p.z * 2 * std::tan(0.5f);
+    return picture.at(0.5f + p.x / reach, 0.5f - p.y / reach, channel);
+  };
+  CHECK(at({-2, 0, -5}, 1) > at({-2, 0, -5}, 0) + 40);
+  CHECK(at({-2, 0, -5}, 0) > 40);
+  CHECK(at({0, 0, -5}, 0) > 60);
+  CHECK(at({0, 0, -5}, 2) > 60);
+  CHECK(at({0, 6, -15}, 0) == 0);
+  CHECK(at({2, 3, -9.9f}, 0) > 150);
+  CHECK(at({5, 3, -9.9f}, 0) < 80);
+  studio.device->destroy(*map);
+}
+
+TEST_CASE("a smaller picture grows into nearly the same as a full one")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  Studio studio(options);
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0.5f, 0.5f}});
+  // Thin slanted bars, about three pixels wide.
+  std::vector<Instance> bars;
+  for (u32 i = 0; i < 16; ++i) {
+    auto x = static_cast<f32>(i) * 0.5f - 4;
+    bars.push_back({studio.cube, glow, transform({x, 0, -8}, rotation({0, 0, 1}, 0.2f), {0.05f, 3, 0.05f})});
+  }
+  Scene scene{.instances = bars, .sun = {.intensity = 0}, .sky = {black, black, black}};
+  auto settle = [&](f32 scale) {
+    scene.render_scale = scale;
+    scene.cut = true;
+    std::pair<Picture, Picture> out;
+    out.first = studio.draw(scene);
+    scene.cut = false;
+    for (u32 i = 0; i < 96; ++i) {
+      out.second = studio.draw(scene);
+    }
+    return out;
+  };
+  auto full = settle(1).second;
+  auto [rough, grown] = settle(0.5f);
+  auto difference = [&](const Picture &picture) {
+    f64 sum = 0;
+    for (std::size_t i = 0; i < full.pixels.size(); ++i) {
+      sum += std::abs(static_cast<f64>(picture.pixels[i] & 255) - static_cast<f64>(full.pixels[i] & 255));
+    }
+    return sum / static_cast<f64>(full.pixels.size());
+  };
+  CAPTURE(difference(rough));
+  CAPTURE(difference(grown));
+  CHECK(difference(grown) < difference(rough) * 0.5);
+}
+
+TEST_CASE("the scaler finds a size that fits the time")
+{
+  ResolutionScaler scaler(10, 0.5f, 1);
+  // Two milliseconds that do not depend on the size, and more that do.
+  auto run = [&](f64 cost) {
+    for (u32 i = 0; i < 300; ++i) {
+      scaler.update(2 + cost * scaler.scale() * scaler.scale());
+    }
+    return 2 + cost * scaler.scale() * scaler.scale();
+  };
+  auto time = run(16);
+  CHECK(time < 10);
+  CHECK(time > 7.5);
+  auto settled = scaler.scale();
+  scaler.update(time);
+  CHECK(scaler.scale() == settled);
+  CHECK(run(4) < 10);
+  CHECK(scaler.scale() == 1);
+  run(100);
+  CHECK(scaler.scale() == 0.5f);
+}
+
+TEST_CASE("a product of rotations turns by the second one first")
+{
+  auto first = rotation({0, 1, 0}, 0.7f);
+  auto then = rotation({1, 0, 0}, -1.2f);
+  Vec3 start{0.3f, -2, 5};
+  auto steps = rotate(then, rotate(first, start));
+  CHECK(length(rotate(then * first, start) - steps) < 1e-4f);
+  CHECK(length(rotate(first * then, start) - steps) > 1);
+}

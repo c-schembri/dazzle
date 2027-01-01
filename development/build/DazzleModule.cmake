@@ -53,11 +53,12 @@ __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
 endfunction()
 
 function(dazzle_add_test target)
-  add_executable(${target} ${ARGN})
+  cmake_parse_arguments(PARSE_ARGV 1 TEST "" "" "ARGUMENTS")
+  add_executable(${target} ${TEST_UNPARSED_ARGUMENTS})
   target_link_libraries(${target} PRIVATE doctest::doctest)
   target_compile_definitions(${target} PRIVATE DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
     DOCTEST_CONFIG_USE_STD_HEADERS)
   dazzle_no_exceptions(${target})
-  add_test(NAME ${target} COMMAND ${target})
+  add_test(NAME ${target} COMMAND ${target} ${TEST_ARGUMENTS})
   set_tests_properties(${target} PROPERTIES TIMEOUT 60)
 endfunction()

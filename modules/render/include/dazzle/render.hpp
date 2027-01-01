@@ -2,6 +2,7 @@
 
 #include <dazzle/gpu/device.hpp>
 #include <dazzle/gpu/swapchain.hpp>
+#include <dazzle/render/resolution.hpp>
 #include <dazzle/render/scene.hpp>
 
 namespace dazzle {

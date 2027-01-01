@@ -4,6 +4,8 @@
 static const uint cascade_count = 4;
 static const uint3 cluster_grid = uint3(16, 9, 24);
 static const uint light_words = 32;
+static const uint decal_words = 8;
+static const uint cluster_words = light_words + decal_words;
 static const float pi = 3.14159265;
 
 struct FrameData {
@@ -59,7 +61,12 @@ struct FrameData {
   uint hdr;
   float paper_nits;
   float maximum_nits;
-  uint3 padding;
+  uint decals;
+  uint decal_count;
+  // Makes textures as sharp as the finished picture, whose size is below.
+  float mip_bias;
+  float2 output_size;
+  uint2 padding;
 };
 
 ConstantBuffer<FrameData> frame : register(b1);
@@ -133,6 +140,19 @@ struct Vertex {
   float3 normal;
   float4 tangent;
   float2 uv;
+};
+
+struct Decal {
+  // From the world into a box from -1 to 1.
+  row_major float3x4 inverse;
+  float4 color;
+  float3 center;
+  float radius;
+  // Where its picture falls from.
+  float3 from;
+  uint color_map;
+  float roughness;
+  float metalness;
 };
 
 // The edge in front of a slice of light clusters, as a distance along the view.

@@ -159,30 +159,46 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   Texture2D<float> depths = ResourceDescriptorHeap[constants.depth];
   Texture2D<float4> history = ResourceDescriptorHeap[constants.history];
   RWTexture2D<float4> target = ResourceDescriptorHeap[constants.target];
-  int2 last = int2(constants.size) - 1;
-  float3 now = tame(source.Load(int3(id.xy, 0)).rgb);
+  // The picture may be drawn smaller than it is shown. Places count in pixels that were drawn.
+  float2 uv = (id.xy + 0.5) / constants.size;
+  float2 place = uv * frame.size;
+  float2 ratio = constants.size / frame.size;
+  float2 shift = frame.jitter * float2(0.5, -0.5) * frame.size;
+  int2 last = int2(frame.size) - 1;
+  float3 now = 0;
+  float weights = 0;
+  float best = 0;
   float3 mean = 0;
   float3 square = 0;
   float nearest = -1;
-  int2 nearest_place = id.xy;
+  int2 nearest_place = int2(place);
   for (int y = -1; y <= 1; ++y) {
     for (int x = -1; x <= 1; ++x) {
-      int2 place = clamp(int2(id.xy) + int2(x, y), 0, last);
-      float3 color = to_ycocg(tame(source.Load(int3(place, 0)).rgb));
+      int2 sample_place = clamp(int2(place) + int2(x, y), 0, last);
+      float3 raw = tame(source.Load(int3(sample_place, 0)).rgb);
+      // How near this sample really lies to the middle of the finished pixel.
+      float2 apart = (sample_place + 0.5 - shift - place) * ratio;
+      float weight = exp(-2.3 * dot(apart, apart));
+      now += raw * weight;
+      weights += weight;
+      best = max(best, weight);
+      float3 color = to_ycocg(raw);
       mean += color;
       square += color * color;
-      float depth = depths.Load(int3(place, 0));
+      float depth = depths.Load(int3(sample_place, 0));
       if (depth > nearest) {
         nearest = depth;
-        nearest_place = place;
+        nearest_place = sample_place;
       }
     }
   }
-  float2 uv = (id.xy + 0.5) / constants.size - motions.Load(int3(nearest_place, 0));
+  uv -= motions.Load(int3(nearest_place, 0));
   if (!constants.flag || any(uv < 0) || any(uv > 1)) {
+    now = tame(source.Load(int3(place, 0)).rgb);
     target[id.xy] = float4(now / max(1 - luminance(now), 1e-4), 1);
     return;
   }
+  now /= max(weights, 1e-5);
   mean /= 9;
   float3 spread = sqrt(max(square / 9 - mean * mean, 0)) * 1.25;
   float3 past = to_ycocg(tame(sample_sharp(history, uv)));
@@ -191,7 +207,8 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   float3 units = abs(apart / max(spread, 1e-5));
   float far = max(units.x, max(units.y, units.z));
   past = from_ycocg(far > 1 ? mean + apart / far : past);
-  float3 color = lerp(past, now, 0.08);
+  // Samples far from this pixel say little about it.
+  float3 color = lerp(past, now, 0.1 * best);
   target[id.xy] = float4(color / max(1 - luminance(color), 1e-4), 1);
 }
 

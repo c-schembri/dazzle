@@ -112,6 +112,35 @@ struct Light {
   bool shadows = false;
 };
 
+/// A picture thrown onto whatever surfaces lie in a box, such as a bullet hole or a road marking.
+struct Decal {
+  /// Places a box from -1 to 1 on every axis. The picture lies in its x and y, upright, and falls along its z axis onto
+  /// surfaces that face the positive side.
+  Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  /// Replaces the colour of the surface, as far as alpha says.
+  std::array<f32, 4> color{1, 1, 1, 1};
+  Texture color_map;
+  f32 roughness = 0.8f;
+  f32 metalness = 0;
+};
+
+/// A flat picture that turns towards the camera, for smoke, sparks and the like. Light does not change it.
+struct Particle {
+  Vec3 position;
+  /// Half of its width.
+  f32 size = 0.1f;
+  /// The light it gives off or sends on, and how much it covers.
+  std::array<f32, 4> color{1, 1, 1, 1};
+  /// Empty draws a soft round spot.
+  Texture map;
+  /// Around the line of sight, in radians.
+  f32 rotation = 0;
+  /// 0 covers what is behind it, and 1 only adds light, like fire.
+  f32 glow = 0;
+  /// Fade out this close to a surface behind it. Zero cuts off hard.
+  f32 softness = 0.2f;
+};
+
 struct Sun {
   /// From the ground to the sun, of any length.
   Vec3 direction{0.4f, 0.8f, 0.5f};
@@ -155,6 +184,10 @@ struct Scene {
   std::span<const Instance> instances;
   /// Up to 1024. Any number of them may shine on one place.
   std::span<const Light> lights;
+  /// Up to 256. Later ones cover earlier ones.
+  std::span<const Decal> decals;
+  /// In any order.
+  std::span<const Particle> particles;
   Sun sun;
   Sky sky;
   Fog fog;
@@ -162,6 +195,9 @@ struct Scene {
   f32 exposure = 1;
   /// Since the last picture, for automatic exposure.
   f32 seconds = 1.0f / 60;
+  /// Draw this part of the width and height, from 0.25 to 1, and let antialiasing fill in the rest over a few pictures.
+  /// May change all the time. Without antialiasing it is always 1.
+  f32 render_scale = 1;
   /// This picture has nothing to do with the last one, as when the camera jumps.
   bool cut = false;
 };

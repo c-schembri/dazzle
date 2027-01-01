@@ -25,6 +25,9 @@ scene, for example from a physics step, while another draws this one.
 - Give `MeshDesc` a skin or morph targets, and each `Instance` its joints and weights. Joints come as the joint now times
   the inverse of the joint in the pose that the mesh was made in.
 - For HDR, set `RendererOptions::target` and `color_space` to those of the swap chain.
+- `Scene::decals` paint surfaces, and `Scene::particles` are flat pictures that the program moves.
+- `Scene::render_scale` draws fewer pixels and lets antialiasing fill in the rest. `ResolutionScaler` picks it from the time
+  that the GPU took.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 

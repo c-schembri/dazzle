@@ -10,6 +10,9 @@ constexpr u32 cascade_count = 4;
 constexpr u32 cluster_grid[3] = {16, 9, 24};
 constexpr u32 light_words = 32;
 constexpr u32 light_limit = light_words * 32;
+constexpr u32 decal_words = 8;
+constexpr u32 decal_limit = decal_words * 32;
+constexpr u32 cluster_words = light_words + decal_words;
 constexpr u32 level_limit = 8;
 
 /// Four columns.
@@ -62,7 +65,11 @@ struct FrameData {
   u32 hdr;
   f32 paper_nits;
   f32 maximum_nits;
-  std::array<u32, 3> padding;
+  u32 decals;
+  u32 decal_count;
+  f32 mip_bias;
+  Vec2 output_size;
+  std::array<u32, 2> padding;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
@@ -120,6 +127,27 @@ struct GpuMaterial {
   u32 normal_map = 0;
   u32 emission_map = 0;
   u32 flags = 0;
+};
+
+struct GpuDecal {
+  Transform inverse;
+  std::array<f32, 4> color;
+  Vec3 center;
+  f32 radius;
+  Vec3 from;
+  u32 color_map;
+  f32 roughness;
+  f32 metalness;
+};
+
+struct GpuParticle {
+  Vec3 position;
+  f32 size;
+  std::array<f32, 4> color;
+  f32 turn;
+  f32 glow;
+  u32 map;
+  f32 softness;
 };
 
 struct GpuLight {

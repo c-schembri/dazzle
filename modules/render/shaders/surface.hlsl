@@ -105,7 +105,7 @@ float4 sample_map(uint map, float2 uv)
     return 1;
   }
   Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(map)];
-  return image.Sample(anisotropic_repeat, uv);
+  return image.SampleBias(anisotropic_repeat, uv, frame.mip_bias);
 }
 
 // Only depth, with the holes of cutouts.
@@ -220,7 +220,44 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   }
 
   float metalness = saturate(material.metalness * surface.b);
-  float roughness = clamp(material.roughness * surface.g, 0.045, 1);
+  float roughness = material.roughness * surface.g;
+  float depth = -mul(frame.view, float4(input.world, 1)).z;
+  uint2 tile = min(uint2(input.position.xy / frame.size * cluster_grid.xy), cluster_grid.xy - 1);
+  uint first = ((cluster_slice(depth) * cluster_grid.y + tile.y) * cluster_grid.x + tile.x) * cluster_words;
+  if (frame.decal_count) {
+    StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
+    StructuredBuffer<Decal> decals = ResourceDescriptorHeap[frame.decals];
+    // Taken before any branch, where neighbouring pixels still agree.
+    float3 right = ddx(input.world);
+    float3 down = ddy(input.world);
+    for (uint part = 0; part * 32 < frame.decal_count; ++part) {
+      uint bits = clusters[first + light_words + part];
+      while (bits) {
+        Decal decal = decals[part * 32 + firstbitlow(bits)];
+        bits &= bits - 1;
+        float3 place = mul(decal.inverse, float4(input.world, 1));
+        float facing = smoothstep(0.1, 0.4, dot(normal, decal.from));
+        if (any(abs(place) > 1) || facing <= 0) {
+          continue;
+        }
+        float4 paint = decal.color;
+        if (decal.color_map != no_index) {
+          float2 half_size = float2(0.5, -0.5) * exp2(frame.mip_bias);
+          Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(decal.color_map)];
+          paint *= map.SampleGrad(
+            anisotropic_clamp,
+            place.xy * float2(0.5, -0.5) + 0.5,
+            mul((float2x3)decal.inverse, right) * half_size,
+            mul((float2x3)decal.inverse, down) * half_size);
+        }
+        float amount = paint.a * facing;
+        color.rgb = lerp(color.rgb, paint.rgb, amount);
+        roughness = lerp(roughness, decal.roughness, amount);
+        metalness = lerp(metalness, decal.metalness, amount);
+      }
+    }
+  }
+  roughness = clamp(roughness, 0.045, 1);
   Shading s;
   s.normal = normal;
   s.view = normalize(frame.camera - input.world);
@@ -229,15 +266,12 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   s.alpha = roughness * roughness;
   s.n_v = max(abs(dot(normal, s.view)), 1e-4);
 
-  float depth = -mul(frame.view, float4(input.world, 1)).z;
   float3 light = emission;
   light += reflect_light(s, frame.sun_direction) * frame.sun_color * sun_visibility(input.world, normal, depth);
 
   if (frame.light_count) {
     StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
     StructuredBuffer<Light> lights = ResourceDescriptorHeap[frame.lights];
-    uint2 tile = min(uint2(input.position.xy / frame.size * cluster_grid.xy), cluster_grid.xy - 1);
-    uint first = ((cluster_slice(depth) * cluster_grid.y + tile.y) * cluster_grid.x + tile.x) * light_words;
     for (uint word = 0; word * 32 < frame.light_count; ++word) {
       uint bits = clusters[first + word];
       while (bits) {

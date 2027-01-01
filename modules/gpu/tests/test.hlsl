@@ -80,6 +80,12 @@ float4 FirstPS() : SV_Target
   return float4(draw_constant / 255.0, 0, 0, 1);
 }
 
+// The pixel it runs for. Blocks that are shaded at once all get that of their middle.
+float4 PlacePS(float4 position : SV_Position) : SV_Target
+{
+  return float4(floor(position.xy) / 255.0, 0, 1);
+}
+
 float4 SecondPS() : SV_Target
 {
   return float4(constants.target / 255.0, 0, 0, 1);

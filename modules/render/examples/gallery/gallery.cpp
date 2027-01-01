@@ -1,6 +1,7 @@
 // Balls from rough to smooth and from plastic to metal, with moving lights. Options:
 //   --frames N          Stop after N frames.
 //   --screenshot FILE   Save the last frame as a PNG.
+//   --scale S           Draw this part of the width and height and let antialiasing fill in the rest.
 //   --validation        Check every Direct3D call.
 #include <dazzle/gpu/image.hpp>
 #include <dazzle/gpu/swapchain.hpp>
@@ -19,6 +20,7 @@ constexpr f32 pi = 3.14159265f;
 struct Options {
   u64 frames = 0;
   std::string screenshot;
+  f32 scale = 1;
   bool validation = false;
 };
 
@@ -78,6 +80,48 @@ Shape ground()
   return out;
 }
 
+/// Painted rings on the ground.
+std::vector<Decal> rings()
+{
+  std::vector<Decal> out;
+  auto down = rotation({1, 0, 0}, -pi / 2);
+  for (u32 i = 0; i < 12; ++i) {
+    auto angle = static_cast<f32>(i) * 2 * pi / 12;
+    auto turned = rotation({0, 1, 0}, angle) * down;
+    out.push_back({
+      .transform = transform({5 + std::cos(angle) * 1.5f, 0, 4 - std::sin(angle) * 1.5f}, turned, {0.15f, 0.3f, 0.2f}),
+      .color = {0.9f, 0.7f, 0.05f, 1},
+      .roughness = 0.5f,
+    });
+  }
+  return out;
+}
+
+/// A small fire with smoke above it.
+std::vector<Particle> fire(f32 time)
+{
+  std::vector<Particle> out;
+  constexpr u32 count = 60;
+  for (u32 i = 0; i < count; ++i) {
+    auto seed = static_cast<f32>(i) * 2.4f;
+    auto age = std::fmod(time * 0.5f + static_cast<f32>(i) / count, 1.0f);
+    bool smoke = i % 2;
+    auto spread = 0.15f + age * 0.35f;
+    Vec3 place{5 + std::cos(seed) * spread, age * (smoke ? 3.0f : 1.2f) + 0.2f, 4 + std::sin(seed) * spread};
+    if (smoke) {
+      out.push_back({.position = place, .size = 0.3f + age * 0.5f, .color = {0.12f, 0.12f, 0.13f, 0.25f * (1 - age)}});
+    } else {
+      out.push_back({
+        .position = place,
+        .size = 0.35f * (1 - age) + 0.05f,
+        .color = {3, 0.9f, 0.15f, 0.5f * (1 - age)},
+        .glow = 1,
+      });
+    }
+  }
+  return out;
+}
+
 int fail_with(std::string_view what, std::error_code error)
 {
   std::fprintf(stderr, "%.*s: %s\n", static_cast<int>(what.size()), what.data(), error.message().c_str());
@@ -134,6 +178,7 @@ int run(const Options &options)
   instances.push_back({*ball_mesh, *glass, transform({-3.7f, 1.2f, 3}, {}, {1.2f, 1.2f, 1.2f})});
 
   Camera camera{.position = {0, 6, 12}, .rotation = look_at({0, 6, 12}, {0, 0.5f, -2}), .field_of_view = 0.8f};
+  auto decals = rings();
   Readback last;
   bool closed = false;
   for (u64 count = 0; !closed && (!options.frames || count < options.frames); ++count) {
@@ -164,7 +209,16 @@ int run(const Options &options)
       return fail_with("Picture", picture.error());
     }
     if (*picture) {
-      Scene scene{.camera = camera, .instances = instances, .lights = lights};
+      auto particles = fire(time);
+      Scene scene{
+        .camera = camera,
+        .instances = instances,
+        .lights = lights,
+        .decals = decals,
+        .particles = particles,
+        .fog = {.density = 0.01f},
+        .render_scale = options.scale,
+      };
       if (auto drawn = renderer->draw(*frame, scene, *picture); !drawn) {
         return fail_with("Draw", drawn.error());
       }
@@ -204,6 +258,8 @@ int main(int count, char **arguments)
       options.frames = std::strtoull(arguments[++i], nullptr, 10);
     } else if (argument == "--screenshot" && i + 1 < count) {
       options.screenshot = arguments[++i];
+    } else if (argument == "--scale" && i + 1 < count) {
+      options.scale = std::strtof(arguments[++i], nullptr);
     } else if (argument == "--validation") {
       options.validation = true;
     } else {

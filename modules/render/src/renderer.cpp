@@ -11,6 +11,8 @@
 #include <GrowCS.h>
 #include <HistogramCS.h>
 #include <OcclusionCS.h>
+#include <ParticlePS.h>
+#include <ParticleVS.h>
 #include <PyramidCS.h>
 #include <ScreenVS.h>
 #include <ShrinkCS.h>
@@ -74,6 +76,7 @@ struct Pipelines {
   Pipeline tone_map;
   Pipeline blended;
   Pipeline blended_two_sided;
+  Pipeline particles;
   /// One-sided, then two-sided.
   std::array<Pipeline, 2> depth;
   std::array<Pipeline, 2> shadow;
@@ -238,7 +241,8 @@ Renderer::Impl::~Impl()
       p.sky,
       p.tone_map,
       p.blended,
-      p.blended_two_sided}) {
+      p.blended_two_sided,
+      p.particles}) {
     device.destroy(pipeline);
   }
   for (auto &pair : {p.depth, p.shadow, p.surface}) {
@@ -279,6 +283,16 @@ Result<void> Renderer::Impl::make_pipelines()
   tone.colors = {{options.target}};
   tone.name = "Tone map";
   pipelines.tone_map = keep(device.create_pipeline(tone));
+  GraphicsPipelineDesc particles{
+    .vertex = embedded(ParticleVS),
+    .pixel = embedded(ParticlePS),
+    .colors = {{light_format, Blend::premultiplied}, {.format = motion_format, .write_mask = 0}},
+    .depth = depth_format,
+    .depth_write = false,
+    .cull = Cull::none,
+    .name = "Particles",
+  };
+  pipelines.particles = keep(device.create_pipeline(particles));
   for (u32 both : {0u, 1u}) {
     GraphicsPipelineDesc depth{.vertex = embedded(SurfaceVS), .depth = depth_format};
     depth.cull = both ? Cull::none : Cull::back;
@@ -335,7 +349,7 @@ Result<void> Renderer::Impl::open()
     device.create_buffer({.size = u64{view_limit()} * 8, .stride = 4, .storage = true, .name = "Draw counts"}));
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
   clusters = keep(device.create_buffer(
-    {.size = cluster_count * light_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
+    {.size = cluster_count * cluster_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
   std::vector<u32> zero(128);
   histogram = keep(device.create_buffer({.size = 512, .stride = 4, .storage = true, .name = "Histogram"}));
   exposure = keep(device.create_buffer({.size = 4, .stride = 4, .storage = true, .name = "Exposure"}));
@@ -451,7 +465,8 @@ void Renderer::Impl::build_pyramid(Frame &frame, Texture depth)
     std::array<u32, 2> size;
   } constants{};
 
-  constants.size = {width, height};
+  auto drawn = device.description(depth);
+  constants.size = {drawn.width, drawn.height};
   for (u32 i = 0; i < pyramid_desc.mips; ++i) {
     TextureRange from{.mip = i ? i - 1 : 0, .mips = 1};
     auto source = i ? pyramid : depth;
@@ -784,11 +799,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   auto &impl = *impl_;
   auto &device = impl.device;
   require(scene.lights.size() <= light_limit, "A scene has more than 1024 lights");
+  require(scene.decals.size() <= decal_limit, "A scene has more than 256 decals");
   auto description = device.description(target);
   require(description.format == impl.options.target, "The target has another format than the Renderer was made for");
-  auto width = description.width;
-  auto height = description.height;
-  auto aspect = static_cast<f32>(width) / static_cast<f32>(height);
+  auto aspect = static_cast<f32>(description.width) / static_cast<f32>(description.height);
+  auto scale = impl.options.antialiasing ? std::clamp(scene.render_scale, 0.25f, 1.0f) : 1.0f;
+  // Steps of 8 pixels, so that a changing scale finds its textures again.
+  auto scaled = [&](u32 size) {
+    return scale < 1 ? std::min(size, (static_cast<u32>(static_cast<f32>(size) * scale) + 7) / 8 * 8) : size;
+  };
+  auto width = scaled(description.width);
+  auto height = scaled(description.height);
 
   std::vector<GpuMesh> meshes;
   std::vector<GpuMaterial> materials;
@@ -892,21 +913,65 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .point_light = !spot,
     });
   }
+  std::vector<GpuDecal> decals;
+  for (auto &decal : scene.decals) {
+    auto &m = decal.transform;
+    Vec3 x{m[0], m[4], m[8]};
+    Vec3 y{m[1], m[5], m[9]};
+    Vec3 z{m[2], m[6], m[10]};
+    Vec3 center{m[3], m[7], m[11]};
+    auto volume = dot(x, cross(y, z));
+    if (volume == 0) {
+      continue;
+    }
+    auto a = cross(y, z) * (1 / volume);
+    auto b = cross(z, x) * (1 / volume);
+    auto c = cross(x, y) * (1 / volume);
+    decals.push_back({
+      .inverse = {a.x, a.y, a.z, -dot(a, center), b.x, b.y, b.z, -dot(b, center), c.x, c.y, c.z, -dot(c, center)},
+      .color = decal.color,
+      .center = center,
+      .radius = length(x) + length(y) + length(z),
+      .from = normalize(z),
+      .color_map = decal.color_map ? device.sampled(decal.color_map) : no_index,
+      .roughness = decal.roughness,
+      .metalness = decal.metalness,
+    });
+  }
+  std::vector<GpuParticle> particles;
+  for (auto &particle : scene.particles) {
+    particles.push_back({
+      .position = particle.position,
+      .size = particle.size,
+      .color = particle.color,
+      .turn = particle.rotation,
+      .glow = std::clamp(particle.glow, 0.0f, 1.0f),
+      .map = particle.map ? device.sampled(particle.map) : no_index,
+      .softness = particle.softness,
+    });
+  }
+  auto ahead = rotate(scene.camera.rotation, {0, 0, -1});
+  std::ranges::sort(particles, std::ranges::greater{}, [&](const GpuParticle &particle) {
+    return dot(particle.position - scene.camera.position, ahead);
+  });
   auto last_view = sun_views + static_cast<u32>(light_views.size());
   if (auto reserved = impl.reserve_arguments(count, last_view + 1); !reserved) {
     return reserved;
   }
 
-  if (auto remembered = impl.remember_size(width, height); !remembered) {
+  if (auto remembered = impl.remember_size(description.width, description.height); !remembered) {
     return remembered;
   }
   auto camera = camera_view(scene.camera, aspect);
   bool continues = impl.has_history && !scene.cut;
   auto target_size = Vec2{static_cast<f32>(width), static_cast<f32>(height)};
+  auto output_size = Vec2{static_cast<f32>(description.width), static_cast<f32>(description.height)};
   ++impl.step;
   Vec2 jitter;
   if (impl.options.antialiasing) {
-    auto place = impl.step % 8 + 1;
+    // Every finished pixel needs about eight samples, and a smaller picture has fewer of them.
+    auto pixels = output_size.x * output_size.y / (target_size.x * target_size.y);
+    auto place = impl.step % static_cast<u32>(std::ceil(8 * pixels)) + 1;
     jitter = {(halton(place, 2) * 2 - 1) / target_size.x, (halton(place, 3) * 2 - 1) / target_size.y};
   }
   Result<Texture> occlusion = Texture{};
@@ -973,6 +1038,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .hdr = static_cast<u32>(impl.options.color_space),
     .paper_nits = impl.options.paper_nits,
     .maximum_nits = std::max(impl.options.maximum_nits, impl.options.paper_nits),
+    .decals = listed(decals),
+    .decal_count = static_cast<u32>(decals.size()),
+    .mip_bias = std::log2(target_size.y / output_size.y),
+    .output_size = output_size,
   };
   impl.last_view_projection = camera.view_projection;
   impl.has_history = true;
@@ -1044,7 +1113,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       cull(pass, sun_views + i, {.planes = light_views[i].planes});
     }
   }
-  if (!lights.empty()) {
+  if (!lights.empty() || !decals.empty()) {
     auto pass = frame.compute({.name = "Light clusters", .uses = {{impl.clusters, Access::storage}}});
     pass.bind(impl.pipelines.clusters);
     pass.uniforms(1, frame_data);
@@ -1156,10 +1225,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (shadows) {
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
+    if (!particles.empty()) {
+      uses.emplace_back(*depth, Access::sampled);
+    }
     if (!light_views.empty()) {
       uses.emplace_back(impl.light_shadow_map, Access::sampled);
     }
-    if (!lights.empty()) {
+    if (!lights.empty() || !decals.empty()) {
       uses.emplace_back(impl.clusters, Access::sampled);
     }
     // The sky covers every pixel that no surface does.
@@ -1187,6 +1259,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
         pass.draw_indexed(mesh.index_count[0], 1, mesh.first_index[0]);
       }
     }
+    if (!particles.empty() && pass.bind(impl.pipelines.particles)) {
+      pass.constants(std::array<u32, 2>{listed(particles), device.sampled(*depth)});
+      pass.draw(static_cast<u32>(particles.size()) * 6);
+    }
   }
   auto finished = *light;
   if (impl.options.antialiasing) {
@@ -1213,7 +1289,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
         .motion = device.sampled(*motion),
         .history = device.sampled(past),
         .flag = continues,
-        .size = target_size,
+        .size = output_size,
       },
       frame_data);
   }
@@ -1223,7 +1299,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       "Histogram",
       impl.pipelines.histogram,
       {{finished, Access::sampled}, {impl.histogram, Access::storage}},
-      {.source = device.sampled(finished), .target = device.storage(impl.histogram), .size = target_size},
+      {.source = device.sampled(finished), .target = device.storage(impl.histogram), .size = output_size},
       frame_data);
     // A bright place blinds for about half a second.
     impl.effect(
