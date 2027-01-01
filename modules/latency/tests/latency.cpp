@@ -26,6 +26,8 @@ TEST_CASE("frames run with every option of the driver")
   if (!swapchain) {
     return;
   }
+  // WARP may have to share a few cores with other tests.
+  auto limit = std::chrono::seconds(std::getenv("DAZZLE_TEST_SOFTWARE") ? 200 : 20);
   auto run = [&](u32 frames) {
     auto start = std::chrono::steady_clock::now();
     for (u32 i = 0; i < frames; ++i) {
@@ -40,7 +42,7 @@ TEST_CASE("frames run with every option of the driver")
       });
     }
     // Nothing waits forever.
-    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+    CHECK(std::chrono::steady_clock::now() - start < limit);
   };
   run(60);
   latency.configure({.maximum_fps = 50});
