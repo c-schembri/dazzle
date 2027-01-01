@@ -8,7 +8,7 @@ endif()
 string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
 
-set(DAZZLE_MODULES "core;window;gpu;shaders;imgui" CACHE STRING "Components to build (dependencies are included automatically)")
+set(DAZZLE_MODULES "core;window;gpu;shaders;imgui;render" CACHE STRING "Components to build (dependencies are included automatically)")
 option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 
@@ -19,9 +19,10 @@ include(development/build/DazzleShaders.cmake)
 # What each module needs besides core.
 set(DAZZLE_shaders_NEEDS gpu)
 set(DAZZLE_imgui_NEEDS gpu window)
+set(DAZZLE_render_NEEDS gpu)
 
 # Keep dependency order explicit; each module owns its sources, headers and tests.
-set(DAZZLE_ALL_MODULES core window gpu shaders imgui)
+set(DAZZLE_ALL_MODULES core window gpu shaders imgui render)
 set(DAZZLE_ENABLED_MODULES core)
 foreach(module IN LISTS DAZZLE_MODULES)
   if(NOT module IN_LIST DAZZLE_ALL_MODULES)

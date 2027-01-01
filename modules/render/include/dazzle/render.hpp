@@ -1,0 +1,62 @@
+#pragma once
+
+#include <dazzle/gpu/device.hpp>
+#include <dazzle/render/scene.hpp>
+
+namespace dazzle {
+
+struct RendererOptions {
+  /// Of the texture that draw() draws into.
+  Format target = Format::rgba8_srgb;
+  /// Room for all meshes together.
+  u32 vertex_limit = 1 << 20;
+  u32 index_limit = 1 << 22;
+  /// Texels along the side of each of the four shadow maps of the sun.
+  u32 shadow_size = 2048;
+  /// A coarser level of a mesh is used when it strays by fewer pixels than this.
+  f32 level_error = 1;
+};
+
+/// What the newest finished frame drew.
+struct RenderStats {
+  /// Solid and cutout instances in the scene.
+  u32 instances = 0;
+  /// Those that the GPU found in view of the camera.
+  u32 visible = 0;
+  /// Draws into the shadow maps of the sun.
+  u32 shadow_draws = 0;
+};
+
+/// Draws scenes of physically based materials. The GPU picks the instances and levels of detail to draw.
+///
+/// Meshes and materials may be made and destroyed on any thread. draw() belongs to the thread that made the Frame. The
+/// Device must stay where it is and outlive the Renderer, and textures must outlive the materials that name them.
+class Renderer {
+public:
+  static Result<Renderer> create(Device &device, const RendererOptions &options = {});
+  ~Renderer();
+  Renderer(Renderer &&) noexcept;
+  Renderer &operator=(Renderer &&) noexcept;
+
+  /// Copies the triangles to the GPU in the background. Fails with Errc::out_of_memory when the limits are reached.
+  Result<Mesh> create_mesh(const MeshDesc &desc);
+  Result<Material> create_material(const MaterialDesc &desc);
+  /// Change a material from the next draw() on.
+  void update(Material material, const MaterialDesc &desc);
+  void destroy(Mesh mesh);
+  void destroy(Material material);
+
+  /// Draw a scene over a whole texture, which must have been created with target.
+  Result<void> draw(Frame &frame, const Scene &scene, Texture target);
+
+  RenderStats stats();
+
+private:
+  struct Impl;
+
+  explicit Renderer(std::unique_ptr<Impl> impl) noexcept;
+
+  std::unique_ptr<Impl> impl_;
+};
+
+} // namespace dazzle

@@ -1,7 +1,7 @@
 # Dazzle
 
-Windows, input and Direct3D 12 rendering for games, in C++23. Dazzle knows nothing about your game: no scene, no
-entities, no file formats.
+Windows, input and Direct3D 12 rendering for games, in C++23. Dazzle knows nothing about your game: no entities and no
+file formats. An optional renderer draws lists of meshes and lights.
 
 - A window has its own thread, so dragging it or a slow frame never holds up input.
 - Passes say what they read and write. Dazzle works out the synchronization, also between graphics and async compute.
@@ -54,6 +54,7 @@ Visual Studio 2022 is all you need. CMake downloads the Direct3D runtime, the sh
 
 - [Frames, passes and resources](modules/gpu/README.md)
 - [Windows and input](modules/window/README.md)
+- [Drawing a scene](modules/render/README.md)
 - [Shaders at run time](modules/shaders/README.md)
 - [Dear ImGui](modules/imgui/README.md)
 - [Threads](docs/threads.md)

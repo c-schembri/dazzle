@@ -1,0 +1,32 @@
+#pragma once
+
+#include "layout.hpp"
+#include <dazzle/render/scene.hpp>
+
+namespace dazzle::detail {
+
+struct CameraView {
+  Matrix view;
+  Matrix view_projection;
+  Vec2 projection;
+  std::array<Vec4, 6> planes;
+};
+
+struct Cascade {
+  Matrix matrix;
+  std::array<Vec4, 6> planes;
+  /// Size of a texel in the world.
+  f32 texel = 0;
+  /// Distance along the view where the next cascade begins.
+  f32 end = 0;
+};
+
+Matrix multiply(const Matrix &a, const Matrix &b);
+
+/// Depth is 1 at the near distance and falls to 0 infinitely far away.
+CameraView camera_view(const Camera &camera, f32 aspect);
+
+/// Four boxes along the view for the shadows of the sun. They move in whole texels, so edges do not shimmer.
+std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect, const Sun &sun, u32 size);
+
+} // namespace dazzle::detail

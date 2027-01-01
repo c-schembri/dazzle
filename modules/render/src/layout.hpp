@@ -1,0 +1,95 @@
+#pragma once
+
+#include <dazzle/render/math.hpp>
+
+/// The layouts of shaders/scene.hlsli.
+namespace dazzle::detail {
+
+constexpr u32 cascade_count = 4;
+constexpr u32 cluster_grid[3] = {16, 9, 24};
+constexpr u32 light_words = 32;
+constexpr u32 light_limit = light_words * 32;
+constexpr u32 level_limit = 8;
+
+/// Four columns.
+using Matrix = std::array<Vec4, 4>;
+
+struct FrameData {
+  Matrix view_projection;
+  Matrix view;
+  std::array<Matrix, cascade_count> cascades;
+  std::array<f32, cascade_count> cascade_texels;
+  std::array<f32, cascade_count> cascade_ends;
+  Vec3 camera;
+  f32 exposure;
+  Vec3 sun_direction;
+  u32 shadows;
+  Vec3 sun_color;
+  u32 shadow_map;
+  Vec3 zenith;
+  u32 encode_srgb;
+  Vec3 horizon;
+  u32 light_count;
+  Vec3 ground;
+  u32 clusters;
+  Vec2 projection;
+  Vec2 size;
+  u32 instances;
+  u32 meshes;
+  u32 materials;
+  u32 lights;
+  u32 vertices;
+  f32 cluster_near;
+  f32 cluster_far;
+  u32 padding;
+};
+
+static_assert(sizeof(FrameData) % 16 == 0);
+
+struct CullView {
+  std::array<Vec4, 6> planes;
+  f32 level_scale;
+};
+
+struct GpuInstance {
+  Transform transform;
+  u32 mesh;
+  u32 material;
+};
+
+struct GpuMesh {
+  Vec3 center;
+  f32 radius = 0;
+  u32 first_vertex = 0;
+  u32 level_count = 0;
+  std::array<u32, level_limit> first_index{};
+  std::array<u32, level_limit> index_count{};
+  std::array<f32, level_limit> error{};
+};
+
+constexpr u32 cutout_flag = 1;
+constexpr u32 two_sided_flag = 2;
+
+struct GpuMaterial {
+  std::array<f32, 4> color{};
+  Vec3 emission;
+  f32 roughness = 0;
+  f32 metalness = 0;
+  f32 cutoff = 0;
+  u32 color_map = 0;
+  u32 surface_map = 0;
+  u32 normal_map = 0;
+  u32 emission_map = 0;
+  u32 flags = 0;
+};
+
+struct GpuLight {
+  Vec3 position;
+  f32 range;
+  Vec3 color;
+  f32 cos_outer;
+  Vec3 direction;
+  f32 cos_inner;
+};
+
+} // namespace dazzle::detail

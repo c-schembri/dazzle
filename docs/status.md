@@ -11,5 +11,5 @@ Tested on an AMD Radeon RX 9070 XT and on WARP, both with validation. Nothing ha
 | Shaders | Build step, variants, background pipelines, disk cache, replacing pipelines, compiling at run time, reflection, watching files | |
 | Display | VSync, tearing, latency, HDR | Frame limiter |
 | Tools | Timings, screenshots, markers, ImGui | |
-| Rendering | | Everything above passes: materials, lights, shadows, sky, antialiasing, culling, animation |
+| Rendering | Materials, sun with cascaded shadows, 1024 clustered lights, simple sky, culling by view, levels of detail, cutouts, blending, tone mapping | Antialiasing, shadows of other lights, culling by occlusion, meshlets, ambient occlusion, reflections, global illumination, image-based light, fog, clouds, decals, particles, bloom, automatic exposure, HDR output, skinning, morph targets |
 | Project | Tests in Debug and Release | CI, installing, `find_package` |

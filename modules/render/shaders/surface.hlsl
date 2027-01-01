@@ -1,0 +1,179 @@
+#include "scene.hlsli"
+
+struct Constants {
+  // 0 for the camera, and one more than the cascade for the sun.
+  uint view;
+};
+
+ConstantBuffer<Constants> constants : register(b0);
+
+struct Corner {
+  // Exact, because the depth and the surface pass must agree.
+  precise float4 position : SV_Position;
+  float3 world : WORLD;
+  float3 normal : NORMAL;
+  float4 tangent : TANGENT;
+  float2 uv : UV;
+  nointerpolation uint material : MATERIAL;
+};
+
+Corner SurfaceVS(uint id : SV_VertexID)
+{
+  StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
+  StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
+  StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
+  Instance instance = instances[draw_constant];
+  Vertex vertex = vertices[meshes[instance.mesh].first_vertex + id];
+  float3x3 turn = (float3x3)instance.transform;
+  precise float3 world = mul(instance.transform, float4(vertex.position, 1));
+  float4x4 projection = frame.view_projection;
+  if (constants.view) {
+    projection = frame.cascades[constants.view - 1];
+  }
+  // Keeps normals upright under uneven scales.
+  float3x3 upright = float3x3(cross(turn[1], turn[2]), cross(turn[2], turn[0]), cross(turn[0], turn[1]));
+  Corner output;
+  output.position = mul(projection, float4(world, 1));
+  output.world = world;
+  output.normal = mul(upright, vertex.normal);
+  output.tangent = float4(mul(turn, vertex.tangent.xyz), vertex.tangent.w);
+  output.uv = vertex.uv;
+  output.material = instance.material;
+  return output;
+}
+
+float4 sample_map(uint map, float2 uv)
+{
+  if (map == no_index) {
+    return 1;
+  }
+  Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(map)];
+  return image.Sample(anisotropic_repeat, uv);
+}
+
+// Only depth, with the holes of cutouts.
+void CutoutPS(Corner input)
+{
+  StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
+  Material material = materials[input.material];
+  if (material.flags & cutout) {
+    clip(material.color.a * sample_map(material.color_map, input.uv).a - material.cutoff);
+  }
+}
+
+struct Shading {
+  float3 normal;
+  float3 view;
+  float3 diffuse;
+  float3 specular;
+  float alpha;
+  float n_v;
+};
+
+// Light that leaves towards the camera, for white light from one direction.
+float3 reflect_light(Shading s, float3 light)
+{
+  float n_l = saturate(dot(s.normal, light));
+  if (n_l <= 0) {
+    return 0;
+  }
+  float3 half_way = normalize(light + s.view);
+  float n_h = saturate(dot(s.normal, half_way));
+  float l_h = saturate(dot(light, half_way));
+  float a2 = s.alpha * s.alpha;
+  float d = (n_h * a2 - n_h) * n_h + 1;
+  float distribution = a2 / (pi * d * d);
+  float shadowing = 0.5 / (n_l * sqrt(s.n_v * s.n_v * (1 - a2) + a2) + s.n_v * sqrt(n_l * n_l * (1 - a2) + a2));
+  float3 fresnel = s.specular + (1 - s.specular) * pow(1 - l_h, 5);
+  return (s.diffuse / pi * (1 - fresnel) + distribution * shadowing * fresnel) * n_l;
+}
+
+float sun_visibility(float3 world, float3 normal, float depth)
+{
+  if (!frame.shadows || depth >= frame.cascade_ends[cascade_count - 1]) {
+    return 1;
+  }
+  uint cascade = 0;
+  while (depth >= frame.cascade_ends[cascade]) {
+    ++cascade;
+  }
+  // Moving off the surface keeps it from shadowing itself.
+  float slope = 1 - saturate(dot(normal, frame.sun_direction));
+  float3 place = world + normal * frame.cascade_texels[cascade] * (1 + 2 * slope);
+  float3 clip = mul(frame.cascades[cascade], float4(place, 1)).xyz;
+  float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
+  Texture2DArray<float> map = ResourceDescriptorHeap[frame.shadow_map];
+  float3 size;
+  map.GetDimensions(size.x, size.y, size.z);
+  float light = 0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      light += map.SampleCmpLevelZero(shadow_reversed, float3(uv + float2(x, y) / size.xy, cascade), clip.z);
+    }
+  }
+  light /= 9;
+  float end = frame.cascade_ends[cascade_count - 1];
+  return lerp(light, 1, smoothstep(0.9 * end, end, depth));
+}
+
+float4 SurfacePS(Corner input, bool front : SV_IsFrontFace) : SV_Target
+{
+  StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
+  Material material = materials[input.material];
+  float4 color = material.color * sample_map(material.color_map, input.uv);
+  float3 surface = sample_map(material.surface_map, input.uv).rgb;
+  float3 emission = material.emission * sample_map(material.emission_map, input.uv).rgb;
+  float3 normal = normalize(input.normal) * (front ? 1 : -1);
+  if (material.normal_map != no_index) {
+    float2 slope = sample_map(material.normal_map, input.uv).xy * 2 - 1;
+    float3 tangent = normalize(input.tangent.xyz - normal * dot(normal, input.tangent.xyz));
+    float3 third = cross(normal, tangent) * input.tangent.w;
+    normal = normalize(tangent * slope.x + third * slope.y + normal * sqrt(saturate(1 - dot(slope, slope))));
+  }
+
+  float metalness = saturate(material.metalness * surface.b);
+  float roughness = clamp(material.roughness * surface.g, 0.045, 1);
+  Shading s;
+  s.normal = normal;
+  s.view = normalize(frame.camera - input.world);
+  s.diffuse = color.rgb * (1 - metalness);
+  s.specular = lerp(0.04, color.rgb, metalness);
+  s.alpha = roughness * roughness;
+  s.n_v = max(abs(dot(normal, s.view)), 1e-4);
+
+  float depth = -mul(frame.view, float4(input.world, 1)).z;
+  float3 light = emission;
+  light += reflect_light(s, frame.sun_direction) * frame.sun_color * sun_visibility(input.world, normal, depth);
+
+  if (frame.light_count) {
+    StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
+    StructuredBuffer<Light> lights = ResourceDescriptorHeap[frame.lights];
+    uint2 tile = min(uint2(input.position.xy / frame.size * cluster_grid.xy), cluster_grid.xy - 1);
+    uint first = ((cluster_slice(depth) * cluster_grid.y + tile.y) * cluster_grid.x + tile.x) * light_words;
+    for (uint word = 0; word * 32 < frame.light_count; ++word) {
+      uint bits = clusters[first + word];
+      while (bits) {
+        Light source = lights[word * 32 + firstbitlow(bits)];
+        bits &= bits - 1;
+        float3 apart = source.position - input.world;
+        float square = max(dot(apart, apart), 1e-4);
+        float3 direction = apart / sqrt(square);
+        float window = saturate(1 - pow(square / (source.range * source.range), 2));
+        float cone = saturate(
+          (dot(-direction, source.direction) - source.cos_outer) / (source.cos_inner - source.cos_outer));
+        light += reflect_light(s, direction) * source.color * (window * window * cone * cone / square);
+      }
+    }
+  }
+
+  // The sky lights the rest. Rough surfaces see a wide part of it.
+  float3 above = lerp(frame.horizon, frame.zenith, 0.5);
+  float3 around = lerp(frame.ground, above, normal.y * 0.5 + 0.5);
+  float3 mirrored = lerp(sky_color(reflect(-s.view, normal)), around, roughness);
+  // The fit by Brian Karis for how much of that a surface reflects.
+  float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
+  float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;
+  float2 fit = float2(-1.04, 1.04) * a + r.zw;
+  light += (s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored) * surface.r;
+  return float4(light, color.a);
+}
