@@ -1,4 +1,4 @@
 add_executable(dazzle_gallery_example gallery/gallery.cpp)
 target_link_libraries(dazzle_gallery_example PRIVATE dazzle::render dazzle::window)
 dazzle_no_exceptions(dazzle_gallery_example)
-dazzle_deploy(dazzle_gallery_example)
+dazzle_deploy(dazzle_gallery_example DEBUG_LAYER)

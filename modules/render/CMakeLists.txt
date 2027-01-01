@@ -26,7 +26,7 @@ if(DAZZLE_BUILD_TESTS)
   target_link_libraries(dazzle_render_tests PRIVATE dazzle::render)
   target_include_directories(dazzle_render_tests PRIVATE src ../gpu/tests)
   dazzle_add_shaders(dazzle_render_tests SOURCE tests/upscale.hlsl ENTRIES SwapCS)
-  dazzle_deploy(dazzle_render_tests WARP)
+  dazzle_deploy(dazzle_render_tests WARP DEBUG_LAYER)
   # Parts that run side by side. Together they hold every case, because each starts where the one before it ends, and the
   # last one has no end.
   set_tests_properties(dazzle_render_tests PROPERTIES LABELS hardware)
@@ -56,7 +56,7 @@ if(DAZZLE_BUILD_TESTS)
   target_include_directories(dazzle_render_scene_tests PRIVATE ../gpu/tests)
   target_compile_definitions(dazzle_render_scene_tests PRIVATE
     DAZZLE_TEST_PICTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/pictures")
-  dazzle_deploy(dazzle_render_scene_tests WARP)
+  dazzle_deploy(dazzle_render_scene_tests WARP DEBUG_LAYER)
   add_test(NAME dazzle_render_stress_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
   add_test(NAME dazzle_render_scene_software_tests COMMAND dazzle_render_scene_tests -tce=simulation* --last=5)
   add_test(NAME dazzle_render_scene_second_tests COMMAND dazzle_render_scene_tests -tce=simulation* --first=6)

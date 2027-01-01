@@ -19,7 +19,20 @@ on for Intel. `Device::create()` says so when a card is too old.
 add_subdirectory(dazzle)
 target_link_libraries(game PRIVATE dazzle::window dazzle::gpu)
 dazzle_add_shaders(game SOURCE game.hlsl ENTRIES GameVS GamePS)
-dazzle_deploy(game)
+dazzle_deploy(game DEBUG_LAYER Debug)
+```
+
+`dazzle_deploy()` puts the Direct3D runtime beside the program. Ask for the rest only if you use it: `DEBUG_LAYER` for
+`DeviceOptions::validation`, `COMPILER` for compiling shaders at run time, `WARP` for the software renderer and `FSR`.
+Name configurations after the first two, as above, to keep them out of a release.
+
+To download one fixed version instead of keeping a copy, and only the modules you want:
+
+```cmake
+include(FetchContent)
+set(DAZZLE_MODULES gpu imgui)
+FetchContent_Declare(dazzle URL https://github.com/c-schembri/dazzle/archive/<commit>.tar.gz)
+FetchContent_MakeAvailable(dazzle)
 ```
 
 Or install it with `cmake --install build/windows --config Release --prefix <folder>`, and write

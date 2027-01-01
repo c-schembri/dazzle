@@ -28,7 +28,8 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
 
 - `core <- window`, `core <- gpu`. The window and GPU modules do not know each other.
 - `gpu <- shaders`, `gpu <- render`, `gpu <- compress`, `gpu <- streaming`, `gpu <- latency`,
-  `{gpu, render} <- fsr`, `{window, gpu} <- imgui`. These are optional.
+  `{gpu, render} <- fsr`, `gpu <- imgui`. These are optional.
+  `imgui` also takes a `Window` if that module is there.
 - Draw many small things with `draw_indexed_batched()`. On an RX 9070 XT an indirect draw that sets a constant takes
   about 0.3 µs, as long as thousands of triangles.
 - No amplification shaders in the renderer: culling meshlets in one hung an RX 9070 XT, for a reason never found.

@@ -31,7 +31,7 @@ struct CompiledShader {
 };
 
 /// Compile HLSL for Shader Model 6.6 while the program runs. Mistakes go to the log with their line. Needs
-/// dxcompiler.dll beside the program, where dazzle_deploy() puts it. Blocks for a moment. Thread-safe.
+/// dxcompiler.dll beside the program, where dazzle_deploy(<target> COMPILER) puts it. Blocks for a moment. Thread-safe.
 Result<CompiledShader> compile_shader(const ShaderSource &source);
 
 /// One value that a vertex shader reads from the input assembler, or that a pixel shader writes.

@@ -107,7 +107,9 @@ Result<void> DeviceState::open()
       debug->SetEnableGPUBasedValidation(options.gpu_validation);
       flags = DXGI_CREATE_FACTORY_DEBUG;
     } else {
-      log(LogLevel::warning, "Validation is not available: d3d12SDKLayers.dll is missing");
+      log(
+        LogLevel::warning,
+        "Validation is not available: d3d12SDKLayers.dll is missing. dazzle_deploy(<target> DEBUG_LAYER) copies it");
     }
   }
   auto created = CreateDXGIFactory2(flags, IID_PPV_ARGS(&factory));

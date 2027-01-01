@@ -1,7 +1,8 @@
 # Shaders at run time
 
 For tools and for changing shaders while the program runs. Programs that only use shaders from the build do not need
-this module. It loads `dxcompiler.dll`, which `dazzle_deploy()` puts beside the program.
+this module. It loads `dxcompiler.dll`, which
+`dazzle_deploy(<target> COMPILER)` puts beside the program.
 
 - `compile_shader()` turns HLSL into a `Shader`. A mistake is logged with its file and line.
 - `inspect_shader()` tells what a shader expects.

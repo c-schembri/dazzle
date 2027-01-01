@@ -58,4 +58,15 @@ if(DAZZLE_BUILD_TESTS AND enabled_count EQUAL all_count)
     "-DDAZZLE_CONFIG=$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/package.cmake")
   set_tests_properties(dazzle_package_tests PROPERTIES TIMEOUT 300 LABELS packaging)
+
+  add_test(NAME dazzle_embedded_tests COMMAND "${CMAKE_COMMAND}"
+    "-DDAZZLE_SOURCE=${PROJECT_SOURCE_DIR}"
+    "-DDAZZLE_DOWNLOADS=${PROJECT_BINARY_DIR}/_deps"
+    "-DDAZZLE_WORK=${PROJECT_BINARY_DIR}/embedded-tests/$<CONFIG>"
+    "-DDAZZLE_PROJECT=${CMAKE_CURRENT_SOURCE_DIR}/tests/embedded"
+    "-DDAZZLE_GENERATOR=${CMAKE_GENERATOR}"
+    "-DDAZZLE_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+    "-DDAZZLE_CONFIG=$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embedded.cmake")
+  set_tests_properties(dazzle_embedded_tests PROPERTIES TIMEOUT 300 LABELS packaging COST 1000)
 endif()

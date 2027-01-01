@@ -19,10 +19,35 @@ function(dazzle_module name)
   endif()
 endfunction()
 
-# Put the Direct3D 12 runtime beside a program and tell Windows to load it. Every executable that links
-# dazzle::gpu needs this once. WARP adds the software renderer for DeviceOptions::software.
+# Copy files for an option of dazzle_deploy(), whose variables this uses.
+macro(dazzle_deploy_option option folder)
+  if(ARG_${option} OR "${option}" IN_LIST ARG_KEYWORDS_MISSING_VALUES)
+    set(wanted 1)
+    if(ARG_${option})
+      set(wanted "$<CONFIG:${ARG_${option}}>")
+      string(REPLACE ";" "," wanted "${wanted}")
+    endif()
+    # Does nothing in the other configurations.
+    set(copy "${CMAKE_COMMAND}" -E copy_if_different ${ARGN} "$<TARGET_FILE_DIR:${target}>${folder}")
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "$<${wanted}:${copy}>" COMMAND_EXPAND_LISTS VERBATIM)
+  endif()
+endmacro()
+
+# dazzle_deploy(target [COMPILER [configuration ...]] [DEBUG_LAYER [configuration ...]] [WARP] [FSR])
+#
+# Put the Direct3D 12 runtime beside a program and tell Windows to load it. Every executable that links dazzle::gpu needs
+# this once. The rest is only for programs that use it:
+#   COMPILER     The shader compiler, for dazzle::shaders.
+#   DEBUG_LAYER  The checks of DeviceOptions::validation.
+#   WARP         The software renderer, for DeviceOptions::software.
+#   FSR          The libraries of AMD, for dazzle::fsr.
+# The first two may name configurations, such as Debug, and then stay out of all others.
 function(dazzle_deploy target)
-  cmake_parse_arguments(ARG "WARP;FSR" "" "" ${ARGN})
+  cmake_parse_arguments(ARG "WARP;FSR" "" "COMPILER;DEBUG_LAYER" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "dazzle_deploy does not know ${ARG_UNPARSED_ARGUMENTS}")
+  endif()
   set(exports "${PROJECT_BINARY_DIR}/dazzle_agility_exports.cpp")
   file(CONFIGURE OUTPUT "${exports}" @ONLY CONTENT [[
 extern "C" {
@@ -37,11 +62,11 @@ __declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
   set(bin "${DAZZLE_agility_DIR}/bin/x64")
   add_custom_command(TARGET ${target} POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${bin}/D3D12Core.dll" "${bin}/d3d12SDKLayers.dll"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${bin}/D3D12Core.dll"
       "$<TARGET_FILE_DIR:${target}>/D3D12"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_dxc_DIR}/bin/x64/dxcompiler.dll"
-      "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll" "$<TARGET_FILE_DIR:${target}>"
     VERBATIM)
+  dazzle_deploy_option(COMPILER "" "${DAZZLE_dxc_DIR}/bin/x64/dxcompiler.dll" "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll")
+  dazzle_deploy_option(DEBUG_LAYER "/D3D12" "${bin}/d3d12SDKLayers.dll")
   if(DAZZLE_storage_DIR)
     add_custom_command(TARGET ${target} POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_storage_DIR}/bin/x64/dstorage.dll"

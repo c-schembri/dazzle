@@ -27,7 +27,7 @@ if(DAZZLE_BUILD_TESTS)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/rays.hlsl ENTRIES InlineRaysCS InlineBoxesCS TraceRT)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/streaming.hlsl ENTRIES FeedbackPS ReadLevelsCS)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/graph.hlsl ENTRIES GraphRT MODEL 6_8)
-  dazzle_deploy(dazzle_gpu_tests WARP)
+  dazzle_deploy(dazzle_gpu_tests WARP DEBUG_LAYER)
   # The same again on the processor, for machines without a suitable graphics card.
   # Two halves run side by side, and together hold every case, because the second one has no end.
   set_tests_properties(dazzle_gpu_tests PROPERTIES LABELS hardware)

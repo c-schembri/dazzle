@@ -44,7 +44,9 @@ DxcCreateInstanceProc compiler_library()
       nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library) {
-      log(LogLevel::error, "dxcompiler.dll is missing beside the program");
+      log(
+        LogLevel::error,
+        "dxcompiler.dll is missing beside the program. dazzle_deploy(<target> COMPILER) puts it there");
       return DxcCreateInstanceProc{};
     }
     return reinterpret_cast<DxcCreateInstanceProc>(

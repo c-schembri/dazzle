@@ -13,4 +13,4 @@ add_executable(consumer consumer.cpp)
 target_link_libraries(consumer PRIVATE dazzle::window dazzle::shaders dazzle::imgui dazzle::render dazzle::compress
   dazzle::streaming dazzle::latency dazzle::fsr)
 dazzle_add_shaders(consumer SOURCE consumer.hlsl ENTRIES DoubleCS)
-dazzle_deploy(consumer WARP FSR)
+dazzle_deploy(consumer WARP FSR COMPILER)

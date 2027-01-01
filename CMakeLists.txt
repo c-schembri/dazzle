@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dazzle VERSION 0.1.0 LANGUAGES CXX)
+project(dazzle VERSION 0.2.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Dazzle supports 64-bit Windows and Direct3D 12 only.")
@@ -9,19 +9,16 @@ string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
 
 set(DAZZLE_MODULES "core;window;gpu;shaders;imgui;render;compress;streaming;latency;fsr" CACHE STRING "Components to build (dependencies are included automatically)")
+set(DAZZLE_IMGUI_TARGET "" CACHE STRING "A target of the program that holds Dear ImGui, instead of one of Dazzle")
 option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_INSTALL "Make install rules" ${PROJECT_IS_TOP_LEVEL})
 
 include(GNUInstallDirs)
 
-include(development/build/DazzlePackages.cmake)
-include(development/build/DazzleModule.cmake)
-include(development/build/DazzleShaders.cmake)
-
 # What each module needs besides core.
 set(DAZZLE_shaders_NEEDS gpu)
-set(DAZZLE_imgui_NEEDS gpu window)
+set(DAZZLE_imgui_NEEDS gpu)
 set(DAZZLE_render_NEEDS gpu)
 set(DAZZLE_compress_NEEDS gpu)
 set(DAZZLE_streaming_NEEDS gpu)
@@ -37,7 +34,15 @@ foreach(module IN LISTS DAZZLE_MODULES)
   endif()
   list(APPEND DAZZLE_ENABLED_MODULES "${module}" ${DAZZLE_${module}_NEEDS})
 endforeach()
+if(DAZZLE_BUILD_TESTS OR DAZZLE_BUILD_EXAMPLES)
+  # They show windows.
+  list(APPEND DAZZLE_ENABLED_MODULES window)
+endif()
 list(REMOVE_DUPLICATES DAZZLE_ENABLED_MODULES)
+
+include(development/build/DazzlePackages.cmake)
+include(development/build/DazzleModule.cmake)
+include(development/build/DazzleShaders.cmake)
 
 if(DAZZLE_BUILD_TESTS)
   enable_testing()

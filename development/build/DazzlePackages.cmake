@@ -32,7 +32,7 @@ FetchContent_Declare(dazzle_memory
 FetchContent_MakeAvailable(dazzle_memory)
 set(DAZZLE_memory_DIR "${dazzle_memory_SOURCE_DIR}" CACHE INTERNAL "")
 
-if("imgui" IN_LIST DAZZLE_MODULES)
+if("imgui" IN_LIST DAZZLE_ENABLED_MODULES AND NOT DAZZLE_IMGUI_TARGET)
   FetchContent_Declare(dazzle_imgui_source
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
     GIT_TAG 1ddd7ee13d12cf2663ca175141e38398fab39711
@@ -41,7 +41,7 @@ if("imgui" IN_LIST DAZZLE_MODULES)
   set(DAZZLE_imgui_DIR "${dazzle_imgui_source_SOURCE_DIR}" CACHE INTERNAL "")
 endif()
 
-if("streaming" IN_LIST DAZZLE_MODULES)
+if("streaming" IN_LIST DAZZLE_ENABLED_MODULES)
   # Reads files straight into video memory.
   dazzle_package(storage microsoft.direct3d.directstorage 1.4.0
     0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321)
@@ -58,7 +58,7 @@ function(dazzle_files url folder)
   endwhile()
 endfunction()
 
-if("window" IN_LIST DAZZLE_MODULES)
+if("window" IN_LIST DAZZLE_ENABLED_MODULES)
   # Which button is which on controllers that do not say so themselves.
   set(DAZZLE_controllers_DIR "${PROJECT_BINARY_DIR}/_deps/controllers" CACHE INTERNAL "")
   dazzle_files(mdqinc/SDL_GameControllerDB/ad9777100860e892d4970b7061e0efddd08f9f8a "${DAZZLE_controllers_DIR}"
@@ -66,7 +66,7 @@ if("window" IN_LIST DAZZLE_MODULES)
     LICENSE 97f35b302b361680ec1e891e95d2d52097bb95abff361434916d99dc1305f127)
 endif()
 
-if("compress" IN_LIST DAZZLE_MODULES)
+if("compress" IN_LIST DAZZLE_ENABLED_MODULES)
   # The encoder for HDR pictures, which is one file of a much larger library.
   set(DAZZLE_directxtex_DIR "${PROJECT_BINARY_DIR}/_deps/directxtex" CACHE INTERNAL "")
   dazzle_files(microsoft/DirectXTex/297b7979cc797f846720f7064fa36e15b77c87aa "${DAZZLE_directxtex_DIR}"
@@ -89,7 +89,7 @@ if("compress" IN_LIST DAZZLE_MODULES)
     LICENSE b3e843763e8d3bdeb0f469ecd4107fc32b5fa27ebee1af10d2066bc339292800)
 endif()
 
-if("latency" IN_LIST DAZZLE_MODULES)
+if("latency" IN_LIST DAZZLE_ENABLED_MODULES)
   set(DAZZLE_antilag_DIR "${PROJECT_BINARY_DIR}/_deps/antilag" CACHE INTERNAL "")
   dazzle_files(GPUOpen-LibrariesAndSDKs/AntiLag2-SDK/390aa4a8c8655d0ae6e90079db2c85e103a96da3 "${DAZZLE_antilag_DIR}"
     LICENSE.txt 020463d3b92d6d901c9b9d93a432359529be76883bb48f76eaeeecaea2f15c71
@@ -108,7 +108,7 @@ if("latency" IN_LIST DAZZLE_MODULES)
     nvapi_lite_surround.h 197ad1e4762b2243904b0a13418747436ae70e4824099bf56be4804c4c29956f)
 endif()
 
-if("fsr" IN_LIST DAZZLE_MODULES)
+if("fsr" IN_LIST DAZZLE_ENABLED_MODULES)
   # Version 2.4.0. The libraries are signed by AMD, which its drivers insist on. Together they have 87 MB.
   set(DAZZLE_fsr_DIR "${PROJECT_BINARY_DIR}/_deps/fsr" CACHE INTERNAL "")
   dazzle_files(

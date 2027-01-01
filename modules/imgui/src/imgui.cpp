@@ -1,156 +1,42 @@
+#include "layer.hpp"
 #include <ImGuiPS.h>
 #include <ImGuiVS.h>
-#include <dazzle/imgui.hpp>
-#include <imgui.h>
 #include <algorithm>
-#include <cfloat>
+#include <chrono>
 
 namespace dazzle {
 
-namespace {
-
-ImGuiKey key_of(Key key)
+ImGuiLayer::Impl::~Impl()
 {
-  // Letters go by what is printed on the key, so that Ctrl+Z is where the user expects it.
-  auto name = key_name(key);
-  if (name.size() == 1 && name[0] >= 'A' && name[0] <= 'Z') {
-    return static_cast<ImGuiKey>(ImGuiKey_A + (name[0] - 'A'));
+  if (!context) {
+    return;
   }
-  auto value = static_cast<i32>(key);
-  auto between = [&](Key first, Key last, ImGuiKey start) {
-    bool inside = key >= first && key <= last;
-    return inside ? static_cast<ImGuiKey>(start + value - static_cast<i32>(first)) : ImGuiKey_None;
-  };
-  if (auto digit = between(Key::digit_1, Key::digit_9, ImGuiKey_1)) {
-    return digit;
+  ImGui::SetCurrentContext(context);
+  for (auto *texture : ImGui::GetPlatformIO().Textures) {
+    if (texture->RefCount == 1) {
+      forget(*texture);
+    }
   }
-  if (auto function = between(Key::f1, Key::f10, ImGuiKey_F1)) {
-    return function;
-  }
-  switch (key) {
-  case Key::digit_0:
-    return ImGuiKey_0;
-  case Key::f11:
-    return ImGuiKey_F11;
-  case Key::f12:
-    return ImGuiKey_F12;
-  case Key::escape:
-    return ImGuiKey_Escape;
-  case Key::tab:
-    return ImGuiKey_Tab;
-  case Key::enter:
-    return ImGuiKey_Enter;
-  case Key::keypad_enter:
-    return ImGuiKey_KeypadEnter;
-  case Key::backspace:
-    return ImGuiKey_Backspace;
-  case Key::space:
-    return ImGuiKey_Space;
-  case Key::insert:
-    return ImGuiKey_Insert;
-  case Key::del:
-    return ImGuiKey_Delete;
-  case Key::home:
-    return ImGuiKey_Home;
-  case Key::end:
-    return ImGuiKey_End;
-  case Key::page_up:
-    return ImGuiKey_PageUp;
-  case Key::page_down:
-    return ImGuiKey_PageDown;
-  case Key::left:
-    return ImGuiKey_LeftArrow;
-  case Key::right:
-    return ImGuiKey_RightArrow;
-  case Key::up:
-    return ImGuiKey_UpArrow;
-  case Key::down:
-    return ImGuiKey_DownArrow;
-  case Key::left_shift:
-    return ImGuiKey_LeftShift;
-  case Key::right_shift:
-    return ImGuiKey_RightShift;
-  case Key::left_control:
-    return ImGuiKey_LeftCtrl;
-  case Key::right_control:
-    return ImGuiKey_RightCtrl;
-  case Key::left_alt:
-    return ImGuiKey_LeftAlt;
-  case Key::right_alt:
-    return ImGuiKey_RightAlt;
-  default:
-    return ImGuiKey_None;
-  }
+  // ImGui checks that nothing of a backend is left.
+  auto &io = ImGui::GetIO();
+  io.BackendRendererUserData = nullptr;
+  io.BackendPlatformUserData = nullptr;
+  io.BackendRendererName = nullptr;
+  io.BackendPlatformName = nullptr;
+  io.BackendFlags = ImGuiBackendFlags_None;
+  ImGui::GetPlatformIO().ClearPlatformHandlers();
+  ImGui::DestroyContext(context);
+  device.destroy(pipeline);
 }
 
-Cursor cursor_of(ImGuiMouseCursor cursor)
+Result<ImGuiLayer> ImGuiLayer::Impl::make(Device &device, Format format, std::unique_ptr<ImGuiPlatform> platform)
 {
-  switch (cursor) {
-  case ImGuiMouseCursor_None:
-    return Cursor::none;
-  case ImGuiMouseCursor_TextInput:
-    return Cursor::text;
-  case ImGuiMouseCursor_ResizeAll:
-    return Cursor::move;
-  case ImGuiMouseCursor_ResizeNS:
-    return Cursor::resize_vertical;
-  case ImGuiMouseCursor_ResizeEW:
-    return Cursor::resize_horizontal;
-  case ImGuiMouseCursor_Hand:
-    return Cursor::hand;
-  default:
-    return Cursor::arrow;
+  auto impl = std::make_unique<Impl>(device, format, std::move(platform));
+  if (auto opened = impl->open(); !opened) {
+    return fail(opened.error());
   }
+  return ImGuiLayer(std::move(impl));
 }
-
-} // namespace
-
-struct ImGuiLayer::Impl {
-  Device &device;
-  Window &window;
-  Format format;
-  Pipeline pipeline;
-  ImGuiContext *context = nullptr;
-  std::string clipboard;
-  ImGuiMouseCursor cursor = ImGuiMouseCursor_Arrow;
-  f32 scale = 1;
-  i64 last_frame = 0;
-
-  Impl(Device &device, Window &window, Format format) : device(device), window(window), format(format)
-  {
-  }
-
-  ~Impl()
-  {
-    if (!context) {
-      return;
-    }
-    ImGui::SetCurrentContext(context);
-    for (auto *texture : ImGui::GetPlatformIO().Textures) {
-      if (texture->RefCount == 1) {
-        forget(*texture);
-      }
-    }
-    // ImGui checks that nothing of a backend is left.
-    auto &io = ImGui::GetIO();
-    io.BackendRendererUserData = nullptr;
-    io.BackendRendererName = nullptr;
-    io.BackendPlatformName = nullptr;
-    io.BackendFlags = ImGuiBackendFlags_None;
-    ImGui::GetPlatformIO().ClearPlatformHandlers();
-    ImGui::DestroyContext(context);
-    device.destroy(pipeline);
-  }
-
-  static Impl &current()
-  {
-    return *static_cast<Impl *>(ImGui::GetIO().BackendRendererUserData);
-  }
-
-  Result<void> open();
-  void forget(ImTextureData &texture);
-  void update(Frame &frame, ImTextureData &texture);
-};
 
 Result<void> ImGuiLayer::Impl::open()
 {
@@ -162,28 +48,10 @@ Result<void> ImGuiLayer::Impl::open()
   io.BackendPlatformName = "dazzle";
   io.BackendRendererName = "dazzle";
   io.BackendRendererUserData = this;
+  io.BackendPlatformUserData = platform.get();
   io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures |
     ImGuiBackendFlags_HasMouseCursors;
-  auto &platform = ImGui::GetPlatformIO();
-  platform.Platform_GetClipboardTextFn = [](ImGuiContext *) -> const char * {
-    auto &self = current();
-    self.clipboard = self.window.clipboard();
-    return self.clipboard.c_str();
-  };
-  platform.Platform_SetClipboardTextFn = [](ImGuiContext *, const char *text) {
-    (void)current().window.set_clipboard(text);
-  };
-  platform.Platform_SetImeDataFn = [](ImGuiContext *, ImGuiViewport *, ImGuiPlatformImeData *data) {
-    auto &window = current().window;
-    if (data->WantVisible) {
-      window.begin_text_input(
-        static_cast<i32>(data->InputPos.x),
-        static_cast<i32>(data->InputPos.y),
-        static_cast<i32>(data->InputLineHeight));
-    } else {
-      window.end_text_input();
-    }
-  };
+  platform->open();
 
   auto made = device.create_pipeline(
     GraphicsPipelineDesc{
@@ -248,15 +116,6 @@ void ImGuiLayer::Impl::update(Frame &frame, ImTextureData &texture)
   texture.SetStatus(ImTextureStatus_OK);
 }
 
-Result<ImGuiLayer> ImGuiLayer::create(Device &device, Window &window, Format format)
-{
-  auto impl = std::make_unique<Impl>(device, window, format);
-  if (auto opened = impl->open(); !opened) {
-    return fail(opened.error());
-  }
-  return ImGuiLayer(std::move(impl));
-}
-
 ImGuiLayer::ImGuiLayer(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl))
 {
 }
@@ -265,49 +124,10 @@ ImGuiLayer::~ImGuiLayer() = default;
 ImGuiLayer::ImGuiLayer(ImGuiLayer &&) noexcept = default;
 ImGuiLayer &ImGuiLayer::operator=(ImGuiLayer &&) noexcept = default;
 
-void ImGuiLayer::add(const Event &event)
+bool ImGuiLayer::add(u32 message, u64 wparam, i64 lparam)
 {
   ImGui::SetCurrentContext(impl_->context);
-  auto &io = ImGui::GetIO();
-  auto hold = [&] {
-    io.AddKeyEvent(ImGuiMod_Ctrl, event.modifiers.control);
-    io.AddKeyEvent(ImGuiMod_Shift, event.modifiers.shift);
-    io.AddKeyEvent(ImGuiMod_Alt, event.modifiers.alt);
-    io.AddKeyEvent(ImGuiMod_Super, event.modifiers.super);
-  };
-  switch (event.type) {
-  case EventType::key_down:
-  case EventType::key_up:
-    hold();
-    if (auto key = key_of(event.key)) {
-      io.AddKeyEvent(key, event.type == EventType::key_down);
-    }
-    break;
-  case EventType::text:
-    io.AddInputCharactersUTF8(event.text.c_str());
-    break;
-  case EventType::mouse_move:
-    io.AddMousePosEvent(event.x, event.y);
-    break;
-  case EventType::mouse_leave:
-    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
-    break;
-  case EventType::mouse_down:
-  case EventType::mouse_up: {
-    constexpr i32 buttons[] = {0, 1, 2, 3, 4};
-    io.AddMouseButtonEvent(buttons[static_cast<u32>(event.button)], event.type == EventType::mouse_down);
-    break;
-  }
-  case EventType::wheel:
-    io.AddMouseWheelEvent(-event.x, event.y);
-    break;
-  case EventType::focus:
-  case EventType::blur:
-    io.AddFocusEvent(event.type == EventType::focus);
-    break;
-  default:
-    break;
-  }
+  return impl_->platform->add(message, wparam, lparam);
 }
 
 bool ImGuiLayer::wants_mouse() const noexcept
@@ -326,12 +146,13 @@ void ImGuiLayer::begin_frame()
 {
   ImGui::SetCurrentContext(impl_->context);
   auto &io = ImGui::GetIO();
-  auto &window = impl_->window;
-  io.DisplaySize = {static_cast<f32>(window.width()), static_cast<f32>(window.height())};
-  auto now = time_ns();
+  auto &platform = *impl_->platform;
+  platform.update();
+  io.DisplaySize = platform.size();
+  auto now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
   io.DeltaTime = impl_->last_frame ? std::max(1e-6f, static_cast<f32>(now - impl_->last_frame) / 1e9f) : 1 / 60.0f;
   impl_->last_frame = now;
-  if (auto scale = window.scale(); scale != impl_->scale) {
+  if (auto scale = platform.scale(); scale != impl_->scale) {
     ImGui::GetStyle().ScaleAllSizes(scale / impl_->scale);
     ImGui::GetStyle().FontScaleDpi = scale;
     impl_->scale = scale;
@@ -345,7 +166,7 @@ void ImGuiLayer::draw(Frame &frame, Texture target)
   ImGui::Render();
   if (auto cursor = ImGui::GetMouseCursor(); cursor != impl_->cursor) {
     impl_->cursor = cursor;
-    impl_->window.set_cursor(cursor_of(cursor));
+    impl_->platform->show(cursor);
   }
   auto &data = *ImGui::GetDrawData();
   if (data.Textures) {
