@@ -1,5 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include <dazzle/limiter.hpp>
 #include <dazzle/window.hpp>
 #include <windows.h>
 #include <algorithm>
@@ -167,4 +168,32 @@ TEST_CASE("borderless covers the display and returns to the old place")
 TEST_CASE("empty controller places give nothing")
 {
   CHECK_FALSE(read_gamepad(gamepad_limit));
+}
+
+TEST_CASE("the limiter keeps a steady rate and does not catch up")
+{
+  FrameLimiter limiter(200);
+  limiter.wait();
+  auto begin = time_ns();
+  for (u32 i = 0; i < 40; ++i) {
+    limiter.wait();
+  }
+  auto milliseconds = static_cast<f64>(time_ns() - begin) / 1e6;
+  // A busy computer may make it late, but never early.
+  CHECK(milliseconds > 199);
+  CHECK(milliseconds < 400);
+  // After a long round the next one still takes its time.
+  auto pause = time_ns() + 50'000'000;
+  while (time_ns() < pause) {
+  }
+  limiter.wait();
+  begin = time_ns();
+  limiter.wait();
+  CHECK(static_cast<f64>(time_ns() - begin) / 1e6 > 4.9);
+  limiter.set_rate(0);
+  begin = time_ns();
+  for (u32 i = 0; i < 1000; ++i) {
+    limiter.wait();
+  }
+  CHECK(static_cast<f64>(time_ns() - begin) / 1e6 < 50);
 }

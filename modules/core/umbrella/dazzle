@@ -8,6 +8,7 @@
 #include <dazzle/workers.hpp>
 
 #ifdef DAZZLE_HAS_WINDOW
+#include <dazzle/limiter.hpp>
 #include <dazzle/window.hpp>
 #endif
 

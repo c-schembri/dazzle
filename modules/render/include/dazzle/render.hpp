@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dazzle/gpu/device.hpp>
+#include <dazzle/gpu/swapchain.hpp>
 #include <dazzle/render/scene.hpp>
 
 namespace dazzle {
@@ -8,9 +9,17 @@ namespace dazzle {
 struct RendererOptions {
   /// Of the texture that draw() draws into.
   Format target = Format::rgba8_srgb;
+  /// What the values in that texture mean. Use those of the Swapchain.
+  ColorSpace color_space = ColorSpace::srgb;
+  /// For HDR: how bright white paper should look, and the brightest that the display can show.
+  f32 paper_nits = 200;
+  f32 maximum_nits = 1000;
   /// Room for all meshes together.
   u32 vertex_limit = 1 << 20;
   u32 index_limit = 1 << 22;
+  /// Room for the vertices of meshes with a skeleton, and for those of all morph targets.
+  u32 skin_limit = 1 << 18;
+  u32 morph_limit = 1 << 18;
   /// Texels along the side of each of the four shadow maps of the sun.
   u32 shadow_size = 2048;
   /// Shadow maps for all other lights together, and the texels along their sides.

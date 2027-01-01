@@ -1,4 +1,4 @@
-add_library(dazzle_window STATIC src/window.cpp src/input.cpp)
+add_library(dazzle_window STATIC src/window.cpp src/input.cpp src/limiter.cpp)
 dazzle_module(window)
 target_link_libraries(dazzle_window PUBLIC dazzle::core PRIVATE imm32 shcore shell32 xinput user32 gdi32)
 if(DAZZLE_BUILD_TESTS)

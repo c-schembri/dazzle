@@ -46,6 +46,20 @@ struct FrameData {
   // Matrices of the shadows of lights, and their maps.
   uint light_views;
   uint light_shadow_map;
+  float3 fog_color;
+  float fog_density;
+  float fog_falloff;
+  float fog_sun;
+  // Vertices that only some meshes have, and what moves them.
+  uint skins;
+  uint morphs;
+  uint joints;
+  uint morph_weights;
+  // A ColorSpace: 0 for SDR, 1 for HDR10 and 2 for linear HDR.
+  uint hdr;
+  float paper_nits;
+  float maximum_nits;
+  uint3 padding;
 };
 
 ConstantBuffer<FrameData> frame : register(b1);
@@ -55,16 +69,35 @@ struct Instance {
   row_major float3x4 last_transform;
   uint mesh;
   uint material;
+  // Around everything that the mesh can reach right now, before the transform.
+  float3 center;
+  float radius;
+  // Places in the buffers of this frame, or no_index.
+  uint joints;
+  uint last_joints;
+  uint morph_weights;
+  uint morph_count;
 };
 
 struct Mesh {
-  float3 center;
-  float radius;
   uint first_vertex;
   uint level_count;
   uint first_index[8];
   uint index_count[8];
   float error[8];
+  uint first_skin;
+  uint first_morph;
+  uint vertex_count;
+};
+
+struct SkinVertex {
+  uint joints[2];
+  float4 weights;
+};
+
+struct MorphVertex {
+  float3 position;
+  float3 normal;
 };
 
 static const uint cutout = 1;
@@ -118,6 +151,23 @@ uint cluster_slice(float depth)
 {
   float place = log(depth / frame.cluster_near) / log(frame.cluster_far / frame.cluster_near);
   return uint(clamp(place * cluster_grid.z, 0, cluster_grid.z - 1));
+}
+
+// Light that reaches the camera from a place this far away, through the haze between them.
+float3 through_fog(float3 light, float3 direction, float distance)
+{
+  if (frame.fog_density <= 0) {
+    return light;
+  }
+  // The haze along the way, added up exactly.
+  float rise = direction.y * frame.fog_falloff;
+  float amount = frame.fog_density * exp(-max(frame.camera.y, -1e3) * frame.fog_falloff);
+  float turns = rise * distance;
+  float way = abs(turns) < 1e-3 ? distance : (1 - exp(-clamp(turns, -60, 60))) / rise;
+  float left = exp(-min(amount * way, 60));
+  float ahead = saturate(dot(direction, frame.sun_direction));
+  float3 haze = frame.fog_color + frame.sun_color * frame.fog_sun * pow(ahead, 8);
+  return lerp(haze, light, left);
 }
 
 float3 sky_color(float3 direction)

@@ -1,3 +1,4 @@
+#include "bounds.hpp"
 #include "ranges.hpp"
 #include "view.hpp"
 #include <dazzle/core/detail/pool.hpp>
@@ -43,6 +44,9 @@ struct MeshObject {
   u32 vertices = 0;
   u32 first_index = 0;
   u32 indices = 0;
+  u32 skins = 0;
+  u32 morph_vertices = 0;
+  MeshBounds bounds;
 };
 
 struct MaterialObject {
@@ -121,6 +125,8 @@ struct Renderer::Impl {
   Pipelines pipelines;
   Buffer vertices;
   Buffer indices;
+  Buffer skins;
+  Buffer morphs;
   Buffer arguments;
   u32 argument_limit = 0;
   Buffer counts;
@@ -150,6 +156,8 @@ struct Renderer::Impl {
   std::mutex mutex;
   Ranges vertex_ranges;
   Ranges index_ranges;
+  Ranges skin_ranges;
+  Ranges morph_ranges;
   Pool<MeshObject, MeshTag> meshes;
   Pool<MaterialObject, MaterialTag> materials;
   std::vector<OldMesh> old_meshes;
@@ -165,7 +173,8 @@ struct Renderer::Impl {
   RenderStats stats;
 
   Impl(Device &device, const RendererOptions &options)
-      : device(device), options(options), vertex_ranges(options.vertex_limit), index_ranges(options.index_limit)
+      : device(device), options(options), vertex_ranges(options.vertex_limit), index_ranges(options.index_limit),
+        skin_ranges(options.skin_limit), morph_ranges(options.morph_limit)
   {
   }
 
@@ -190,6 +199,8 @@ struct Renderer::Impl {
     EffectConstants constants,
     u64 frame_data);
   Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
+  bool take_room(MeshObject &mesh);
+  void give_back(const MeshObject &mesh);
   void collect_meshes();
   void read_counts();
   GpuMaterial gpu_material(const MaterialDesc &desc) const;
@@ -204,7 +215,7 @@ struct Renderer::Impl {
 
 Renderer::Impl::~Impl()
 {
-  for (auto buffer : {vertices, indices, arguments, counts, clusters, histogram, exposure, hidden}) {
+  for (auto buffer : {vertices, indices, skins, morphs, arguments, counts, clusters, histogram, exposure, hidden}) {
     device.destroy(buffer);
   }
   device.destroy(shadow_map);
@@ -311,6 +322,15 @@ Result<void> Renderer::Impl::open()
   vertices = keep(device.create_buffer(
     {.size = u64{options.vertex_limit} * sizeof(Vertex), .stride = sizeof(Vertex), .name = "Vertices"}));
   indices = keep(device.create_buffer({.size = u64{options.index_limit} * 4, .name = "Indices"}));
+  skins = keep(device.create_buffer(
+    {.size = u64{std::max(options.skin_limit, 1u)} * sizeof(SkinVertex),
+      .stride = sizeof(SkinVertex),
+      .name = "Skins"}));
+  morphs = keep(device.create_buffer({
+    .size = u64{std::max(options.morph_limit, 1u)} * sizeof(MorphVertex),
+    .stride = sizeof(MorphVertex),
+    .name = "Morphs",
+  }));
   counts = keep(
     device.create_buffer({.size = u64{view_limit()} * 8, .stride = 4, .storage = true, .name = "Draw counts"}));
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
@@ -515,14 +535,54 @@ Result<Texture> Renderer::Impl::bloom(Frame &frame, Texture light, u64 frame_dat
   return levels[0];
 }
 
+bool Renderer::Impl::take_room(MeshObject &mesh)
+{
+  // Parts that a mesh does not have take no room. What was found goes back if anything else is missing.
+  MeshObject found;
+  auto take = [](Ranges &ranges, u32 size, u32 &first, u32 &taken) {
+    if (!size) {
+      return true;
+    }
+    auto place = ranges.take(size);
+    first = place.value_or(0);
+    taken = place ? size : 0;
+    return place.has_value();
+  };
+  bool complete = take(vertex_ranges, mesh.vertices, found.gpu.first_vertex, found.vertices) &&
+    take(index_ranges, mesh.indices, found.first_index, found.indices) &&
+    take(skin_ranges, mesh.skins, found.gpu.first_skin, found.skins) &&
+    take(morph_ranges, mesh.morph_vertices, found.gpu.first_morph, found.morph_vertices);
+  if (!complete) {
+    give_back(found);
+    return false;
+  }
+  mesh.gpu.first_vertex = found.gpu.first_vertex;
+  mesh.first_index = found.first_index;
+  mesh.gpu.first_skin = found.gpu.first_skin;
+  mesh.gpu.first_morph = found.gpu.first_morph;
+  return true;
+}
+
+void Renderer::Impl::give_back(const MeshObject &mesh)
+{
+  auto give = [](Ranges &ranges, u32 first, u32 size) {
+    if (size) {
+      ranges.give(first, size);
+    }
+  };
+  give(vertex_ranges, mesh.gpu.first_vertex, mesh.vertices);
+  give(index_ranges, mesh.first_index, mesh.indices);
+  give(skin_ranges, mesh.gpu.first_skin, mesh.skins);
+  give(morph_ranges, mesh.gpu.first_morph, mesh.morph_vertices);
+}
+
 void Renderer::Impl::collect_meshes()
 {
   std::erase_if(old_meshes, [&](const OldMesh &old) {
     if (old.frame + frame_delay >= frame_number) {
       return false;
     }
-    vertex_ranges.give(old.mesh.gpu.first_vertex, old.mesh.vertices);
-    index_ranges.give(old.mesh.first_index, old.mesh.indices);
+    give_back(old.mesh);
     return true;
   });
 }
@@ -630,53 +690,44 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
         return level.index_count && level.index_count % 3 == 0 && level.first_index <= index_count &&
           level.index_count <= index_count - level.first_index;
       }) &&
-    std::ranges::all_of(desc.indices, [&](u32 index) {
-      return index < desc.vertices.size();
-    });
+    std::ranges::all_of(
+      desc.indices,
+      [&](u32 index) {
+        return index < desc.vertices.size();
+      }) &&
+    (desc.skin.empty() || desc.skin.size() == desc.vertices.size()) && desc.morphs.size() % desc.vertices.size() == 0;
   if (!valid) {
     return fail(Errc::invalid_argument);
   }
 
   MeshObject mesh{.vertices = static_cast<u32>(desc.vertices.size()), .indices = index_count};
-  auto low = desc.vertices.front().position;
-  auto high = low;
-  for (auto &vertex : desc.vertices) {
-    auto &p = vertex.position;
-    low = {std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z)};
-    high = {std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z)};
-  }
-  mesh.gpu.center = (low + high) * 0.5f;
-  for (auto &vertex : desc.vertices) {
-    mesh.gpu.radius = std::max(mesh.gpu.radius, length(vertex.position - mesh.gpu.center));
-  }
-
+  mesh.skins = static_cast<u32>(desc.skin.size());
+  mesh.morph_vertices = static_cast<u32>(desc.morphs.size());
+  mesh.bounds = mesh_bounds(desc);
   {
     std::scoped_lock lock(impl.mutex);
-    auto first_vertex = impl.vertex_ranges.take(mesh.vertices);
-    if (!first_vertex) {
+    if (!impl.take_room(mesh)) {
       return fail(Errc::out_of_memory);
     }
-    auto first_index = impl.index_ranges.take(mesh.indices);
-    if (!first_index) {
-      impl.vertex_ranges.give(*first_vertex, mesh.vertices);
-      return fail(Errc::out_of_memory);
-    }
-    mesh.gpu.first_vertex = *first_vertex;
-    mesh.first_index = *first_index;
   }
+  mesh.gpu.vertex_count = mesh.vertices;
   mesh.gpu.level_count = static_cast<u32>(levels.size());
   for (std::size_t i = 0; i < levels.size(); ++i) {
     mesh.gpu.first_index[i] = mesh.first_index + levels[i].first_index;
     mesh.gpu.index_count[i] = levels[i].index_count;
     mesh.gpu.error[i] = levels[i].error;
   }
-  auto filled = impl.device.upload(
-    impl.vertices,
-    std::as_bytes(desc.vertices),
-    u64{mesh.gpu.first_vertex} * sizeof(Vertex));
-  if (filled) {
-    filled = impl.device.upload(impl.indices, std::as_bytes(desc.indices), u64{mesh.first_index} * 4);
-  }
+  Result<void> filled;
+  auto fill = [&](Buffer buffer, auto elements, u32 first) {
+    auto bytes = std::as_bytes(elements);
+    if (filled && !bytes.empty()) {
+      filled = impl.device.upload(buffer, bytes, u64{first} * (bytes.size() / elements.size()));
+    }
+  };
+  fill(impl.vertices, desc.vertices, mesh.gpu.first_vertex);
+  fill(impl.indices, desc.indices, mesh.first_index);
+  fill(impl.skins, desc.skin, mesh.gpu.first_skin);
+  fill(impl.morphs, desc.morphs, mesh.gpu.first_morph);
   Mesh handle;
   if (filled) {
     handle = impl.meshes.add(mesh);
@@ -765,27 +816,48 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   // Blended instances come last, from far to near. The GPU picks among the others.
   std::vector<GpuInstance> instances;
   std::vector<std::pair<f32, GpuInstance>> blended;
+  std::vector<Transform> joints;
+  std::vector<f32> morph_weights;
   instances.reserve(scene.instances.size());
   u32 two_sided = 0;
   for (auto &instance : scene.instances) {
-    bool exists = impl.meshes.find(instance.mesh) && impl.materials.find(instance.material) &&
-      instance.mesh.index < meshes.size() && instance.material.index < materials.size();
+    auto *mesh = impl.meshes.find(instance.mesh);
+    bool exists = mesh && impl.materials.find(instance.material) && instance.mesh.index < meshes.size() &&
+      instance.material.index < materials.size();
     require(exists, "An instance names a mesh or material that was destroyed or never existed");
+    bool posed = !instance.joints.empty() && mesh->skins;
+    require(!posed || instance.joints.size() >= mesh->bounds.joints.size(), "An instance has too few joints");
+    bool same = instance.last_joints.empty() || instance.last_joints.size() == instance.joints.size();
+    require(same, "An instance has another number of joints than in the last picture");
+    auto bounds = posed_bounds(mesh->bounds, instance);
     GpuInstance out{
-      instance.transform,
-      instance.last_transform.value_or(instance.transform),
-      instance.mesh.index,
-      instance.material.index,
+      .transform = instance.transform,
+      .last_transform = instance.last_transform.value_or(instance.transform),
+      .mesh = instance.mesh.index,
+      .material = instance.material.index,
+      .center = bounds.center,
+      .radius = bounds.radius,
+      .joints = no_index,
+      .last_joints = no_index,
+      .morph_weights = no_index,
+      .morph_count = static_cast<u32>(std::min(mesh->bounds.morphs.size(), instance.morph_weights.size())),
     };
+    if (posed) {
+      out.joints = static_cast<u32>(joints.size());
+      out.last_joints = out.joints;
+      joints.insert(joints.end(), instance.joints.begin(), instance.joints.end());
+      if (!instance.last_joints.empty()) {
+        out.last_joints = static_cast<u32>(joints.size());
+        joints.insert(joints.end(), instance.last_joints.begin(), instance.last_joints.end());
+      }
+    }
+    if (out.morph_count) {
+      out.morph_weights = static_cast<u32>(morph_weights.size());
+      auto used = instance.morph_weights.first(out.morph_count);
+      morph_weights.insert(morph_weights.end(), used.begin(), used.end());
+    }
     if (surfaces[out.material] == Surface::blended) {
-      auto &m = instance.transform;
-      auto &c = meshes[out.mesh].center;
-      Vec3 center{
-        m[0] * c.x + m[1] * c.y + m[2] * c.z + m[3],
-        m[4] * c.x + m[5] * c.y + m[6] * c.z + m[7],
-        m[8] * c.x + m[9] * c.y + m[10] * c.z + m[11],
-      };
-      blended.emplace_back(length(center - scene.camera.position), out);
+      blended.emplace_back(length(apply(instance.transform, bounds.center) - scene.camera.position), out);
       continue;
     }
     two_sided += materials[out.material].flags != 0;
@@ -890,6 +962,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .bloom = impl.options.bloom,
     .light_views = listed(light_matrices),
     .light_shadow_map = light_views.empty() ? no_index : device.sampled(impl.light_shadow_map),
+    .fog_color = scene.fog.color,
+    .fog_density = scene.fog.density,
+    .fog_falloff = std::max(scene.fog.falloff, 1e-5f),
+    .fog_sun = scene.fog.sun,
+    .skins = device.sampled(impl.skins),
+    .morphs = device.sampled(impl.morphs),
+    .joints = listed(joints),
+    .morph_weights = listed(morph_weights),
+    .hdr = static_cast<u32>(impl.options.color_space),
+    .paper_nits = impl.options.paper_nits,
+    .maximum_nits = std::max(impl.options.maximum_nits, impl.options.paper_nits),
   };
   impl.last_view_projection = camera.view_projection;
   impl.has_history = true;

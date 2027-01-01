@@ -33,13 +33,15 @@ Pixel SkyPS(Corner input)
   // Infinitely far away, only turning the camera moves it.
   float4 last = mul(frame.last_view_projection, float4(direction, 0));
   Pixel output;
-  output.light = float4(sky_color(normalize(direction)), 1);
+  direction = normalize(direction);
+  output.light = float4(through_fog(sky_color(direction), direction, 1e5), 1);
   output.motion = (place - last.xy / last.w) * float2(0.5, -0.5);
   return output;
 }
 
 // The neutral tone mapper of Khronos, which keeps the colours of materials in normal light.
-float3 compress(float3 color)
+// The brightest value is 1 for SDR, and more for displays that can show it.
+float3 compress(float3 color, float brightest)
 {
   const float start = 0.8 - 0.04;
   const float desaturation = 0.15;
@@ -49,10 +51,17 @@ float3 compress(float3 color)
   if (peak < start) {
     return color;
   }
-  float d = 1 - start;
-  float next = 1 - d * d / (peak + d - start);
+  float d = brightest - start;
+  float next = brightest - d * d / (peak + d - start);
   color *= next / peak;
   return lerp(color, next, 1 - 1 / (desaturation * (peak - next) + 1));
+}
+
+// The curve of HDR10, for light in units of 10000 nits.
+float3 to_pq(float3 light)
+{
+  float3 p = pow(saturate(light), 0.1593017578125);
+  return pow((0.8359375 + 18.8515625 * p) / (1 + 18.6875 * p), 78.84375);
 }
 
 float4 ToneMapPS(Corner input) : SV_Target
@@ -68,6 +77,15 @@ float4 ToneMapPS(Corner input) : SV_Target
     StructuredBuffer<float> measured = ResourceDescriptorHeap[frame.auto_exposure];
     exposure *= measured[0];
   }
-  float3 color = compress(light * exposure);
+  if (frame.hdr) {
+    float3 bright = compress(light * exposure, frame.maximum_nits / frame.paper_nits) * frame.paper_nits;
+    if (frame.hdr == 2) {
+      return float4(bright / 80, 1);
+    }
+    const float3x3 to_rec2020 = {
+      {0.627404, 0.329283, 0.043313}, {0.069097, 0.919540, 0.011362}, {0.016391, 0.088013, 0.895595}};
+    return float4(to_pq(mul(to_rec2020, bright) / 10000), 1);
+  }
+  float3 color = compress(light * exposure, 1);
   return float4(frame.encode_srgb ? to_srgb(color) : color, 1);
 }

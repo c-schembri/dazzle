@@ -22,6 +22,9 @@ scene, for example from a physics step, while another draws this one.
 - Blended surfaces are sorted by the centre of their instance, cast no shadow and always use the finest level.
 - Edges are smoothed over several pictures. Set `Instance::last_transform` for what moves, and `Scene::cut` when the
   camera jumps, or old pictures shine through.
+- Give `MeshDesc` a skin or morph targets, and each `Instance` its joints and weights. Joints come as the joint now times
+  the inverse of the joint in the pose that the mesh was made in.
+- For HDR, set `RendererOptions::target` and `color_space` to those of the swap chain.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 

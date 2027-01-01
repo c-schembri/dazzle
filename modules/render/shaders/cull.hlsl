@@ -81,10 +81,10 @@ void CullCS(uint id : SV_DispatchThreadID)
   Instance instance = instances[id];
   Mesh mesh = meshes[instance.mesh];
   float3x3 turn = (float3x3)instance.transform;
-  float3 center = mul(instance.transform, float4(mesh.center, 1));
+  float3 center = mul(instance.transform, float4(instance.center, 1));
   float3x3 columns = transpose(turn);
   float scale = sqrt(max(dot(columns[0], columns[0]), max(dot(columns[1], columns[1]), dot(columns[2], columns[2]))));
-  float radius = mesh.radius * scale;
+  float radius = instance.radius * scale;
   if (view.mode == 2) {
     StructuredBuffer<uint> noted = ResourceDescriptorHeap[view.hidden];
     if (!noted[id]) {
@@ -102,7 +102,7 @@ void CullCS(uint id : SV_DispatchThreadID)
   }
 
   if (view.mode == 1 && view.pyramid != no_index) {
-    if (behind(mul(instance.last_transform, float4(mesh.center, 1)), radius)) {
+    if (behind(mul(instance.last_transform, float4(instance.center, 1)), radius)) {
       RWStructuredBuffer<uint> hidden = ResourceDescriptorHeap[view.hidden];
       hidden[id] = 1;
       return;

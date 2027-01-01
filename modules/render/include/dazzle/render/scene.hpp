@@ -28,10 +28,26 @@ struct MeshLevel {
   f32 error = 0;
 };
 
+/// The joints of a skeleton that move a vertex. The weights add up to 1.
+struct SkinVertex {
+  std::array<u16, 4> joints{};
+  std::array<f32, 4> weights{1, 0, 0, 0};
+};
+
+/// How far a morph target moves a vertex.
+struct MorphVertex {
+  Vec3 position;
+  Vec3 normal{0, 0, 0};
+};
+
 /// Triangles whose front is counter-clockwise.
 struct MeshDesc {
   std::span<const Vertex> vertices;
   std::span<const u32> indices;
+  /// One for each vertex, or none for a mesh without a skeleton.
+  std::span<const SkinVertex> skin;
+  /// All vertices of the first morph target, then all of the second, and so on.
+  std::span<const MorphVertex> morphs;
   /// Up to 8, from fine to coarse. None means that all indices are the only level.
   std::vector<MeshLevel> levels;
 };
@@ -70,6 +86,13 @@ struct Instance {
   Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
   /// Where it was in the last picture, if it moves. Without this it leaves a trail.
   std::optional<Transform> last_transform;
+  /// For each joint, how it moves the mesh away from the pose it was made in: the joint now, after the inverse of the
+  /// joint in that pose. A skinned mesh without them keeps its pose.
+  std::span<const Transform> joints;
+  /// The joints of the last picture, as many as above. None means that they have not moved.
+  std::span<const Transform> last_joints;
+  /// How much each morph target counts. Missing ones count nothing.
+  std::span<const f32> morph_weights;
 };
 
 /// A light with a place. It is a spotlight if the outer angle is above zero.
@@ -106,6 +129,17 @@ struct Sky {
   Vec3 ground{0.2f, 0.18f, 0.16f};
 };
 
+/// Haze that gets thinner with height.
+struct Fog {
+  /// Part of the light that one metre takes away at height zero. Zero means clear air.
+  f32 density = 0;
+  /// How fast it thins out: at 1 / falloff metres up, about a third is left.
+  f32 falloff = 0.05f;
+  Vec3 color{0.6f, 0.7f, 0.85f};
+  /// Part of the light of the sun that the haze sends on, most of it straight ahead.
+  f32 sun = 0.05f;
+};
+
 struct Camera {
   Vec3 position;
   Quat rotation;
@@ -115,7 +149,7 @@ struct Camera {
 };
 
 /// Everything to draw, once. The renderer keeps no part of it, so one thread can prepare the next scene while another
-/// draws this one.
+/// draws this one. What its spans point at must stay until draw() returns.
 struct Scene {
   Camera camera;
   std::span<const Instance> instances;
@@ -123,6 +157,7 @@ struct Scene {
   std::span<const Light> lights;
   Sun sun;
   Sky sky;
+  Fog fog;
   /// Multiplies all light before it becomes a colour, on top of what automatic exposure finds.
   f32 exposure = 1;
   /// Since the last picture, for automatic exposure.

@@ -51,6 +51,18 @@ struct FrameData {
   f32 bloom;
   u32 light_views;
   u32 light_shadow_map;
+  Vec3 fog_color;
+  f32 fog_density;
+  f32 fog_falloff;
+  f32 fog_sun;
+  u32 skins;
+  u32 morphs;
+  u32 joints;
+  u32 morph_weights;
+  u32 hdr;
+  f32 paper_nits;
+  f32 maximum_nits;
+  std::array<u32, 3> padding;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
@@ -75,16 +87,23 @@ struct GpuInstance {
   Transform last_transform;
   u32 mesh;
   u32 material;
+  Vec3 center;
+  f32 radius;
+  u32 joints;
+  u32 last_joints;
+  u32 morph_weights;
+  u32 morph_count;
 };
 
 struct GpuMesh {
-  Vec3 center;
-  f32 radius = 0;
   u32 first_vertex = 0;
   u32 level_count = 0;
   std::array<u32, level_limit> first_index{};
   std::array<u32, level_limit> index_count{};
   std::array<f32, level_limit> error{};
+  u32 first_skin = 0;
+  u32 first_morph = 0;
+  u32 vertex_count = 0;
 };
 
 constexpr u32 cutout_flag = 1;

@@ -7,6 +7,10 @@ struct Constants {
 
 ConstantBuffer<Constants> constants : register(b0);
 
+struct JointTransform {
+  row_major float3x4 transform;
+};
+
 struct Corner {
   // Exact, because the depth and the surface pass must agree.
   precise float4 position : SV_Position;
@@ -25,13 +29,48 @@ struct Pixel {
   float2 motion : SV_Target1;
 };
 
+// Where the joints of a skeleton carry a vertex.
+float3x4 blend_joints(uint joints, SkinVertex skin)
+{
+  StructuredBuffer<JointTransform> all = ResourceDescriptorHeap[frame.joints];
+  float3x4 sum = 0;
+  for (uint i = 0; i < 4; ++i) {
+    uint joint = skin.joints[i / 2] >> (i % 2 * 16) & 0xffff;
+    sum += all[joints + joint].transform * skin.weights[i];
+  }
+  return sum;
+}
+
 Corner SurfaceVS(uint id : SV_VertexID)
 {
   StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
   StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
   StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
   Instance instance = instances[draw_constant];
-  Vertex vertex = vertices[meshes[instance.mesh].first_vertex + id];
+  Mesh mesh = meshes[instance.mesh];
+  Vertex vertex = vertices[mesh.first_vertex + id];
+  if (instance.morph_weights != no_index) {
+    StructuredBuffer<MorphVertex> morphs = ResourceDescriptorHeap[frame.morphs];
+    StructuredBuffer<float> weights = ResourceDescriptorHeap[frame.morph_weights];
+    for (uint i = 0; i < instance.morph_count; ++i) {
+      float weight = weights[instance.morph_weights + i];
+      if (weight != 0) {
+        MorphVertex morph = morphs[mesh.first_morph + i * mesh.vertex_count + id];
+        vertex.position += morph.position * weight;
+        vertex.normal += morph.normal * weight;
+      }
+    }
+  }
+  float3 last_position = vertex.position;
+  if (instance.joints != no_index) {
+    StructuredBuffer<SkinVertex> skins = ResourceDescriptorHeap[frame.skins];
+    SkinVertex skin = skins[mesh.first_skin + id];
+    last_position = mul(blend_joints(instance.last_joints, skin), float4(vertex.position, 1));
+    float3x4 pose = blend_joints(instance.joints, skin);
+    vertex.position = mul(pose, float4(vertex.position, 1));
+    vertex.normal = mul((float3x3)pose, vertex.normal);
+    vertex.tangent.xyz = mul((float3x3)pose, vertex.tangent.xyz);
+  }
   float3x3 turn = (float3x3)instance.transform;
   precise float3 world = mul(instance.transform, float4(vertex.position, 1));
   precise float4 position;
@@ -47,7 +86,7 @@ Corner SurfaceVS(uint id : SV_VertexID)
   float3x3 upright = float3x3(cross(turn[1], turn[2]), cross(turn[2], turn[0]), cross(turn[0], turn[1]));
   Corner output;
   output.now = position.xyw;
-  output.last = mul(frame.last_view_projection, float4(mul(instance.last_transform, float4(vertex.position, 1)), 1)).xyw;
+  output.last = mul(frame.last_view_projection, float4(mul(instance.last_transform, float4(last_position, 1)), 1)).xyw;
   if (!constants.view) {
     position.xy += frame.jitter * position.w;
   }
@@ -234,6 +273,7 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;
   float2 fit = float2(-1.04, 1.04) * a + r.zw;
   light += (s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored) * open;
+  light = through_fog(light, -s.view, length(frame.camera - input.world));
   Pixel output;
   output.light = float4(light, color.a);
   output.motion = (input.now.xy / input.now.z - input.last.xy / input.last.z) * float2(0.5, -0.5);

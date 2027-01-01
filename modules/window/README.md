@@ -19,3 +19,5 @@ if (input.pressed(dazzle::Key::escape)) { ... }
 - Sizes in `WindowOptions` grow with the scale of the display. Sizes in events and `width()` are pixels.
 - `set_mode(WindowMode::borderless)` covers the display. There is no exclusive fullscreen, which Windows no longer needs.
 - `read_gamepad()` supports controllers that speak XInput. PlayStation controllers need Steam Input or a similar layer.
+
+`FrameLimiter` in `dazzle/limiter.hpp` holds a loop to a steady rate, for example to save power in menus.

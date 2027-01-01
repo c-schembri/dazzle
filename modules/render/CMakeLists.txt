@@ -1,4 +1,4 @@
-add_library(dazzle_render STATIC src/ranges.cpp src/renderer.cpp src/view.cpp)
+add_library(dazzle_render STATIC src/bounds.cpp src/ranges.cpp src/renderer.cpp src/view.cpp)
 dazzle_module(render)
 target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
 set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli" EMBED)

@@ -65,7 +65,7 @@ public:
   explicit Studio(const RendererOptions &options = plain) : renderer_(Renderer::create(*device, options))
   {
     REQUIRE(renderer_);
-    target = device.target(side, side, {.format = Format::rgba8_srgb});
+    target = device.target(side, side, {.format = options.target});
     auto shape = box();
     cube = mesh({.vertices = shape.vertices, .indices = shape.indices});
     white = material({.color = {0.5f, 0.5f, 0.5f, 1}, .roughness = 1});
@@ -530,4 +530,156 @@ TEST_CASE("lamps and spotlights cast shadows")
       CHECK(at(lit, x, z) == at(plain, x, z));
     }
   }
+}
+
+TEST_CASE("skeletons and morph targets move meshes and their bounds")
+{
+  Studio studio;
+  auto shape = box();
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0, 0}});
+  // The right half follows the second joint.
+  std::vector<SkinVertex> skin;
+  std::vector<MorphVertex> morphs;
+  for (auto &vertex : shape.vertices) {
+    skin.push_back({.joints = {static_cast<u16>(vertex.position.x > 0), 0, 0, 0}});
+    morphs.push_back({.position = {0, vertex.position.y > 0 ? 3.0f : 0.0f, 0}});
+  }
+  MeshDesc desc{.vertices = shape.vertices, .indices = shape.indices, .skin = skin, .morphs = morphs};
+  auto mesh = studio.mesh(desc);
+  Instance instance{mesh, glow, transform({0, 0, -12})};
+  Scene scene{
+    .camera = {.field_of_view = 1},
+    .instances = std::span(&instance, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  // At that distance one metre is about 0.08 of the picture.
+  auto lit = [&](f32 x, f32 y) {
+    return studio.draw(scene).at(0.5f + x * 0.08f, 0.5f - y * 0.08f, 0) > 50;
+  };
+  CHECK(lit(0, 0));
+  CHECK_FALSE(lit(2, 0));
+
+  Transform joints[] = {transform({}), transform({3, 0, 0})};
+  instance.joints = joints;
+  CHECK(lit(2, 0));
+  CHECK(lit(3.5f, 0));
+  CHECK_FALSE(lit(-2, 0));
+  f32 weight = 1;
+  instance.morph_weights = std::span(&weight, 1);
+  CHECK(lit(2, 3.5f));
+  weight = 0;
+  CHECK_FALSE(lit(2, 3.5f));
+
+  // The pose carries it far to the side of where the mesh was made, and that is where the camera looks.
+  for (auto &joint : joints) {
+    joint = transform({200, 0, 0});
+  }
+  scene.camera.position = {200, 0, 0};
+  CHECK(lit(0, 0));
+  CHECK(studio.renderer().stats().visible == 1);
+  scene.camera.position = {};
+  CHECK_FALSE(lit(0, 0));
+  CHECK(studio.renderer().stats().visible == 0);
+
+  desc.skin = std::span<const SkinVertex>(skin).first(3);
+  CHECK(studio.renderer().create_mesh(desc).error() == Errc::invalid_argument);
+}
+
+TEST_CASE("moving joints leave no trail")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  Studio studio(options);
+  auto shape = box();
+  std::vector<SkinVertex> skin(shape.vertices.size());
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0.5f, 0.5f}});
+  auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices, .skin = skin});
+  Transform now = transform({-2, 0, 0});
+  Transform last = now;
+  Instance instance{mesh, glow, transform({0, 0, -8})};
+  instance.joints = std::span(&now, 1);
+  instance.last_joints = std::span(&last, 1);
+  Scene scene{.instances = std::span(&instance, 1), .sun = {.intensity = 0}, .sky = {black, black, black}};
+  auto count = [](const Picture &picture) {
+    u32 out = 0;
+    for (auto pixel : picture.pixels) {
+      out += (pixel & 255) > 30;
+    }
+    return static_cast<f32>(out);
+  };
+  f32 area = 0;
+  for (u32 i = 0; i < 8; ++i) {
+    area = count(studio.draw(scene));
+  }
+  CHECK(area > 500);
+  for (u32 i = 0; i < 8; ++i) {
+    last = now;
+    now = transform({static_cast<f32>(i) * 0.4f - 1.6f, 0, 0});
+    CHECK(count(studio.draw(scene)) < area * 1.3f);
+  }
+}
+
+TEST_CASE("fog hides what is far away and lies low")
+{
+  Studio studio;
+  auto red = studio.material({.color = {0, 0, 0, 1}, .emission = {0.7f, 0, 0}});
+  Instance instance{studio.cube, red};
+  Scene scene{
+    .camera = {.field_of_view = 0.5f},
+    .instances = std::span(&instance, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+    .fog = {.density = 0.05f, .falloff = 0.1f, .color = {0, 0, 0.5f}},
+  };
+  auto at = [&](f32 distance, f32 height) {
+    instance.transform = transform({0, height, -distance});
+    scene.camera.position = {0, height, 0};
+    return studio.draw(scene);
+  };
+  auto near_by = at(5, 0);
+  auto far_away = at(60, 0);
+  auto high_up = at(60, 60);
+  CHECK(near_by.at(0.5f, 0.5f, 0) > 150);
+  CHECK(far_away.at(0.5f, 0.5f, 0) < 70);
+  CHECK(far_away.at(0.5f, 0.5f, 2) > 120);
+  CHECK(high_up.at(0.5f, 0.5f, 0) > 170);
+  CHECK(high_up.at(0.5f, 0.5f, 2) < 40);
+}
+
+TEST_CASE("HDR keeps what is brighter than white")
+{
+  TestDevice device;
+  auto options = Studio::plain;
+  // The first eight bytes of the picture of an even sky.
+  auto draw = [&](f32 light) {
+    auto renderer = Renderer::create(*device, options);
+    auto target = device.target(4, 4, {.format = options.target});
+    Readback readback;
+    REQUIRE(renderer);
+    device.frame([&](Frame &frame) {
+      Vec3 color{light, light, light};
+      CHECK(renderer->draw(frame, {.sun = {.intensity = 0}, .sky = {color, color, color}}, target));
+      readback = frame.read_back(target);
+    });
+    device->destroy(target);
+    return device.read<u32>(readback).front();
+  };
+  auto half = [](u32 bits) {
+    return std::ldexp(1 + static_cast<f32>(bits & 1023) / 1024, static_cast<i32>(bits >> 10 & 31) - 15);
+  };
+  // In units of 80 nits, where paper is 200. Tone mapping takes away 0.04 before that.
+  options.target = Format::rgba16_float;
+  options.color_space = ColorSpace::linear;
+  CHECK(half(draw(0.5f) & 0xffff) == doctest::Approx((0.5f - 0.04f) * 200 / 80).epsilon(0.02));
+  auto bright = half(draw(4) & 0xffff);
+  CHECK(bright > 2.0f * 200 / 80);
+  CHECK(bright < 1000.0f / 80);
+
+  // 92 nits on the curve of SMPTE ST 2084.
+  options.target = Format::rgb10a2_unorm;
+  options.color_space = ColorSpace::hdr10;
+  auto p = std::pow(92.0f / 10000, 0.1593017578125f);
+  auto code = std::pow((0.8359375f + 18.8515625f * p) / (1 + 18.6875f * p), 78.84375f);
+  CHECK(static_cast<f32>(draw(0.5f) & 1023) / 1023 == doctest::Approx(code).epsilon(0.01));
 }
