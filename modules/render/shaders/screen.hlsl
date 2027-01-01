@@ -2,6 +2,7 @@
 
 struct Constants {
   uint source;
+  uint bloom;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
@@ -20,10 +21,21 @@ Corner ScreenVS(uint id : SV_VertexID)
   return output;
 }
 
-float4 SkyPS(Corner input) : SV_Target
+struct Pixel {
+  float4 light : SV_Target0;
+  float2 motion : SV_Target1;
+};
+
+Pixel SkyPS(Corner input)
 {
-  float3 direction = float3(input.place / frame.projection, -1);
-  return float4(sky_color(normalize(mul(transpose((float3x3)frame.view), direction))), 1);
+  float2 place = input.place - frame.jitter;
+  float3 direction = mul(transpose((float3x3)frame.view), float3(place / frame.projection, -1));
+  // Infinitely far away, only turning the camera moves it.
+  float4 last = mul(frame.last_view_projection, float4(direction, 0));
+  Pixel output;
+  output.light = float4(sky_color(normalize(direction)), 1);
+  output.motion = (place - last.xy / last.w) * float2(0.5, -0.5);
+  return output;
 }
 
 // The neutral tone mapper of Khronos, which keeps the colours of materials in normal light.
@@ -46,6 +58,16 @@ float3 compress(float3 color)
 float4 ToneMapPS(Corner input) : SV_Target
 {
   Texture2D<float4> source = ResourceDescriptorHeap[constants.source];
-  float3 color = compress(source.Load(int3(input.position.xy, 0)).rgb * frame.exposure);
+  float3 light = source.Load(int3(input.position.xy, 0)).rgb;
+  if (constants.bloom != no_index) {
+    Texture2D<float4> bloom = ResourceDescriptorHeap[constants.bloom];
+    light = lerp(light, bloom.SampleLevel(linear_clamp, input.position.xy / frame.size, 0).rgb, frame.bloom);
+  }
+  float exposure = frame.exposure;
+  if (frame.auto_exposure != no_index) {
+    StructuredBuffer<float> measured = ResourceDescriptorHeap[frame.auto_exposure];
+    exposure *= measured[0];
+  }
+  float3 color = compress(light * exposure);
   return float4(frame.encode_srgb ? to_srgb(color) : color, 1);
 }

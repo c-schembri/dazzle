@@ -2,11 +2,18 @@
 #include "view.hpp"
 #include <dazzle/core/detail/pool.hpp>
 #include <dazzle/render.hpp>
+#include <AntialiasCS.h>
 #include <ClustersCS.h>
 #include <CullCS.h>
 #include <CutoutPS.h>
+#include <ExposureCS.h>
+#include <GrowCS.h>
+#include <HistogramCS.h>
+#include <OcclusionCS.h>
 #include <ScreenVS.h>
+#include <ShrinkCS.h>
 #include <SkyPS.h>
+#include <SmoothCS.h>
 #include <SurfacePS.h>
 #include <SurfaceVS.h>
 #include <ToneMapPS.h>
@@ -20,6 +27,9 @@ using namespace detail;
 
 constexpr Format light_format = Format::rgba16_float;
 constexpr Format depth_format = Format::d32_float;
+constexpr Format motion_format = Format::rg16_float;
+/// Each level of the bloom is half as large as the one before.
+constexpr u32 bloom_levels = 6;
 /// The camera and the cascades of the sun, each with instances that show one side and instances that show both.
 constexpr u32 view_count = 1 + cascade_count;
 constexpr u32 count_bytes = view_count * 2 * sizeof(u32);
@@ -46,6 +56,13 @@ struct OldMesh {
 struct Pipelines {
   Pipeline cull;
   Pipeline clusters;
+  Pipeline occlusion;
+  Pipeline smooth;
+  Pipeline antialias;
+  Pipeline shrink;
+  Pipeline grow;
+  Pipeline histogram;
+  Pipeline exposure;
   Pipeline sky;
   Pipeline tone_map;
   Pipeline blended;
@@ -60,6 +77,30 @@ template <std::size_t N>
 Shader embedded(const unsigned char (&code)[N])
 {
   return Shader(std::span<const u8>(code));
+}
+
+/// What the entries of effects.hlsl read.
+struct EffectConstants {
+  u32 source = no_index;
+  u32 target = no_index;
+  u32 depth = no_index;
+  u32 motion = no_index;
+  u32 history = no_index;
+  u32 flag = 0;
+  Vec2 size;
+  f32 amount = 0;
+};
+
+/// Part of a sequence that fills the space between 0 and 1 evenly.
+f32 halton(u32 index, u32 base)
+{
+  f32 out = 0;
+  f32 part = 1;
+  for (; index; index /= base) {
+    part /= static_cast<f32>(base);
+    out += part * static_cast<f32>(index % base);
+  }
+  return out;
 }
 
 /// Positions within the draws of one view.
@@ -82,6 +123,16 @@ struct Renderer::Impl {
   Buffer counts;
   Buffer clusters;
   Texture shadow_map;
+  Buffer histogram;
+  Buffer exposure;
+
+  /// The last picture before tone mapping, and room for the next.
+  std::array<Texture, 2> history;
+  u32 width = 0;
+  u32 height = 0;
+  u32 step = 0;
+  Matrix last_view_projection{};
+  bool has_history = false;
 
   /// Guards everything below.
   std::mutex mutex;
@@ -109,6 +160,15 @@ struct Renderer::Impl {
   Result<void> open();
   Result<void> make_pipelines();
   Result<void> reserve_arguments(u32 count);
+  Result<void> remember_size(u32 next_width, u32 next_height);
+  void effect(
+    Frame &frame,
+    std::string name,
+    Pipeline pipeline,
+    std::vector<Use> uses,
+    EffectConstants constants,
+    u64 frame_data);
+  Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
   void collect_meshes();
   void read_counts();
   GpuMaterial gpu_material(const MaterialDesc &desc) const;
@@ -122,10 +182,12 @@ struct Renderer::Impl {
 
 Renderer::Impl::~Impl()
 {
-  for (auto buffer : {vertices, indices, arguments, counts, clusters}) {
+  for (auto buffer : {vertices, indices, arguments, counts, clusters, histogram, exposure}) {
     device.destroy(buffer);
   }
   device.destroy(shadow_map);
+  device.destroy(history[0]);
+  device.destroy(history[1]);
   auto &p = pipelines;
   for (auto pipeline : {p.cull, p.clusters, p.sky, p.tone_map, p.blended, p.blended_two_sided}) {
     device.destroy(pipeline);
@@ -147,10 +209,17 @@ Result<void> Renderer::Impl::make_pipelines()
   };
   pipelines.cull = keep(device.create_pipeline(ComputePipelineDesc{embedded(CullCS), "Cull"}));
   pipelines.clusters = keep(device.create_pipeline(ComputePipelineDesc{embedded(ClustersCS), "Light clusters"}));
+  pipelines.occlusion = keep(device.create_pipeline(ComputePipelineDesc{embedded(OcclusionCS), "Occlusion"}));
+  pipelines.smooth = keep(device.create_pipeline(ComputePipelineDesc{embedded(SmoothCS), "Smooth"}));
+  pipelines.antialias = keep(device.create_pipeline(ComputePipelineDesc{embedded(AntialiasCS), "Antialias"}));
+  pipelines.shrink = keep(device.create_pipeline(ComputePipelineDesc{embedded(ShrinkCS), "Shrink"}));
+  pipelines.grow = keep(device.create_pipeline(ComputePipelineDesc{embedded(GrowCS), "Grow"}));
+  pipelines.histogram = keep(device.create_pipeline(ComputePipelineDesc{embedded(HistogramCS), "Histogram"}));
+  pipelines.exposure = keep(device.create_pipeline(ComputePipelineDesc{embedded(ExposureCS), "Exposure"}));
   GraphicsPipelineDesc screen{.vertex = embedded(ScreenVS), .cull = Cull::none};
   auto sky = screen;
   sky.pixel = embedded(SkyPS);
-  sky.colors = {{light_format}};
+  sky.colors = {{light_format}, {motion_format}};
   sky.depth = depth_format;
   sky.depth_write = false;
   sky.name = "Sky";
@@ -174,13 +243,13 @@ Result<void> Renderer::Impl::make_pipelines()
     shadow.name = "Shadow";
     pipelines.shadow[both] = keep(device.create_pipeline(shadow));
     surface.pixel = embedded(SurfacePS);
-    surface.colors = {{light_format}};
+    surface.colors = {{light_format}, {motion_format}};
     surface.depth_write = false;
     // Whatever shows was already found, including the holes of cutouts.
     surface.depth_compare = Compare::equal;
     surface.name = "Surface";
     pipelines.surface[both] = keep(device.create_pipeline(surface));
-    surface.colors = {{light_format, Blend::alpha}};
+    surface.colors = {{light_format, Blend::alpha}, {.format = motion_format, .write_mask = 0}};
     surface.depth_compare = Compare::greater_equal;
     surface.name = "Blended surface";
     (both ? pipelines.blended_two_sided : pipelines.blended) = keep(device.create_pipeline(surface));
@@ -207,6 +276,14 @@ Result<void> Renderer::Impl::open()
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
   clusters = keep(device.create_buffer(
     {.size = cluster_count * light_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
+  std::vector<u32> zero(128);
+  histogram = keep(device.create_buffer({.size = 512, .stride = 4, .storage = true, .name = "Histogram"}));
+  exposure = keep(device.create_buffer({.size = 4, .stride = 4, .storage = true, .name = "Exposure"}));
+  if (histogram) {
+    if (auto cleared = device.upload(histogram, std::as_bytes(std::span(zero))); !cleared) {
+      return cleared;
+    }
+  }
   shadow_map = keep(device.create_texture({
     .format = depth_format,
     .width = options.shadow_size,
@@ -236,6 +313,100 @@ Result<void> Renderer::Impl::reserve_arguments(u32 count)
   arguments = *made;
   argument_limit = limit;
   return {};
+}
+
+Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
+{
+  if (next_width == width && next_height == height) {
+    return {};
+  }
+  width = 0;
+  height = 0;
+  has_history = false;
+  for (auto &texture : history) {
+    device.destroy(texture);
+    texture = {};
+    auto made = device.create_texture({
+      .format = light_format,
+      .width = next_width,
+      .height = next_height,
+      .storage = true,
+      .name = "History",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    texture = *made;
+  }
+  width = next_width;
+  height = next_height;
+  return {};
+}
+
+void Renderer::Impl::effect(
+  Frame &frame,
+  std::string name,
+  Pipeline pipeline,
+  std::vector<Use> uses,
+  EffectConstants constants,
+  u64 frame_data)
+{
+  auto pass = frame.compute({.name = std::move(name), .uses = std::move(uses)});
+  pass.bind(pipeline);
+  pass.uniforms(1, frame_data);
+  pass.constants(constants);
+  auto groups = [](f32 size) {
+    return (static_cast<u32>(size) + 7) / 8;
+  };
+  pass.dispatch(groups(constants.size.x), groups(constants.size.y));
+}
+
+Result<Texture> Renderer::Impl::bloom(Frame &frame, Texture light, u64 frame_data)
+{
+  auto level_size = [&](u32 level) {
+    return Vec2{
+      static_cast<f32>(std::max(1u, width >> (level + 1))),
+      static_cast<f32>(std::max(1u, height >> (level + 1)))};
+  };
+  std::vector<Texture> levels;
+  for (u32 i = 0; i < bloom_levels; ++i) {
+    auto size = level_size(i);
+    auto made = frame.temporary({
+      .format = light_format,
+      .width = static_cast<u32>(size.x),
+      .height = static_cast<u32>(size.y),
+      .storage = true,
+      .name = "Bloom",
+    });
+    if (!made) {
+      return made;
+    }
+    levels.push_back(*made);
+    auto source = i ? levels[i - 1] : light;
+    effect(
+      frame,
+      "Bloom shrink",
+      pipelines.shrink,
+      {{source, Access::sampled}, {levels[i], Access::storage}},
+      {.source = device.sampled(source), .target = device.storage(levels[i]), .flag = i == 0, .size = size},
+      frame_data);
+  }
+  for (u32 i = bloom_levels - 1; i-- > 0;) {
+    effect(
+      frame,
+      "Bloom grow",
+      pipelines.grow,
+      {{levels[i + 1], Access::sampled}, {levels[i], Access::storage}},
+      {
+        .source = device.sampled(levels[i + 1]),
+        .target = device.storage(levels[i]),
+        .size = level_size(i),
+        .amount = 0.6f,
+      },
+      frame_data);
+    frame.release(levels[i + 1]);
+  }
+  return levels[0];
 }
 
 void Renderer::Impl::collect_meshes()
@@ -490,7 +661,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     bool exists = impl.meshes.find(instance.mesh) && impl.materials.find(instance.material) &&
       instance.mesh.index < meshes.size() && instance.material.index < materials.size();
     require(exists, "An instance names a mesh or material that was destroyed or never existed");
-    GpuInstance out{instance.transform, instance.mesh.index, instance.material.index};
+    GpuInstance out{
+      instance.transform,
+      instance.last_transform.value_or(instance.transform),
+      instance.mesh.index,
+      instance.material.index,
+    };
     if (surfaces[out.material] == Surface::blended) {
       auto &m = instance.transform;
       auto &c = meshes[out.mesh].center;
@@ -530,7 +706,29 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     return reserved;
   }
 
+  if (auto remembered = impl.remember_size(width, height); !remembered) {
+    return remembered;
+  }
   auto camera = camera_view(scene.camera, aspect);
+  bool continues = impl.has_history && !scene.cut;
+  auto target_size = Vec2{static_cast<f32>(width), static_cast<f32>(height)};
+  ++impl.step;
+  Vec2 jitter;
+  if (impl.options.antialiasing) {
+    auto place = impl.step % 8 + 1;
+    jitter = {(halton(place, 2) * 2 - 1) / target_size.x, (halton(place, 3) * 2 - 1) / target_size.y};
+  }
+  Result<Texture> occlusion = Texture{};
+  Result<Texture> rough_occlusion = Texture{};
+  if (impl.options.ambient_occlusion) {
+    TextureDesc desc{.format = Format::r8_unorm, .width = width, .height = height, .storage = true};
+    desc.name = "Occlusion";
+    rough_occlusion = frame.temporary(desc);
+    occlusion = frame.temporary(desc);
+    if (!occlusion || !rough_occlusion) {
+      return fail(occlusion ? rough_occlusion.error() : occlusion.error());
+    }
+  }
   auto cascades = sun_cascades(scene.camera, aspect, scene.sun, impl.options.shadow_size);
   bool shadows = scene.sun.shadows && count;
   auto listed = [&]<class T>(const std::vector<T> &elements) {
@@ -552,7 +750,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .ground = scene.sky.ground,
     .clusters = device.sampled(impl.clusters),
     .projection = camera.projection,
-    .size = {static_cast<f32>(width), static_cast<f32>(height)},
+    .size = target_size,
     .instances = listed(instances),
     .meshes = listed(meshes),
     .materials = listed(materials),
@@ -560,7 +758,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .vertices = device.sampled(impl.vertices),
     .cluster_near = 0.5f,
     .cluster_far = 500,
+    .near_distance = scene.camera.near_distance,
+    .last_view_projection = continues ? impl.last_view_projection : camera.view_projection,
+    .jitter = jitter,
+    .step = impl.step,
+    .occlusion = *occlusion ? device.sampled(*occlusion) : no_index,
+    .auto_exposure = impl.options.automatic_exposure ? device.sampled(impl.exposure) : no_index,
+    .bloom = impl.options.bloom,
   };
+  impl.last_view_projection = camera.view_projection;
+  impl.has_history = true;
   for (u32 i = 0; i < cascade_count; ++i) {
     data.cascades[i] = cascades[i].matrix;
     data.cascade_texels[i] = cascades[i].texel;
@@ -635,8 +842,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   auto depth = frame.temporary({.format = depth_format, .width = width, .height = height, .name = "Depth"});
   auto light = frame.temporary(
     {.format = light_format, .width = width, .height = height, .target = true, .name = "Light"});
-  if (!depth || !light) {
-    return fail(depth ? light.error() : depth.error());
+  auto motion = frame.temporary(
+    {.format = motion_format, .width = width, .height = height, .target = true, .name = "Motion"});
+  for (auto *made : {&depth, &light, &motion}) {
+    if (!*made) {
+      return fail(made->error());
+    }
   }
   {
     auto pass = frame.render({.name = "Depth", .depth = {.texture = *depth}, .uses = draws});
@@ -644,8 +855,32 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       impl.draw_instances(pass, impl.pipelines.depth, 0, buckets(0), frame_data);
     }
   }
+  if (*occlusion) {
+    impl.effect(
+      frame,
+      "Occlusion",
+      impl.pipelines.occlusion,
+      {{*depth, Access::sampled}, {*rough_occlusion, Access::storage}},
+      {.target = device.storage(*rough_occlusion), .depth = device.sampled(*depth), .size = target_size},
+      frame_data);
+    impl.effect(
+      frame,
+      "Smooth occlusion",
+      impl.pipelines.smooth,
+      {{*depth, Access::sampled}, {*rough_occlusion, Access::sampled}, {*occlusion, Access::storage}},
+      {
+        .source = device.sampled(*rough_occlusion),
+        .target = device.storage(*occlusion),
+        .depth = device.sampled(*depth),
+        .size = target_size,
+      },
+      frame_data);
+  }
   {
     auto uses = draws;
+    if (*occlusion) {
+      uses.emplace_back(*occlusion, Access::sampled);
+    }
     if (shadows) {
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
@@ -655,7 +890,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     // The sky covers every pixel that no surface does.
     auto pass = frame.render({
       .name = "Surfaces",
-      .colors = {{.texture = *light, .load = Load::discard}},
+      .colors = {{.texture = *light, .load = Load::discard}, {.texture = *motion, .load = Load::discard}},
       .depth = {.texture = *depth, .load = Load::load, .read_only = true},
       .uses = uses,
     });
@@ -677,16 +912,87 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       }
     }
   }
+  auto finished = *light;
+  if (impl.options.antialiasing) {
+    auto past = impl.history[impl.step % 2];
+    finished = impl.history[(impl.step + 1) % 2];
+    std::vector<Use> uses{
+      {*light, Access::sampled},
+      {*motion, Access::sampled},
+      {*depth, Access::sampled},
+      {finished, Access::storage},
+    };
+    if (continues) {
+      uses.emplace_back(past, Access::sampled);
+    }
+    impl.effect(
+      frame,
+      "Antialias",
+      impl.pipelines.antialias,
+      uses,
+      {
+        .source = device.sampled(*light),
+        .target = device.storage(finished),
+        .depth = device.sampled(*depth),
+        .motion = device.sampled(*motion),
+        .history = device.sampled(past),
+        .flag = continues,
+        .size = target_size,
+      },
+      frame_data);
+  }
+  if (impl.options.automatic_exposure) {
+    impl.effect(
+      frame,
+      "Histogram",
+      impl.pipelines.histogram,
+      {{finished, Access::sampled}, {impl.histogram, Access::storage}},
+      {.source = device.sampled(finished), .target = device.storage(impl.histogram), .size = target_size},
+      frame_data);
+    // A bright place blinds for about half a second.
+    impl.effect(
+      frame,
+      "Exposure",
+      impl.pipelines.exposure,
+      {{impl.histogram, Access::storage}, {impl.exposure, Access::storage}},
+      {
+        .source = device.storage(impl.histogram),
+        .target = device.storage(impl.exposure),
+        .flag = continues,
+        .size = {1, 1},
+        .amount = 1 - std::exp(-std::max(scene.seconds, 0.0f) * 3),
+      },
+      frame_data);
+  }
+  Result<Texture> bloom = Texture{};
+  if (impl.options.bloom > 0) {
+    bloom = impl.bloom(frame, finished, frame_data);
+    if (!bloom) {
+      return fail(bloom.error());
+    }
+  }
   {
+    std::vector<Use> uses{{finished, Access::sampled}};
+    if (*bloom) {
+      uses.emplace_back(*bloom, Access::sampled);
+    }
+    if (impl.options.automatic_exposure) {
+      uses.emplace_back(impl.exposure, Access::sampled);
+    }
     auto pass = frame.render({
       .name = "Tone map",
       .colors = {{.texture = target, .load = Load::discard}},
-      .uses = {{*light, Access::sampled}},
+      .uses = uses,
     });
     pass.uniforms(1, frame_data);
-    pass.constants(device.sampled(*light));
+    pass.constants(std::array<u32, 2>{device.sampled(finished), *bloom ? device.sampled(*bloom) : no_index});
     if (pass.bind(impl.pipelines.tone_map)) {
       pass.draw(3);
+    }
+  }
+  for (auto texture : {*bloom, *occlusion, *rough_occlusion, *motion}) {
+    if (texture) {
+      frame.release(texture);
     }
   }
   frame.release(*light);

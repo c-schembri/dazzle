@@ -4,6 +4,8 @@ target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
 set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli" EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/cull.hlsl ENTRIES CullCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
+  HistogramCS ExposureCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/screen.hlsl ENTRIES ScreenVS SkyPS ToneMapPS ${shared})
 if(DAZZLE_BUILD_TESTS)

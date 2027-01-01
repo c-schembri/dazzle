@@ -2,6 +2,7 @@
 
 #include <dazzle/gpu/resource.hpp>
 #include <dazzle/render/math.hpp>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -67,6 +68,8 @@ struct Instance {
   Mesh mesh;
   Material material;
   Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  /// Where it was in the last picture, if it moves. Without this it leaves a trail.
+  std::optional<Transform> last_transform;
 };
 
 /// A light with a place. It is a spotlight if the outer angle is above zero.
@@ -108,7 +111,8 @@ struct Camera {
   f32 near_distance = 0.05f;
 };
 
-/// Everything to draw, once. Nothing is kept, so one thread can prepare the next scene while another draws this one.
+/// Everything to draw, once. The renderer keeps no part of it, so one thread can prepare the next scene while another
+/// draws this one.
 struct Scene {
   Camera camera;
   std::span<const Instance> instances;
@@ -116,8 +120,12 @@ struct Scene {
   std::span<const Light> lights;
   Sun sun;
   Sky sky;
-  /// Multiplies all light before it becomes a colour.
+  /// Multiplies all light before it becomes a colour, on top of what automatic exposure finds.
   f32 exposure = 1;
+  /// Since the last picture, for automatic exposure.
+  f32 seconds = 1.0f / 60;
+  /// This picture has nothing to do with the last one, as when the camera jumps.
+  bool cut = false;
 };
 
 } // namespace dazzle

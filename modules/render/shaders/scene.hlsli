@@ -33,13 +33,24 @@ struct FrameData {
   uint vertices;
   float cluster_near;
   float cluster_far;
-  uint padding;
+  float near_distance;
+  float4x4 last_view_projection;
+  // Shifts the picture by less than a pixel, differently in each frame.
+  float2 jitter;
+  // Counts the frames of a Renderer.
+  uint step;
+  // Textures and a buffer, or no_index.
+  uint occlusion;
+  uint auto_exposure;
+  float bloom;
+  uint2 padding;
 };
 
 ConstantBuffer<FrameData> frame : register(b1);
 
 struct Instance {
   row_major float3x4 transform;
+  row_major float3x4 last_transform;
   uint mesh;
   uint material;
 };

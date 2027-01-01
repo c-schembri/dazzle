@@ -41,7 +41,14 @@ struct FrameData {
   u32 vertices;
   f32 cluster_near;
   f32 cluster_far;
-  u32 padding;
+  f32 near_distance;
+  Matrix last_view_projection;
+  Vec2 jitter;
+  u32 step;
+  u32 occlusion;
+  u32 auto_exposure;
+  f32 bloom;
+  std::array<u32, 2> padding;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
@@ -53,6 +60,7 @@ struct CullView {
 
 struct GpuInstance {
   Transform transform;
+  Transform last_transform;
   u32 mesh;
   u32 material;
 };

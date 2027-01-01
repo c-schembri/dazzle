@@ -54,7 +54,15 @@ struct Picture {
 
 class Studio {
 public:
-  Studio() : renderer_(Renderer::create(*device, {.shadow_size = 1024}))
+  /// Without what blurs or darkens, so that tests can tell what each pixel should be.
+  static constexpr RendererOptions plain{
+    .shadow_size = 1024,
+    .antialiasing = false,
+    .ambient_occlusion = false,
+    .bloom = 0,
+  };
+
+  explicit Studio(const RendererOptions &options = plain) : renderer_(Renderer::create(*device, options))
   {
     REQUIRE(renderer_);
     target = device.target(side, side, {.format = Format::rgba8_srgb});
@@ -201,7 +209,7 @@ TEST_CASE("coarse levels replace fine ones far away")
     return studio.draw(scene).at(0.5f, 0.5f, 0) > 100;
   };
   CHECK(seen(10));
-  CHECK_FALSE(seen(100));
+  CHECK_FALSE(seen(250));
 }
 
 TEST_CASE("lights shine within their range and cone")
@@ -302,4 +310,116 @@ TEST_CASE("meshes give their room back, and bad ones are refused")
     });
   }
   CHECK(renderer->create_mesh(desc));
+}
+
+TEST_CASE("antialiasing smooths edges, and moving things leave no trail")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  Studio studio(options);
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0.5f, 0.5f}});
+  auto slanted = [](f32 x) {
+    return transform({x, 0, -6}, rotation({0, 0, 1}, 0.3f));
+  };
+  Instance instance{studio.cube, glow, slanted(0)};
+  Scene scene{.instances = std::span(&instance, 1), .sun = {.intensity = 0}, .sky = {black, black, black}};
+  auto count = [](const Picture &picture, auto &&accept) {
+    u32 out = 0;
+    for (auto pixel : picture.pixels) {
+      out += accept(pixel & 255);
+    }
+    return out;
+  };
+  auto between = [](u32 value) {
+    return value > 30 && value < 150;
+  };
+  auto lit = [](u32 value) {
+    return value > 30;
+  };
+  auto first = studio.draw(scene);
+  CHECK(count(first, between) == 0);
+  Picture smooth;
+  for (u32 i = 0; i < 24; ++i) {
+    smooth = studio.draw(scene);
+  }
+  CHECK(count(smooth, between) > 100);
+  auto area = count(smooth, lit);
+
+  // Half a metre in each frame is about 20 pixels.
+  Picture moved;
+  for (u32 i = 1; i <= 6; ++i) {
+    instance.last_transform = instance.transform;
+    instance.transform = slanted(static_cast<f32>(i) * 0.25f);
+    moved = studio.draw(scene);
+  }
+  CHECK(count(moved, lit) < area * 1.15f);
+  CHECK(moved.at(0.2f, 0.5f, 0) == 0);
+
+  // After a cut nothing of the past may show.
+  scene.cut = true;
+  instance.transform = slanted(0);
+  instance.last_transform.reset();
+  CHECK(count(studio.draw(scene), between) == 0);
+}
+
+TEST_CASE("corners are darker than open ground")
+{
+  auto options = Studio::plain;
+  options.ambient_occlusion = true;
+  Studio studio(options);
+  Instance instances[] = {
+    {studio.cube, studio.white, transform({0, -1, 0}, {}, {20, 1, 20})},
+    {studio.cube, studio.white, transform({0, 1, -1})},
+  };
+  Scene scene{
+    .camera = {.position = {0, 5, 8}, .rotation = look_at({0, 5, 8}, {0, 0, 0}), .field_of_view = 0.8f},
+    .instances = instances,
+    .sun = {.intensity = 0},
+    .sky = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}},
+  };
+  auto picture = studio.draw(scene);
+  // The box stands on the ground at the middle of the picture, and open ground lies in front.
+  auto corner = picture.at(0.5f, 0.505f, 0);
+  auto open = picture.at(0.5f, 0.9f, 0);
+  CHECK(corner > 20);
+  CHECK(open > corner + 20);
+  auto far_side = picture.at(0.95f, 0.6f, 0);
+  CHECK(far_side > open - 12);
+}
+
+TEST_CASE("bloom spreads light and keeps its amount")
+{
+  auto options = Studio::plain;
+  options.bloom = 0.2f;
+  Studio studio(options);
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {20, 20, 20}});
+  Instance instance{studio.cube, glow, transform({0, 0, -20})};
+  Scene scene{.instances = std::span(&instance, 1), .sun = {.intensity = 0}, .sky = {black, black, black}};
+  auto picture = studio.draw(scene);
+  CHECK(picture.at(0.5f, 0.5f, 0) > 200);
+  auto beside = picture.at(0.6f, 0.5f, 0);
+  auto further = picture.at(0.8f, 0.5f, 0);
+  CHECK(beside > 10);
+  CHECK(further < beside);
+}
+
+TEST_CASE("automatic exposure finds a middle grey at any brightness")
+{
+  auto options = Studio::plain;
+  options.automatic_exposure = true;
+  Studio studio(options);
+  for (f32 light : {0.01f, 1.0f, 100.0f}) {
+    Vec3 color{light, light, light};
+    Scene scene{.sun = {.intensity = 0}, .sky = {color, color, color}, .cut = true};
+    auto value = studio.draw(scene).at(0.5f, 0.5f, 0);
+    // 0.18 in sRGB is 118, and tone mapping takes a little off.
+    CHECK(value > 90);
+    CHECK(value < 130);
+  }
+  // Without a cut the eye needs time.
+  Scene dark{.sun = {.intensity = 0}, .sky = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}}};
+  CHECK(studio.draw(dark).at(0.5f, 0.5f, 0) < 30);
+  dark.seconds = 5;
+  studio.draw(dark);
+  CHECK(studio.draw(dark).at(0.5f, 0.5f, 0) > 90);
 }

@@ -12,13 +12,16 @@ Instance instances[] = {{*mesh, *material, transform({0, 1, -5})}};
 renderer->draw(*frame, {.camera = camera, .instances = instances}, *picture);
 ```
 
-A `Scene` holds everything for one picture, and the renderer keeps none of it. One thread can therefore fill the next
+A `Scene` holds everything for one picture, and the renderer keeps no part of it. One thread can therefore fill the next
 scene, for example from a physics step, while another draws this one.
 
 - The GPU skips instances outside the view and picks a level of detail for the others.
 - The sun has four shadow maps, which cover up to `Sun::shadow_distance`.
 - Up to 1024 lights may shine at once. They cast no shadows yet.
 - Blended surfaces are sorted by the centre of their instance, cast no shadow and always use the finest level.
+- Edges are smoothed over several pictures. Set `Instance::last_transform` for what moves, and `Scene::cut` when the
+  camera jumps, or old pictures shine through.
+- Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 
 [gallery.cpp](examples/gallery/gallery.cpp) is a complete program. What is still missing is in

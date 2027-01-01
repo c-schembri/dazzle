@@ -15,6 +15,14 @@ struct Corner {
   float4 tangent : TANGENT;
   float2 uv : UV;
   nointerpolation uint material : MATERIAL;
+  // Without jitter, now and in the last frame.
+  float3 now : NOW;
+  float3 last : LAST;
+};
+
+struct Pixel {
+  float4 light : SV_Target0;
+  float2 motion : SV_Target1;
 };
 
 Corner SurfaceVS(uint id : SV_VertexID)
@@ -26,14 +34,21 @@ Corner SurfaceVS(uint id : SV_VertexID)
   Vertex vertex = vertices[meshes[instance.mesh].first_vertex + id];
   float3x3 turn = (float3x3)instance.transform;
   precise float3 world = mul(instance.transform, float4(vertex.position, 1));
-  float4x4 projection = frame.view_projection;
+  precise float4 position;
   if (constants.view) {
-    projection = frame.cascades[constants.view - 1];
+    position = mul(frame.cascades[constants.view - 1], float4(world, 1));
+  } else {
+    position = mul(frame.view_projection, float4(world, 1));
   }
   // Keeps normals upright under uneven scales.
   float3x3 upright = float3x3(cross(turn[1], turn[2]), cross(turn[2], turn[0]), cross(turn[0], turn[1]));
   Corner output;
-  output.position = mul(projection, float4(world, 1));
+  output.now = position.xyw;
+  output.last = mul(frame.last_view_projection, float4(mul(instance.last_transform, float4(vertex.position, 1)), 1)).xyw;
+  if (!constants.view) {
+    position.xy += frame.jitter * position.w;
+  }
+  output.position = position;
   output.world = world;
   output.normal = mul(upright, vertex.normal);
   output.tangent = float4(mul(turn, vertex.tangent.xyz), vertex.tangent.w);
@@ -116,7 +131,7 @@ float sun_visibility(float3 world, float3 normal, float depth)
   return lerp(light, 1, smoothstep(0.9 * end, end, depth));
 }
 
-float4 SurfacePS(Corner input, bool front : SV_IsFrontFace) : SV_Target
+Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 {
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Material material = materials[input.material];
@@ -166,6 +181,12 @@ float4 SurfacePS(Corner input, bool front : SV_IsFrontFace) : SV_Target
     }
   }
 
+  float open = surface.r;
+  if (frame.occlusion != no_index) {
+    Texture2D<float> occlusion = ResourceDescriptorHeap[frame.occlusion];
+    open = min(open, occlusion.Load(int3(input.position.xy, 0)));
+  }
+
   // The sky lights the rest. Rough surfaces see a wide part of it.
   float3 above = lerp(frame.horizon, frame.zenith, 0.5);
   float3 around = lerp(frame.ground, above, normal.y * 0.5 + 0.5);
@@ -174,6 +195,9 @@ float4 SurfacePS(Corner input, bool front : SV_IsFrontFace) : SV_Target
   float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
   float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;
   float2 fit = float2(-1.04, 1.04) * a + r.zw;
-  light += (s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored) * surface.r;
-  return float4(light, color.a);
+  light += (s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored) * open;
+  Pixel output;
+  output.light = float4(light, color.a);
+  output.motion = (input.now.xy / input.now.z - input.last.xy / input.last.z) * float2(0.5, -0.5);
+  return output;
 }

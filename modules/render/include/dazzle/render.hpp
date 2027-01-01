@@ -14,7 +14,15 @@ struct RendererOptions {
   /// Texels along the side of each of the four shadow maps of the sun.
   u32 shadow_size = 2048;
   /// A coarser level of a mesh is used when it strays by fewer pixels than this.
-  f32 level_error = 1;
+  f32 level_error = 0.5f;
+  /// Smooth edges by blending each picture with earlier ones.
+  bool antialiasing = true;
+  /// Darken corners and creases that little light of the sky gets into.
+  bool ambient_occlusion = true;
+  /// Part of the light that spreads around bright places. Zero turns it off.
+  f32 bloom = 0.04f;
+  /// Adapt to how bright the scene is, like an eye.
+  bool automatic_exposure = false;
 };
 
 /// What the newest finished frame drew.
@@ -46,7 +54,8 @@ public:
   void destroy(Mesh mesh);
   void destroy(Material material);
 
-  /// Draw a scene over a whole texture, which must have been created with target.
+  /// Draw a scene over a whole texture, which must have been created with target. Call it once for each frame, with
+  /// targets of the same size: what it remembers of the last picture starts anew when the size changes.
   Result<void> draw(Frame &frame, const Scene &scene, Texture target);
 
   RenderStats stats();
