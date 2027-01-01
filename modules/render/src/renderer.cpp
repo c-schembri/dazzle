@@ -13,6 +13,9 @@
 #include <HistogramCS.h>
 #include <OcclusionCS.h>
 #include <ParticlePS.h>
+#include <EmitterVS.h>
+#include <CloudNoiseCS.h>
+#include <CloudsCS.h>
 #include <ParticleVS.h>
 #include <PyramidCS.h>
 #include <ScreenVS.h>
@@ -95,6 +98,9 @@ struct Pipelines {
   Pipeline blended;
   Pipeline blended_two_sided;
   Pipeline particles;
+  Pipeline emitters;
+  Pipeline cloud_noise;
+  Pipeline clouds;
   Pipeline bounce;
   Pipeline gather;
   Pipeline spread;
@@ -123,6 +129,21 @@ struct EffectConstants {
   u32 flag = 0;
   Vec2 size;
   f32 amount = 0;
+};
+
+/// What the entries of clouds.hlsl read.
+struct CloudConstants {
+  u32 target = no_index;
+  u32 noise = no_index;
+  u32 history = no_index;
+  u32 steps = 64;
+  Vec2 size;
+  f32 bottom = 0;
+  f32 top = 0;
+  Vec3 offset;
+  f32 cover = 0;
+  f32 density = 0;
+  f32 scale = 1;
 };
 
 /// What the entries of bounce.hlsl read.
@@ -194,6 +215,11 @@ struct Renderer::Impl {
   std::array<Texture, 2> history;
   /// Bounced light with the number of pictures in it, and the normals and distances there. Half the size of the
   /// picture, for the last one and the next.
+  /// Shapes that clouds are made of, and what they looked like in this picture and the last.
+  Texture cloud_noise;
+  std::array<Texture, 2> clouds;
+  /// The step that last drew them.
+  u32 clouds_step = 0;
   std::array<Texture, 2> bounced;
   std::array<Texture, 2> guides;
   /// An average over fewer pictures, which follows changes faster.
@@ -259,6 +285,9 @@ struct Renderer::Impl {
     u64 frame_data);
   Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
   Result<void> prepare(Frame &frame, EnvironmentObject &environment);
+  /// Get the textures for clouds ready, for pictures of this size.
+  Result<void> prepare_clouds(Frame &frame, u32 picture_width, u32 picture_height);
+  void draw_clouds(Frame &frame, const Clouds &desc, bool continues, Texture sky, u64 frame_data);
   /// Whether light bounces.
   bool traces() const;
   /// Whether anything needs rays.
@@ -295,7 +324,8 @@ Renderer::Impl::~Impl()
   device.destroy(pyramid);
   device.destroy(history[0]);
   device.destroy(history[1]);
-  for (auto texture : {bounced[0], bounced[1], guides[0], guides[1], recent[0], recent[1]}) {
+  for (auto texture :
+    {bounced[0], bounced[1], guides[0], guides[1], recent[0], recent[1], clouds[0], clouds[1], cloud_noise}) {
     device.destroy(texture);
   }
   device.destroy(ray_scene);
@@ -326,6 +356,9 @@ Renderer::Impl::~Impl()
       p.blended,
       p.blended_two_sided,
       p.particles,
+      p.emitters,
+      p.cloud_noise,
+      p.clouds,
       p.bounce,
       p.gather,
       p.spread,
@@ -390,6 +423,11 @@ Result<void> Renderer::Impl::make_pipelines()
     .name = "Particles",
   };
   pipelines.particles = keep(device.create_pipeline(particles));
+  particles.vertex = embedded(EmitterVS);
+  particles.name = "Emitters";
+  pipelines.emitters = keep(device.create_pipeline(particles));
+  pipelines.cloud_noise = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudNoiseCS), "Cloud noise"}));
+  pipelines.clouds = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudsCS), "Clouds"}));
   for (u32 both : {0u, 1u}) {
     GraphicsPipelineDesc depth{.vertex = embedded(SurfaceVS), .depth = depth_format};
     depth.cull = both ? Cull::none : Cull::back;
@@ -618,6 +656,84 @@ void Renderer::Impl::effect(
     return (static_cast<u32>(size) + 7) / 8;
   };
   pass.dispatch(groups(constants.size.x), groups(constants.size.y));
+}
+
+Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32 picture_height)
+{
+  if (!cloud_noise) {
+    constexpr u32 size = 64;
+    auto made = device.create_texture({
+      .kind = TextureKind::volume,
+      .format = Format::rg8_unorm,
+      .width = size,
+      .height = size,
+      .depth = size,
+      .storage = true,
+      .name = "Cloud noise",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    cloud_noise = *made;
+    auto pass = frame.compute({.name = "Cloud noise", .uses = {{cloud_noise, Access::storage}}});
+    pass.bind(pipelines.cloud_noise);
+    pass.constants(CloudConstants{.target = device.storage(cloud_noise)});
+    pass.dispatch(size / 4, size / 4, size / 4);
+  }
+  auto half_width = (picture_width + 1) / 2;
+  auto half_height = (picture_height + 1) / 2;
+  for (auto &texture : clouds) {
+    if (texture && device.description(texture).width == half_width &&
+      device.description(texture).height == half_height) {
+      continue;
+    }
+    device.destroy(texture);
+    texture = {};
+    clouds_step = 0;
+    auto made = device.create_texture({
+      .format = Format::rgba16_float,
+      .width = half_width,
+      .height = half_height,
+      .storage = true,
+      .name = "Clouds",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    texture = *made;
+  }
+  return {};
+}
+
+void Renderer::Impl::draw_clouds(Frame &frame, const Clouds &desc, bool continues, Texture sky, u64 frame_data)
+{
+  auto next = step % 2;
+  auto size = device.description(clouds[next]);
+  CloudConstants constants{
+    .target = device.storage(clouds[next]),
+    .noise = device.sampled(cloud_noise),
+    .size = {static_cast<f32>(size.width), static_cast<f32>(size.height)},
+    .bottom = desc.bottom,
+    .top = std::max(desc.top, desc.bottom + 1),
+    .offset = desc.offset,
+    .cover = std::clamp(desc.cover, 0.0f, 1.0f),
+    .density = desc.density,
+    .scale = std::max(desc.size, 1.0f),
+  };
+  std::vector<Use> uses{{clouds[next], Access::storage}, {cloud_noise, Access::sampled}};
+  if (sky) {
+    uses.emplace_back(sky, Access::sampled);
+  }
+  if (continues && clouds_step + 1 == step) {
+    constants.history = device.sampled(clouds[1 - next]);
+    uses.emplace_back(clouds[1 - next], Access::sampled);
+  }
+  clouds_step = step;
+  auto pass = frame.compute({.name = "Clouds", .uses = std::move(uses)});
+  pass.bind(pipelines.clouds);
+  pass.uniforms(1, frame_data);
+  pass.constants(constants);
+  pass.dispatch((size.width + 7) / 8, (size.height + 7) / 8);
 }
 
 bool Renderer::Impl::traces() const
@@ -1323,6 +1439,53 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   std::ranges::sort(particles, std::ranges::greater{}, [&](const GpuParticle &particle) {
     return dot(particle.position - scene.camera.position, ahead);
   });
+  std::vector<GpuEmitter> emitters;
+  for (auto &emitter : scene.emitters) {
+    require(emitter.rate >= 0 && emitter.life >= 0, "An emitter has a negative rate or life");
+    if (emitter.rate <= 0 || emitter.life <= 0 || emitter.time < 0) {
+      continue;
+    }
+    // The newest particle, how old it is, and the older ones that may still be there.
+    auto rate = static_cast<f64>(emitter.rate);
+    auto newest = std::floor(emitter.time * rate);
+    if (emitter.duration > 0) {
+      newest = std::min(newest, std::ceil(emitter.duration * rate) - 1);
+    }
+    auto age = emitter.time - newest / rate;
+    auto count_now = std::min({std::ceil(emitter.life * rate), newest + 1, 1e6});
+    if (age >= emitter.life) {
+      continue;
+    }
+    emitters.push_back({
+      .position = emitter.position,
+      .radius = emitter.radius,
+      .velocity = emitter.velocity,
+      .spread = emitter.spread,
+      .direction = emitter.direction,
+      .speed = emitter.speed,
+      .acceleration = emitter.acceleration,
+      .drag = emitter.drag,
+      .wind = emitter.wind,
+      .variety = std::clamp(emitter.variety, 0.0f, 1.0f),
+      .start_color = emitter.start_color,
+      .end_color = emitter.end_color,
+      .start_size = emitter.start_size,
+      .end_size = emitter.end_size,
+      .rate = emitter.rate,
+      .life = emitter.life,
+      .first = static_cast<u32>(static_cast<u64>(newest + 1 - count_now)),
+      .first_age = static_cast<f32>(age + (count_now - 1) / rate),
+      .count = static_cast<u32>(count_now),
+      .seed = emitter.seed,
+      .spin = emitter.spin,
+      .glow = std::clamp(emitter.glow, 0.0f, 1.0f),
+      .softness = emitter.softness,
+      .map = emitter.map ? device.sampled(emitter.map) : no_index,
+    });
+  }
+  std::ranges::sort(emitters, std::ranges::greater{}, [&](const GpuEmitter &emitter) {
+    return dot(emitter.position - scene.camera.position, ahead);
+  });
   auto last_view = sun_views + static_cast<u32>(light_views.size());
   if (auto reserved = impl.reserve_arguments(count, last_view + 1); !reserved) {
     return reserved;
@@ -1383,6 +1546,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     environment = impl.environments.find(scene.sky.environment);
     require(environment, "A sky names an environment that was destroyed or never existed");
     if (auto prepared = impl.prepare(frame, *environment); !prepared) {
+      return prepared;
+    }
+  }
+  bool cloudy = scene.clouds.cover > 0;
+  if (cloudy) {
+    if (auto prepared = impl.prepare_clouds(frame, description.width, description.height); !prepared) {
       return prepared;
     }
   }
@@ -1464,6 +1633,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .ray_scene = uses_rays ? device.sampled(impl.ray_scene) : no_index,
     .last_guide = traces && continues ? device.sampled(impl.guides[1 - impl.step % 2]) : no_index,
     .mirrors = reflects,
+    .clouds = cloudy ? device.sampled(impl.clouds[impl.step % 2]) : no_index,
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   impl.last_view_projection = camera.view_projection;
@@ -1618,6 +1788,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     });
     impl.draw_instances(pass, impl.pipelines.depth, 0, last_view, buckets(last_view), frame_data);
   }
+  if (cloudy) {
+    impl.draw_clouds(frame, scene.clouds, continues, environment ? environment->cube : Texture{}, frame_data);
+  }
   if (traces) {
     impl.bounce(frame, *depth, rooms, looks_back ? past : Texture{}, continues, frame_data);
   }
@@ -1650,7 +1823,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (shadows) {
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
-    if (!particles.empty() || reflects) {
+    if (cloudy) {
+      uses.emplace_back(impl.clouds[impl.step % 2], Access::sampled);
+    }
+    if (!particles.empty() || !emitters.empty() || reflects) {
       uses.emplace_back(*depth, Access::sampled);
     }
     bool ray_mirrors = uses_rays && impl.options.ray_traced_reflections;
@@ -1704,6 +1880,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (!particles.empty() && pass.bind(impl.pipelines.particles)) {
       pass.constants(std::array<u32, 2>{listed(particles), device.sampled(*depth)});
       pass.draw(static_cast<u32>(particles.size()) * 6);
+    }
+    if (!emitters.empty() && pass.bind(impl.pipelines.emitters)) {
+      auto listed_emitters = listed(emitters);
+      for (u32 i = 0; i < emitters.size(); ++i) {
+        pass.constants(std::array<u32, 3>{listed_emitters, device.sampled(*depth), i});
+        pass.draw(emitters[i].count * 6);
+      }
     }
   }
   auto finished = *light;

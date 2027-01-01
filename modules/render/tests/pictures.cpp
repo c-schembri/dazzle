@@ -155,6 +155,30 @@ TEST_CASE("lamps, decals, fog and particles look as they did")
   compare(settle(studio, scene), "night");
 }
 
+TEST_CASE("clouds and a fountain look as they did")
+{
+  Studio studio(RendererOptions{});
+  Emitter fountain{
+    .position = {0, -2, -10},
+    .spread = 0.2f,
+    .speed = 9,
+    .acceleration = {0, -9.81f, 0},
+    .rate = 3000,
+    .life = 2,
+    .time = 4,
+    .start_size = 0.06f,
+    .end_size = 0.15f,
+    .end_color = {0.6f, 0.8f, 1, 0.3f},
+  };
+  Scene scene{
+    .camera = {.rotation = look_at({}, {0, 2, -6}), .field_of_view = 1},
+    .emitters = std::span(&fountain, 1),
+    .sun = {.direction = normalize({0.6f, 1, 0.5f}), .intensity = 3},
+    .clouds = {.cover = 0.5f},
+  };
+  compare(settle(studio, scene, 32), "clouds");
+}
+
 TEST_CASE("light and mirrors that use rays look as they did")
 {
   RendererOptions options{.ray_traced_light = true, .ray_traced_reflections = true};

@@ -657,6 +657,141 @@ TEST_CASE("particles are sorted, hide behind surfaces and fade out near them")
   studio.device->destroy(*map);
 }
 
+TEST_CASE("emitters place particles by time alone")
+{
+  Studio studio;
+  // One each second, which rises by two metres each second.
+  Emitter emitter{
+    .position = {0, -3, -10},
+    .spread = 0,
+    .speed = 2,
+    .variety = 0,
+    .rate = 1,
+    .life = 2.9f,
+    .time = 2,
+    .start_size = 0.5f,
+    .end_size = 0.5f,
+    .start_color = {1, 0, 0, 1},
+    .end_color = {1, 0, 0, 1},
+    .softness = 0,
+  };
+  Scene scene{
+    .camera = {.field_of_view = 1},
+    .emitters = std::span(&emitter, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  Picture picture;
+  auto there = [&](f32 x, f32 y) {
+    auto reach = 20 * std::tan(0.5f);
+    return picture.at(0.5f + x / reach, 0.5f - y / reach, 0) > 100;
+  };
+  picture = studio.draw(scene);
+  CHECK(there(0, -3));
+  CHECK_FALSE(there(0, -2));
+  CHECK(there(0, -1));
+  CHECK(there(0, 1));
+  CHECK_FALSE(there(0, 3));
+  auto again = studio.draw(scene);
+  CHECK(again.pixels == picture.pixels);
+  // Long after, they are where they were, but for the oldest one, which has an age of two again.
+  emitter.time = 1000002;
+  picture = studio.draw(scene);
+  CHECK(there(0, -3));
+  CHECK(there(0, 1));
+  CHECK_FALSE(there(0, 3));
+
+  // Each falls back to where it began after two seconds, and the emitter left them behind.
+  emitter.time = 2;
+  emitter.acceleration = {0, -2, 0};
+  emitter.velocity = {1, 0, 0};
+  picture = studio.draw(scene);
+  CHECK(there(0, -3));
+  CHECK(there(0, -2));
+  CHECK_FALSE(there(-1, -2));
+  emitter.speed = 0;
+  emitter.acceleration = {};
+  picture = studio.draw(scene);
+  CHECK(there(0, -3));
+
+  // The air stops them, and only the first one was ever let out.
+  emitter.velocity = {};
+  emitter.speed = 2;
+  emitter.drag = 100;
+  emitter.wind = {1, 0, 0};
+  emitter.duration = 1;
+  picture = studio.draw(scene);
+  CHECK(there(2, -3));
+  CHECK_FALSE(there(1, -3));
+  CHECK_FALSE(there(0, -3));
+  emitter.time = 5;
+  picture = studio.draw(scene);
+  CHECK_FALSE(there(2, -3));
+  CHECK_FALSE(there(5, -3));
+}
+
+TEST_CASE("clouds cover a part of the sky and drift")
+{
+  Studio studio;
+  Scene scene{
+    .camera = {.rotation = look_at({}, {0, 1, -1}), .field_of_view = 1.2f},
+    .sun = {.direction = normalize({0.3f, 1, 0.2f}), .intensity = 3},
+    .sky = {{0.1f, 0.2f, 0.6f}, {0.1f, 0.2f, 0.6f}, {0.1f, 0.2f, 0.6f}},
+  };
+  auto clear = studio.draw(scene);
+  auto settle = [&] {
+    scene.cut = true;
+    studio.draw(scene);
+    scene.cut = false;
+    Picture picture;
+    for (u32 i = 0; i < 30; ++i) {
+      picture = studio.draw(scene);
+    }
+    return picture;
+  };
+  auto covered = [&](const Picture &picture) {
+    u32 count = 0;
+    for (std::size_t i = 0; i < picture.pixels.size(); ++i) {
+      bool other = false;
+      for (u32 shift : {0u, 8u, 16u}) {
+        auto now = static_cast<i32>(picture.pixels[i] >> shift & 255);
+        other |= std::abs(now - static_cast<i32>(clear.pixels[i] >> shift & 255)) > 8;
+      }
+      count += other;
+    }
+    return static_cast<f32>(count) / static_cast<f32>(picture.pixels.size());
+  };
+  f32 last = -1;
+  for (auto cover : {0.0f, 0.3f, 0.5f, 0.7f, 1.0f}) {
+    scene.clouds.cover = cover;
+    auto amount = covered(settle());
+    CHECK(amount >= last);
+    last = amount;
+  }
+  CHECK(last > 0.95f);
+
+  scene.clouds.cover = 0.5f;
+  auto here = settle();
+  scene.clouds.offset = {3000, 0, 0};
+  auto there = settle();
+  u64 moved = 0;
+  u64 flicker = 0;
+  auto next = studio.draw(scene);
+  for (std::size_t i = 0; i < here.pixels.size(); ++i) {
+    auto red = [&](const Picture &picture) {
+      return static_cast<i32>(picture.pixels[i] & 255);
+    };
+    moved += static_cast<u64>(std::abs(red(here) - red(there)));
+    flicker += static_cast<u64>(std::abs(red(next) - red(there)));
+  }
+  CHECK(moved > here.pixels.size() * 10);
+  CHECK(flicker < here.pixels.size());
+
+  // Nothing of them is below the horizon.
+  scene.camera.rotation = look_at({}, {0, -1, -1});
+  CHECK(studio.draw(scene).at(0.5f, 0.5f, 0) == clear.at(0.5f, 0.5f, 0));
+}
+
 TEST_CASE("a smaller picture grows into nearly the same as a full one")
 {
   auto options = Studio::plain;

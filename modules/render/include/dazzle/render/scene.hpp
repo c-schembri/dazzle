@@ -152,7 +152,6 @@ struct Sun {
   f32 shadow_distance = 150;
 };
 
-/// Colours of the sky, which also light whatever the sun does not reach.
 /// A picture of the light from everywhere, such as an HDR photo of a place.
 struct EnvironmentDesc {
   /// Linear light, in rows from the top. It wraps around the world: the middle lies along the negative z axis, the top
@@ -176,6 +175,22 @@ struct Sky {
   f32 environment_turn = 0;
 };
 
+/// A layer of clouds that the sun and the sky light. They are always behind every surface, so nothing can fly into
+/// them, and they cast no shadows. Mirrors and bounced light do not know them.
+struct Clouds {
+  /// About how much of the sky they fill, from 0 to 1. Zero means none.
+  f32 cover = 0;
+  /// Heights in metres.
+  f32 bottom = 1500;
+  f32 top = 3500;
+  /// Part of the light that one metre takes away.
+  f32 density = 0.02f;
+  /// Metres after which their shapes repeat.
+  f32 size = 12000;
+  /// Moves them. Use the wind multiplied by the time.
+  Vec3 offset;
+};
+
 /// Haze that gets thinner with height.
 struct Fog {
   /// Part of the light that one metre takes away at height zero. Zero means clear air.
@@ -185,6 +200,44 @@ struct Fog {
   Vec3 color{0.6f, 0.7f, 0.85f};
   /// Part of the light of the sun that the haze sends on, most of it straight ahead.
   f32 sun = 0.05f;
+};
+
+/// A source of particles that the GPU moves, such as a fire or a fountain. Where each of them is follows from the time
+/// alone, so a scene can be skipped or drawn twice. They pass through surfaces.
+struct Emitter {
+  Vec3 position;
+  /// Particles begin anywhere this close to it.
+  f32 radius = 0;
+  /// How the emitter itself moves, so that what it gave off earlier stays behind.
+  Vec3 velocity;
+  /// Where particles go, with length 1, and the half angle of the cone around that.
+  Vec3 direction{0, 1, 0};
+  f32 spread = 0.3f;
+  f32 speed = 1;
+  /// How much speed, size and life differ between particles, from 0 to 1.
+  f32 variety = 0.3f;
+  Vec3 acceleration;
+  /// How fast they become as slow as the air, as a part for each second.
+  f32 drag = 0;
+  Vec3 wind;
+  /// Particles for each second, and the seconds that each of them stays. Up to a million at once.
+  f32 rate = 100;
+  f32 life = 1;
+  /// Seconds since it began, and after how many it gives off no more. Zero never stops.
+  f64 time = 0;
+  f32 duration = 0;
+  /// Emitters with the same seed look the same.
+  u32 seed = 0;
+  /// Half of the width, and the colour, at the start and at the end of a life. As for Particle.
+  f32 start_size = 0.1f;
+  f32 end_size = 0.1f;
+  std::array<f32, 4> start_color{1, 1, 1, 1};
+  std::array<f32, 4> end_color{1, 1, 1, 0};
+  Texture map;
+  /// The fastest turning in radians for each second, in both directions.
+  f32 spin = 0;
+  f32 glow = 0;
+  f32 softness = 0.2f;
 };
 
 struct Camera {
@@ -206,8 +259,11 @@ struct Scene {
   std::span<const Decal> decals;
   /// In any order.
   std::span<const Particle> particles;
+  /// Drawn from far to near, in front of all particles above.
+  std::span<const Emitter> emitters;
   Sun sun;
   Sky sky;
+  Clouds clouds;
   Fog fog;
   /// Multiplies all light before it becomes a colour, on top of what automatic exposure finds.
   f32 exposure = 1;

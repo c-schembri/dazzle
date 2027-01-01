@@ -84,7 +84,8 @@ struct FrameData {
   uint last_guide;
   // Whether surfaces mirror the last picture.
   uint mirrors;
-  uint unused;
+  // What covers the sky, or no_index.
+  uint clouds;
   float4 environment_waves[9];
 };
 

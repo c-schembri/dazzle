@@ -34,7 +34,13 @@ Pixel SkyPS(Corner input)
   float4 last = mul(frame.last_view_projection, float4(direction, 0));
   Pixel output;
   direction = normalize(direction);
-  output.light = float4(through_fog(sky_color(direction), direction, 1e5), 1);
+  float3 light = sky_color(direction);
+  if (frame.clouds != no_index) {
+    Texture2D<float4> clouds = ResourceDescriptorHeap[frame.clouds];
+    float4 cloud = clouds.SampleLevel(linear_clamp, place * float2(0.5, -0.5) + 0.5, 0);
+    light = light * cloud.a + cloud.rgb;
+  }
+  output.light = float4(through_fog(light, direction, 1e5), 1);
   output.motion = (place - last.xy / last.w) * float2(0.5, -0.5);
   return output;
 }

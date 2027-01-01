@@ -3,6 +3,7 @@
 //   --screenshot FILE   Save the last frame as a PNG.
 //   --scale S           Draw this part of the width and height and let antialiasing fill in the rest.
 //   --sunset            Light it with a picture of a sunset and make the ground shine.
+//   --clouds            Look up at clouds, with a fountain in front.
 //   --rays              Follow light from surface to surface, and to mirrors.
 //   --validation        Check every Direct3D call.
 #include <dazzle/gpu/image.hpp>
@@ -24,6 +25,7 @@ struct Options {
   std::string screenshot;
   f32 scale = 1;
   bool sunset = false;
+  bool clouds = false;
   bool rays = false;
   bool validation = false;
 };
@@ -224,6 +226,25 @@ int run(const Options &options)
   }
 
   Camera camera{.position = {0, 6, 12}, .rotation = look_at({0, 6, 12}, {0, 0.5f, -2}), .field_of_view = 0.8f};
+  Clouds clouds;
+  Emitter fountain;
+  if (options.clouds) {
+    camera.rotation = look_at({0, 6, 12}, {0, 9, -2});
+    clouds.cover = 0.5f;
+    fountain = {
+      .position = {0, 0, -14},
+      .spread = 0.15f,
+      .speed = 14,
+      .variety = 0.15f,
+      .acceleration = {0, -9.81f, 0},
+      .rate = 20000,
+      .life = 3.2f,
+      .start_size = 0.05f,
+      .end_size = 0.1f,
+      .start_color = {0.7f, 0.8f, 1, 0.6f},
+      .end_color = {0.7f, 0.8f, 1, 0.2f},
+    };
+  }
   auto decals = rings();
   Readback last;
   bool closed = false;
@@ -256,14 +277,18 @@ int run(const Options &options)
     }
     if (*picture) {
       auto particles = fire(time);
+      clouds.offset = {time * 20, 0, 0};
+      fountain.time = time + 4;
       Scene scene{
         .camera = camera,
         .instances = instances,
         .lights = lights,
         .decals = decals,
         .particles = particles,
+        .emitters = options.clouds ? std::span(&fountain, 1) : std::span<const Emitter>{},
         .sun = sun,
         .sky = sky,
+        .clouds = clouds,
         .fog = fog,
         .render_scale = options.scale,
       };
@@ -310,6 +335,8 @@ int main(int count, char **arguments)
       options.scale = std::strtof(arguments[++i], nullptr);
     } else if (argument == "--sunset") {
       options.sunset = true;
+    } else if (argument == "--clouds") {
+      options.clouds = true;
     } else if (argument == "--rays") {
       options.rays = true;
     } else if (argument == "--validation") {

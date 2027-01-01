@@ -81,7 +81,7 @@ struct FrameData {
   u32 ray_scene;
   u32 last_guide;
   u32 mirrors;
-  u32 unused;
+  u32 clouds;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
@@ -163,6 +163,36 @@ struct GpuParticle {
   u32 map;
   f32 softness;
 };
+
+struct GpuEmitter {
+  Vec3 position;
+  f32 radius;
+  Vec3 velocity;
+  f32 spread;
+  Vec3 direction;
+  f32 speed;
+  Vec3 acceleration;
+  f32 drag;
+  Vec3 wind;
+  f32 variety;
+  std::array<f32, 4> start_color;
+  std::array<f32, 4> end_color;
+  f32 start_size;
+  f32 end_size;
+  f32 rate;
+  f32 life;
+  /// The oldest particle that is drawn, its age, and how many follow.
+  u32 first;
+  f32 first_age;
+  u32 count;
+  u32 seed;
+  f32 spin;
+  f32 glow;
+  f32 softness;
+  u32 map;
+};
+
+static_assert(sizeof(GpuEmitter) == 160);
 
 struct GpuLight {
   Vec3 position;
