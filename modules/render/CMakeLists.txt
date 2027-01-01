@@ -33,7 +33,22 @@ if(DAZZLE_BUILD_TESTS)
   endforeach()
   set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests
     dazzle_render_third_software_tests dazzle_render_fourth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
+  # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
+  dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation*)
+  target_link_libraries(dazzle_render_scene_tests PRIVATE dazzle::render)
+  target_include_directories(dazzle_render_scene_tests PRIVATE ../gpu/tests)
+  target_compile_definitions(dazzle_render_scene_tests PRIVATE
+    DAZZLE_TEST_PICTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/pictures")
+  dazzle_deploy(dazzle_render_scene_tests WARP)
+  add_test(NAME dazzle_render_stress_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
+  add_test(NAME dazzle_render_scene_software_tests COMMAND dazzle_render_scene_tests -tce=simulation*)
+  add_test(NAME dazzle_render_stress_software_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
+  set_tests_properties(dazzle_render_scene_tests dazzle_render_stress_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+  set_tests_properties(dazzle_render_scene_software_tests dazzle_render_stress_software_tests PROPERTIES TIMEOUT 120
+    ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
   # Start the longest ones first.
   set_tests_properties(dazzle_render_second_software_tests dazzle_render_third_software_tests
-    dazzle_render_fourth_software_tests PROPERTIES COST 1000)
+    dazzle_render_fourth_software_tests dazzle_render_scene_software_tests PROPERTIES COST 1000)
 endif()

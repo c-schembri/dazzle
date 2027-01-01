@@ -38,6 +38,9 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
 - GPU tests run with validation on real hardware and again on WARP. Any message of the debug layer fails them.
 - Run CTest in Debug and Release. Tests use hidden windows and never take the keyboard.
 - A failed `REQUIRE` does not stop a test, because exceptions are off. Return before using a failed Result.
+- `dazzle_render_scene_tests` compares whole pictures with stored ones. After a wanted change, run it with
+  `DAZZLE_TEST_SOFTWARE=1 DAZZLE_UPDATE_PICTURES=1` and look at the new pictures before committing them.
+- Set `DAZZLE_TEST_SECONDS` to let its stress test run for longer than 4 seconds.
 - Say honestly which hardware something was tested on.
 
 ## Style
