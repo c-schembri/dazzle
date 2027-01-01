@@ -247,6 +247,13 @@ void RenderPass::draw_indirect(Buffer arguments, u64 offset, u32 limit, Buffer c
   execute_indirect(*state_, signature, arguments, offset, limit, count, count_offset);
 }
 
+void RenderPass::draw_constant(u32 value)
+{
+  if (auto *list = list_of(state_)) {
+    list->SetGraphicsRoot32BitConstant(detail::root_draw, value, 0);
+  }
+}
+
 void RenderPass::draw_indexed_indirect(Buffer arguments, u64 offset, u32 limit, Buffer count, u64 count_offset)
 {
   (void)list_of(state_);

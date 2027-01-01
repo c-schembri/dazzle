@@ -405,6 +405,67 @@ TEST_CASE("the GPU chooses what to draw")
   CHECK(pixels[7] == 0);
 }
 
+TEST_CASE("indirect draws bring one constant and keep the others")
+{
+  TestDevice device;
+  auto pixel_value = device.graphics("FullVS", "SecondPS");
+  auto vertex_value = device.graphics("ShiftVS", "FirstPS");
+  DrawArguments draws[] = {{.constant = 70, .vertices = 3}};
+  DrawIndexedArguments indexed_draws[] = {{.constant = 70, .indices = 3}};
+  u32 order[] = {0, 1, 2};
+  auto arguments = device->create_buffer(std::span<const DrawArguments>(draws), "Draws");
+  auto indexed_arguments = device->create_buffer(std::span<const DrawIndexedArguments>(indexed_draws), "Indexed draws");
+  auto indices = device->create_buffer(std::span<const u32>(order), "Indices", false);
+  REQUIRE(arguments);
+  REQUIRE(indexed_arguments);
+  REQUIRE(indices);
+  for (bool indexed : {false, true}) {
+    for (bool bind_first : {false, true}) {
+      CAPTURE(indexed);
+      CAPTURE(bind_first);
+      std::array<Readback, 4> by_pixel;
+      std::array<Readback, 4> by_vertex;
+      device.frame([&](Frame &frame) {
+        for (u32 i = 0; i < 4; ++i) {
+          for (bool vertex : {false, true}) {
+            auto target = device.target(4, 1);
+            {
+              auto pass = frame.render({
+                .name = "Draw",
+                .colors = {{.texture = target}},
+                .uses = {{*arguments, Access::indirect}, {*indexed_arguments, Access::indirect}},
+              });
+              auto pipeline = vertex ? vertex_value : pixel_value;
+              if (bind_first) {
+                pass.bind(pipeline);
+              }
+              pass.constants(std::array<u32, 2>{9, vertex ? i : i + 1});
+              if (!bind_first) {
+                pass.bind(pipeline);
+              }
+              if (indexed) {
+                pass.indices(*indices);
+                pass.draw_indexed_indirect(*indexed_arguments, 0, 1);
+              } else {
+                pass.draw_indirect(*arguments, 0, 1);
+              }
+            }
+            (vertex ? by_vertex : by_pixel)[i] = frame.read_back(target);
+            device->destroy(target);
+          }
+        }
+      });
+      for (u32 i = 0; i < 4; ++i) {
+        CAPTURE(i);
+        CHECK(device.read<u32>(by_pixel[i]) == std::vector<u32>(4, rgba(i + 1, 0, 0)));
+        std::vector<u32> shifted(4, 0);
+        shifted[i] = rgba(70, 0, 0);
+        CHECK(device.read<u32>(by_vertex[i]) == shifted);
+      }
+    }
+  }
+}
+
 TEST_CASE("mesh shaders draw without vertices")
 {
   TestDevice device;

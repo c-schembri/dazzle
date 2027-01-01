@@ -151,6 +151,9 @@ public:
   /// Indices of two or four bytes.
   void indices(Buffer buffer, u32 index_size = 4, u64 offset = 0);
   void indices(FrameMemory memory, u32 index_size = 4);
+  /// What draw_constant in bindings.hlsli holds, for finding the data of a draw. Indirect draws bring their own, and
+  /// leave it undefined.
+  void draw_constant(u32 value);
   void draw(u32 vertices, u32 instances = 1, u32 first_vertex = 0, u32 first_instance = 0);
   void draw_indexed(u32 indices, u32 instances = 1, u32 first_index = 0, i32 vertex_offset = 0, u32 first_instance = 0);
   /// Run mesh shaders, or amplification shaders if the pipeline has one.
@@ -170,8 +173,8 @@ private:
   friend class Frame;
 };
 
-/// Arguments for RenderPass::draw_indirect(). The constant replaces the first value of register(b0), which lets each
-/// draw find its own data.
+/// Arguments for RenderPass::draw_indirect(). Each has a value of its own for draw_constant in
+/// bindings.hlsli, which lets it find its data.
 struct DrawArguments {
   u32 constant = 0;
   u32 vertices = 0;

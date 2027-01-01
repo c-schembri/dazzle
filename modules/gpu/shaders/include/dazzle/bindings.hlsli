@@ -4,8 +4,13 @@
 // Registers that the program fills:
 //   b0      Pass::constants(), up to 128 bytes
 //   b1, b2  Pass::uniforms()
+// Graphics shaders also have draw_constant, from RenderPass::draw_constant() or the arguments of an indirect draw.
 #ifndef DAZZLE_BINDINGS_HLSLI
 #define DAZZLE_BINDINGS_HLSLI
+
+cbuffer DrawConstant : register(b0, space1) {
+  uint draw_constant;
+};
 
 SamplerState nearest_repeat : register(s0, space1);
 SamplerState nearest_clamp : register(s1, space1);

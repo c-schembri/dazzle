@@ -54,6 +54,15 @@ float4 HalfVS(uint id : SV_VertexID) : SV_Position
   return float4(corner.x - 1, corner.y * 2 - 1, 0.5, 1);
 }
 
+// Covers one of four columns, which the second constant picks.
+float4 ShiftVS(uint id : SV_VertexID) : SV_Position
+{
+  float left = constants.target * 0.5 - 1;
+  // Wide enough at the height of the only row, and no wider than a column there.
+  float2 corners[3] = {{left, -1}, {left + 0.5, -1}, {left + 0.25, 3}};
+  return float4(corners[id], 0.5, 1);
+}
+
 float4 UniformPS() : SV_Target
 {
   return uniforms.color;
@@ -65,10 +74,15 @@ float4 ValuePS() : SV_Target
   return float4(constants.value / 255.0, 0, 0, 1);
 }
 
-// Indirect draws replace the first constant, so this shows which draw it was.
+// Every indirect draw has a value of its own.
 float4 FirstPS() : SV_Target
 {
-  return float4(constants.source / 255.0, 0, 0, 1);
+  return float4(draw_constant / 255.0, 0, 0, 1);
+}
+
+float4 SecondPS() : SV_Target
+{
+  return float4(constants.target / 255.0, 0, 0, 1);
 }
 
 float4 SamplePS(float4 position : SV_Position) : SV_Target

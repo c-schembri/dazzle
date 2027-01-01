@@ -321,6 +321,10 @@ Result<void> DeviceState::create_root()
     parameters[root_uniforms + i].Descriptor = {i + 1, 0, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
   }
 
+  // Apart from the other constants, because some drivers clear those when an indirect draw replaces only one of them.
+  parameters[root_draw].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  parameters[root_draw].Constants = {0, 1, 1};
+
   // In the order of shaders/include/dazzle/bindings.hlsli.
   struct Entry {
     D3D12_FILTER filter;
@@ -381,7 +385,7 @@ Result<void> DeviceState::create_root()
   auto signature = [&](D3D12_INDIRECT_ARGUMENT_TYPE type, u32 size, ComPtr<ID3D12CommandSignature> &out) {
     D3D12_INDIRECT_ARGUMENT_DESC arguments[2]{};
     arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    arguments[0].Constant = {root_constants, 0, 1};
+    arguments[0].Constant = {root_draw, 0, 1};
     arguments[1].Type = type;
     bool constant = type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
     D3D12_COMMAND_SIGNATURE_DESC command{size, constant ? 2u : 1u, constant ? arguments : arguments + 1, 0};

@@ -40,7 +40,8 @@ constexpr u64 upload_batch = 32ull << 20;
 enum RootParameter : u32 {
   root_constants,
   root_uniforms,
-  root_parameter_count = root_uniforms + 2,
+  root_draw = root_uniforms + 2,
+  root_parameter_count,
 };
 
 template <class... Args>
