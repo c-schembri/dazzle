@@ -12,4 +12,4 @@ Tested on an AMD Radeon RX 9070 XT and on WARP, both with validation. Nothing ha
 | Display | VSync, tearing, latency, HDR | Frame limiter |
 | Tools | Timings, screenshots, markers, ImGui | |
 | Rendering | Materials, sun with cascaded shadows, 1024 clustered lights, shadow maps for lamps and spotlights, simple sky, culling by view and by what hides behind other things, levels of detail, cutouts, blending, motion vectors, temporal antialiasing, ambient occlusion, bloom, automatic exposure, tone mapping | Meshlets, reflections, global illumination, image-based light, fog, clouds, decals, particles, dynamic resolution, HDR output, skinning, morph targets |
-| Project | Tests in Debug and Release | CI, installing, `find_package` |
+| Project | Tests in Debug and Release, installing, `find_package`, a CI workflow | The workflow has never run, because the repository is not on GitHub |

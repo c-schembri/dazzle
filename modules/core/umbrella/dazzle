@@ -1,0 +1,28 @@
+// Every Dazzle module that this program links.
+#pragma once
+
+#include <dazzle/handle.hpp>
+#include <dazzle/log.hpp>
+#include <dazzle/result.hpp>
+#include <dazzle/types.hpp>
+#include <dazzle/workers.hpp>
+
+#ifdef DAZZLE_HAS_WINDOW
+#include <dazzle/window.hpp>
+#endif
+
+#ifdef DAZZLE_HAS_GPU
+#include <dazzle/gpu.hpp>
+#endif
+
+#ifdef DAZZLE_HAS_SHADERS
+#include <dazzle/shaders.hpp>
+#endif
+
+#ifdef DAZZLE_HAS_RENDER
+#include <dazzle/render.hpp>
+#endif
+
+#ifdef DAZZLE_HAS_IMGUI
+#include <dazzle/imgui.hpp>
+#endif

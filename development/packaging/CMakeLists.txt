@@ -1,0 +1,39 @@
+include(CMakePackageConfigHelpers)
+
+set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/dazzle")
+configure_package_config_file(dazzle-config.cmake.in "${PROJECT_BINARY_DIR}/dazzle-config.cmake"
+  INSTALL_DESTINATION "${package_dir}")
+write_basic_package_version_file("${PROJECT_BINARY_DIR}/dazzle-config-version.cmake"
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
+install(FILES "${PROJECT_BINARY_DIR}/dazzle-config.cmake" "${PROJECT_BINARY_DIR}/dazzle-config-version.cmake"
+  "${PROJECT_SOURCE_DIR}/development/build/DazzleModule.cmake"
+  "${PROJECT_SOURCE_DIR}/development/build/DazzleShaders.cmake"
+  DESTINATION "${package_dir}")
+install(EXPORT dazzle-targets NAMESPACE dazzle:: DESTINATION "${package_dir}")
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION share/dazzle/licenses RENAME dazzle-LICENSE)
+
+if("gpu" IN_LIST DAZZLE_ENABLED_MODULES)
+  # What dazzle_deploy() and dazzle_add_shaders() need.
+  install(FILES "${DAZZLE_agility_DIR}/bin/x64/D3D12Core.dll" "${DAZZLE_agility_DIR}/bin/x64/d3d12SDKLayers.dll"
+    DESTINATION share/dazzle/agility/bin/x64)
+  install(FILES "${DAZZLE_dxc_DIR}/bin/x64/dxc.exe" "${DAZZLE_dxc_DIR}/bin/x64/dxcompiler.dll"
+    "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll" DESTINATION share/dazzle/dxc/bin/x64)
+  install(DIRECTORY "${DAZZLE_SHADER_INCLUDE_DIR}/" DESTINATION share/dazzle/shaders)
+  install(FILES "${DAZZLE_memory_DIR}/LICENSE.txt" DESTINATION share/dazzle/licenses
+    RENAME D3D12MemoryAllocator-LICENSE)
+  if(DAZZLE_warp_DIR)
+    install(FILES "${DAZZLE_warp_DIR}/bin/x64/d3d10warp.dll" DESTINATION share/dazzle/warp/bin/x64 OPTIONAL)
+  endif()
+endif()
+
+if(DAZZLE_BUILD_TESTS AND "render" IN_LIST DAZZLE_ENABLED_MODULES AND "imgui" IN_LIST DAZZLE_ENABLED_MODULES)
+  add_test(NAME dazzle_package_tests COMMAND "${CMAKE_COMMAND}"
+    "-DDAZZLE_BINARY_DIR=${PROJECT_BINARY_DIR}"
+    "-DDAZZLE_WORK=${PROJECT_BINARY_DIR}/package-tests/$<CONFIG>"
+    "-DDAZZLE_CONSUMER=${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer"
+    "-DDAZZLE_GENERATOR=${CMAKE_GENERATOR}"
+    "-DDAZZLE_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+    "-DDAZZLE_CONFIG=$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/package.cmake")
+  set_tests_properties(dazzle_package_tests PROPERTIES TIMEOUT 300 LABELS packaging)
+endif()

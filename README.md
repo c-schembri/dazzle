@@ -22,6 +22,12 @@ dazzle_add_shaders(game SOURCE game.hlsl ENTRIES GameVS GamePS)
 dazzle_deploy(game)
 ```
 
+Or install it with `cmake --install build/windows --config Release --prefix <folder>`, and write
+`find_package(dazzle REQUIRED COMPONENTS window gpu)` instead of the first line. Install Debug into the same folder too if
+you build both.
+
+`#include <dazzle>` brings in every module that the program links.
+
 ```cpp
 auto window = dazzle::Window::create({.title = "Game"});
 auto device = dazzle::Device::create({.validation = true});

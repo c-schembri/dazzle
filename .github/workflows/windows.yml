@@ -1,0 +1,32 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [debug, release]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake --preset windows
+      - name: Build
+        run: cmake --build --preset ${{ matrix.configuration }}
+      - name: Test
+        # The machines have no graphics card. The same tests run on the processor.
+        run: ctest --preset ${{ matrix.configuration }} -LE hardware

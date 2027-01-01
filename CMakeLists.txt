@@ -11,6 +11,9 @@ set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
 set(DAZZLE_MODULES "core;window;gpu;shaders;imgui;render" CACHE STRING "Components to build (dependencies are included automatically)")
 option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+option(DAZZLE_INSTALL "Make install rules" ${PROJECT_IS_TOP_LEVEL})
+
+include(GNUInstallDirs)
 
 include(development/build/DazzlePackages.cmake)
 include(development/build/DazzleModule.cmake)
@@ -46,6 +49,10 @@ foreach(module IN LISTS DAZZLE_ALL_MODULES)
     add_subdirectory(modules/${module})
   endif()
 endforeach()
+
+if(DAZZLE_INSTALL)
+  add_subdirectory(development/packaging)
+endif()
 
 if(DAZZLE_BUILD_EXAMPLES)
   foreach(module IN LISTS DAZZLE_ENABLED_MODULES)
