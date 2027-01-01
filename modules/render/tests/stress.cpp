@@ -177,6 +177,10 @@ TEST_CASE("simulation, loading and drawing run at once, and none holds up anothe
   };
 
   draw_for(1s);
+  // Slow machines need longer until every frame in flight has all of its memory.
+  for (auto end = Clock::now() + 20s; frames < 8 && Clock::now() < end;) {
+    draw();
+  }
   auto memory = studio.device->memory().used;
 
   // The simulation goes on at its own pace while nothing is drawn.

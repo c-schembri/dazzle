@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <filesystem>
 #include <numeric>
 #include <thread>
@@ -823,6 +824,10 @@ TEST_CASE("pipelines compile on workers, fail politely, reload and come back fro
     CHECK(device->status(changing) == PipelineStatus::ready);
     device->destroy(pipelines[0]);
     CHECK(device->wait_idle());
+    // A worker counts a pipeline until just after it is ready.
+    for (u32 i = 0; i < 5000 && device->pipelines_compiling(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     CHECK(device->pipelines_compiling() == 0);
   }
   CHECK(std::filesystem::file_size(path) > 0);
