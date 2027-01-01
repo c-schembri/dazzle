@@ -18,6 +18,7 @@ if (input.pressed(dazzle::Key::escape)) { ... }
   Chinese, Japanese and Korean work.
 - Sizes in `WindowOptions` grow with the scale of the display. Sizes in events and `width()` are pixels.
 - `set_mode(WindowMode::borderless)` covers the display. There is no exclusive fullscreen, which Windows no longer needs.
-- `read_gamepad()` supports controllers that speak XInput. PlayStation controllers need Steam Input or a similar layer.
+- `read_gamepad()` supports controllers that speak XInput, and DualShock 4 and DualSense without rumble. The reports of
+  those two are tested with made-up data, but nobody has tried a real one yet.
 
 `FrameLimiter` in `dazzle/limiter.hpp` holds a loop to a steady rate, for example to save power in menus.

@@ -4,7 +4,7 @@ Tested on an AMD Radeon RX 9070 XT and on WARP, both with validation. Nothing ha
 
 | Area | Done | Missing |
 | --- | --- | --- |
-| Window | Own thread, DPI, displays, borderless, raw mouse, text, input methods, clipboard, drops, XInput, rumble | Controllers without XInput |
+| Window | Own thread, DPI, displays, borderless, raw mouse, text, input methods, clipboard, drops, XInput with rumble, DualShock 4 and DualSense (never tried with a real one) | Other controllers |
 | Device | Card choice, capabilities, Agility SDK, validation, crash reports, loss | |
 | Resources | All texture kinds, bindless, uploads, readback, temporary memory, budgets, sparse textures, sampler feedback, eviction by hand | Automatic eviction, DirectStorage, block compression |
 | Passes | Graphics, compute, async compute, copies, parallel recording, indirect, mesh shaders, shading rate, ray tracing, work graphs | Upscalers from card makers, frame generation |

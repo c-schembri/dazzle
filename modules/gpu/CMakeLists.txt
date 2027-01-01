@@ -17,7 +17,8 @@ target_include_directories(dazzle_gpu PRIVATE "${DAZZLE_agility_DIR}/include" "$
 target_link_libraries(dazzle_gpu PUBLIC dazzle::core PRIVATE d3d12 dxgi dxguid ole32 user32 windowscodecs)
 dazzle_add_shaders(dazzle_gpu SOURCE shaders/mips.hlsl ENTRIES MipFlatCS MipVolumeCS EMBED)
 if(DAZZLE_BUILD_TESTS)
-  dazzle_add_test(dazzle_gpu_tests tests/gpu.cpp tests/lost.cpp tests/rays.cpp tests/streaming.cpp)
+  dazzle_add_test(dazzle_gpu_tests tests/gpu.cpp tests/lost.cpp tests/rays.cpp tests/streaming.cpp
+    ARGUMENTS --last=15)
   target_link_libraries(dazzle_gpu_tests PRIVATE dazzle::gpu dazzle::window)
   target_include_directories(dazzle_gpu_tests PRIVATE "${DAZZLE_agility_DIR}/include")
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/test.hlsl ENTRIES MultiplyCS GatherCS AddColorCS FullVS HalfVS ShiftVS
@@ -27,7 +28,12 @@ if(DAZZLE_BUILD_TESTS)
   dazzle_add_shaders(dazzle_gpu_tests SOURCE tests/graph.hlsl ENTRIES GraphRT MODEL 6_8)
   dazzle_deploy(dazzle_gpu_tests WARP)
   # The same again on the processor, for machines without a suitable graphics card.
-  add_test(NAME dazzle_gpu_software_tests COMMAND dazzle_gpu_tests)
-  set_tests_properties(dazzle_gpu_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+  # Two halves run side by side, and together hold every case, because the second one has no end.
   set_tests_properties(dazzle_gpu_tests PROPERTIES LABELS hardware)
+  add_test(NAME dazzle_gpu_more_tests COMMAND dazzle_gpu_tests --first=16)
+  set_tests_properties(dazzle_gpu_more_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+  add_test(NAME dazzle_gpu_software_tests COMMAND dazzle_gpu_tests --last=15)
+  add_test(NAME dazzle_gpu_more_software_tests COMMAND dazzle_gpu_tests --first=16)
+  set_tests_properties(dazzle_gpu_software_tests dazzle_gpu_more_software_tests PROPERTIES
+    TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 endif()

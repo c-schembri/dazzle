@@ -247,13 +247,16 @@ struct Gamepad {
 };
 
 /// Controllers that Dazzle can read at once.
-inline constexpr u32 gamepad_limit = 4;
+inline constexpr u32 gamepad_limit = 8;
 
-/// The current state of a controller, or nothing if none is connected at this index. Supports controllers that speak
-/// XInput. Empty places are only looked at once a second, because asking is slow. Thread-safe.
+/// The current state of a controller, or nothing if none is connected at this index. The first four places are for
+/// controllers that speak XInput, and the others for DualShock 4 and DualSense, where a is the cross and b the circle.
+/// Those need a Window with the focus, and show up with their first report. Empty places are only looked at once a
+/// second, because asking is slow. Thread-safe.
 std::optional<Gamepad> read_gamepad(u32 index) noexcept;
 
-/// Set the motors of a controller, from 0 to 1. They keep running until they are set to 0. Thread-safe.
+/// Set the motors of a controller, from 0 to 1. They keep running until they are set to 0. Only works with XInput.
+/// Thread-safe.
 void rumble(u32 index, f32 low, f32 high) noexcept;
 
 } // namespace dazzle

@@ -1,3 +1,4 @@
+#include "playstation.hpp"
 #include "text.hpp"
 #include <dazzle/input.hpp>
 #include <windows.h>
@@ -13,7 +14,7 @@ namespace {
 constexpr i64 second = 1'000'000'000;
 
 // When each empty place may be looked at again.
-std::atomic<i64> retry[gamepad_limit];
+std::atomic<i64> retry[detail::xinput_limit];
 
 struct Stick {
   f32 x;
@@ -149,7 +150,13 @@ bool InputState::pressed(MouseButton button) const noexcept
 
 std::optional<Gamepad> read_gamepad(u32 index) noexcept
 {
-  if (index >= gamepad_limit || time_ns() < retry[index].load(std::memory_order_relaxed)) {
+  if (index >= gamepad_limit) {
+    return std::nullopt;
+  }
+  if (index >= detail::xinput_limit) {
+    return detail::read_playstation(index - detail::xinput_limit);
+  }
+  if (time_ns() < retry[index].load(std::memory_order_relaxed)) {
     return std::nullopt;
   }
   XINPUT_STATE state{};
@@ -189,7 +196,7 @@ std::optional<Gamepad> read_gamepad(u32 index) noexcept
 
 void rumble(u32 index, f32 low, f32 high) noexcept
 {
-  if (index >= gamepad_limit) {
+  if (index >= detail::xinput_limit) {
     return;
   }
   auto speed = [](f32 value) {

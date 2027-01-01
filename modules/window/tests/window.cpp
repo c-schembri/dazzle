@@ -1,4 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "playstation.hpp"
 #include <doctest/doctest.h>
 #include <dazzle/limiter.hpp>
 #include <dazzle/window.hpp>
@@ -196,4 +197,67 @@ TEST_CASE("the limiter keeps a steady rate and does not catch up")
     limiter.wait();
   }
   CHECK(static_cast<f64>(time_ns() - begin) / 1e6 < 50);
+}
+
+TEST_CASE("reports of PlayStation controllers mean the same by cable and Bluetooth")
+{
+  constexpr u16 dualshock = 0x09cc;
+  constexpr u16 dualsense = 0x0ce6;
+
+  // Left stick full left, right stick full up, dpad down and right, cross, L1, options, and a half-pulled R2.
+  constexpr u8 buttons = 3 | 0x20;
+  constexpr u8 more = 0x01 | 0x20;
+
+  struct Kind {
+    u16 product;
+    std::size_t size;
+    std::vector<u8> start;
+  };
+
+  const Kind kinds[] = {
+    {dualshock, 64, {0x01, 0, 127, 127, 0, buttons, more, 0, 0, 128}},
+    {dualshock, 547, {0x01, 0, 127, 127, 0, buttons, more, 0, 0, 128}},
+    {dualshock, 547, {0x11, 0xc0, 0, 0, 127, 127, 0, buttons, more, 0, 0, 128}},
+    {dualsense, 64, {0x01, 0, 127, 127, 0, 0, 128, 7, buttons, more, 0}},
+    {dualsense, 78, {0x01, 0, 127, 127, 0, buttons, more, 0, 0, 128}},
+    {dualsense, 78, {0x31, 0x10, 0, 127, 127, 0, 0, 128, 7, buttons, more, 0}},
+  };
+  for (auto &kind : kinds) {
+    CAPTURE(kind.product);
+    CAPTURE(kind.size);
+    CAPTURE(kind.start[0]);
+    auto report = kind.start;
+    report.resize(kind.size);
+    auto pad = detail::decode_playstation(kind.product, report);
+    REQUIRE(pad);
+    if (!pad) {
+      continue;
+    }
+    CHECK(pad->left_x == doctest::Approx(-1).epsilon(0.01));
+    CHECK(pad->left_y == doctest::Approx(0).epsilon(0.01));
+    CHECK(pad->right_y == doctest::Approx(1).epsilon(0.01));
+    CHECK(pad->left_trigger == 0);
+    CHECK(pad->right_trigger == doctest::Approx(0.486).epsilon(0.01));
+    CHECK((pad->down && pad->right && !pad->up && !pad->left));
+    CHECK((pad->a && !pad->b && !pad->x && !pad->y));
+    CHECK((pad->left_shoulder && !pad->right_shoulder && pad->start && !pad->back));
+    CHECK((!pad->left_stick && !pad->right_stick));
+  }
+
+  // At rest, where the sticks are never quite in the middle.
+  std::vector<u8> rest{0x01, 131, 124, 126, 133, 8, 0, 0, 3, 2};
+  rest.resize(64);
+  auto pad = detail::decode_playstation(dualshock, rest);
+  REQUIRE(pad);
+  if (pad) {
+    CHECK((pad->left_x == 0 && pad->left_y == 0 && pad->right_x == 0 && pad->right_y == 0));
+    CHECK((pad->left_trigger == 0 && pad->right_trigger == 0));
+    CHECK_FALSE((pad->up || pad->down || pad->left || pad->right || pad->a || pad->b || pad->x || pad->y));
+  }
+
+  CHECK_FALSE(detail::decode_playstation(0x1234, rest));
+  CHECK_FALSE(detail::decode_playstation(dualshock, std::span<const u8>(rest).first(6)));
+  CHECK_FALSE(detail::decode_playstation(dualshock, {}));
+  rest[0] = 0x05;
+  CHECK_FALSE(detail::decode_playstation(dualshock, rest));
 }
