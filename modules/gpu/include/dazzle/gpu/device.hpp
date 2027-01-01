@@ -144,8 +144,8 @@ public:
   /// Whether the data of every upload() so far has arrived.
   bool uploads_finished() const;
 
-  TextureDesc description(Texture texture) const;
-  BufferDesc description(Buffer buffer) const;
+  const TextureDesc &description(Texture texture) const;
+  const BufferDesc &description(Buffer buffer) const;
   /// Address of a buffer in Memory::upload or Memory::readback, which stays the same for its whole life.
   std::span<std::byte> mapped(Buffer buffer) const;
   u64 address(Buffer buffer) const;
@@ -208,6 +208,8 @@ public:
 
   /// Data of a finished readback, once. Empty while the GPU still works on it.
   std::optional<std::vector<std::byte>> read(Readback readback);
+  /// The same into a list that is used again and again, so that nothing asks the heap. False while the GPU works on it.
+  bool read(Readback readback, std::vector<std::byte> &out);
 
   /// Timings of the newest finished frame, in order.
   std::vector<PassTiming> timings() const;

@@ -135,7 +135,7 @@ void CullCS(uint id : SV_DispatchThreadID)
     return;
   }
 
-  float distance = max(length(center - frame.camera) - radius, 1e-3);
+  float distance = max(length(center - frame.camera) - radius, max(view.coarse, 1e-3));
   uint level = 0;
   while (level + 1 < min(mesh.level_count, 8) && mesh.error[level + 1] * scale * view.level_scale <= distance) {
     ++level;

@@ -196,18 +196,20 @@ void FrameState::release(Texture handle)
 
 void DeviceState::trim_temporaries()
 {
-  std::vector<bool> needed(heaps.size());
+  for (auto &heap : heaps) {
+    heap.needed = false;
+  }
   std::erase_if(temporaries, [&](const CachedTemporary &cached) {
     auto &object = texture(cached.texture);
     if (cached.last_frame + kept_frames >= frame) {
-      needed[object.temporary.heap] = true;
+      heaps[object.temporary.heap].needed = true;
       return false;
     }
     discard(cached.texture);
     return true;
   });
   for (std::size_t i = 0; i < heaps.size(); ++i) {
-    if (!needed[i] && heaps[i].heap) {
+    if (!heaps[i].needed && heaps[i].heap) {
       retire({.object = heaps[i].heap});
       heaps[i] = {};
     }

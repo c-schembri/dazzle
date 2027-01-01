@@ -159,6 +159,43 @@ Reflected reflect_light(Shading s, float3 light)
   return output;
 }
 
+// How much of three by three smooth lookups around a place passes. Each lookup of the card already weighs four texels,
+// so four well placed ones add up to the same.
+float filtered_shadow(Texture2DArray<float> map, float2 uv, uint layer, float nearness)
+{
+  float3 size;
+  map.GetDimensions(size.x, size.y, size.z);
+  float2 place = uv * size.xy - 0.5;
+  float2 part = frac(place);
+  float2 first = floor(place) + 0.5;
+  float2 low = (first - 1 + 1 / (2 - part)) / size.xy;
+  float2 high = (first + 1 + part / (1 + part)) / size.xy;
+  float2 low_weight = 2 - part;
+  float2 high_weight = 1 + part;
+  float4 weights = float4(low_weight, high_weight);
+  float light = map.SampleCmpLevelZero(shadow_reversed, float3(low, layer), nearness) * weights.x * weights.y;
+  light += map.SampleCmpLevelZero(shadow_reversed, float3(high.x, low.y, layer), nearness) * weights.z * weights.y;
+  light += map.SampleCmpLevelZero(shadow_reversed, float3(low.x, high.y, layer), nearness) * weights.x * weights.w;
+  light += map.SampleCmpLevelZero(shadow_reversed, float3(high, layer), nearness) * weights.z * weights.w;
+  return light / 9;
+}
+
+// Whether the sun reaches a place in the air, from a single lookup. For many places along a ray, where noise and the
+// next pictures smooth it out.
+float sun_reaches(float3 world, float depth)
+{
+  if (!frame.shadows || depth >= frame.cascade_ends[cascade_count - 1]) {
+    return 1;
+  }
+  uint cascade = 0;
+  while (depth >= frame.cascade_ends[cascade]) {
+    ++cascade;
+  }
+  float3 clip = mul(frame.cascades[cascade], float4(world, 1)).xyz;
+  Texture2DArray<float> map = ResourceDescriptorHeap[frame.shadow_map];
+  return map.SampleCmpLevelZero(shadow_reversed, float3(clip.xy * float2(0.5, -0.5) + 0.5, cascade), clip.z);
+}
+
 float sun_visibility(float3 world, float3 normal, float depth)
 {
   if (!frame.shadows || depth >= frame.cascade_ends[cascade_count - 1]) {
@@ -174,15 +211,7 @@ float sun_visibility(float3 world, float3 normal, float depth)
   float3 clip = mul(frame.cascades[cascade], float4(place, 1)).xyz;
   float2 uv = clip.xy * float2(0.5, -0.5) + 0.5;
   Texture2DArray<float> map = ResourceDescriptorHeap[frame.shadow_map];
-  float3 size;
-  map.GetDimensions(size.x, size.y, size.z);
-  float light = 0;
-  for (int y = -1; y <= 1; ++y) {
-    for (int x = -1; x <= 1; ++x) {
-      light += map.SampleCmpLevelZero(shadow_reversed, float3(uv + float2(x, y) / size.xy, cascade), clip.z);
-    }
-  }
-  light /= 9;
+  float light = filtered_shadow(map, uv, cascade, clip.z);
   float end = frame.cascade_ends[cascade_count - 1];
   return lerp(light, 1, smoothstep(0.9 * end, end, depth));
 }
@@ -230,13 +259,7 @@ float light_visibility(Light source, float3 world, float3 normal, float3 apart, 
   float4 clip = mul(views[layer], float4(world + normal * texel * (1 + 2 * slope), 1));
   float3 place = clip.xyz / clip.w;
   float2 uv = place.xy * float2(0.5, -0.5) + 0.5;
-  float light = 0;
-  for (int y = -1; y <= 1; ++y) {
-    for (int x = -1; x <= 1; ++x) {
-      light += map.SampleCmpLevelZero(shadow_reversed, float3(uv + float2(x, y) / size.xy, layer), place.z);
-    }
-  }
-  return light / 9;
+  return filtered_shadow(map, uv, layer, place.z);
 }
 
 // Follow a ray over the picture until it goes behind something, and look up how that appeared in the last picture.

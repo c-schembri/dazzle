@@ -315,12 +315,12 @@ u32 Frame::compact(std::span<const RayMesh> meshes, bool async)
     }
     auto &sizes = *object->sizes;
     if (sizes.values.empty()) {
-      auto bytes = device.read(sizes.readback);
-      if (!bytes) {
+      std::vector<std::byte> bytes;
+      if (!device.read(sizes.readback, bytes)) {
         continue;
       }
-      sizes.values.resize(bytes->size() / sizeof(u64));
-      std::memcpy(sizes.values.data(), bytes->data(), sizes.values.size() * sizeof(u64));
+      sizes.values.resize(bytes.size() / sizeof(u64));
+      std::memcpy(sizes.values.data(), bytes.data(), sizes.values.size() * sizeof(u64));
     }
     auto size = sizes.values[object->size_index];
     object->sizes.reset();

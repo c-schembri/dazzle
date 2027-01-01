@@ -109,8 +109,11 @@ static_assert(sizeof(FrameData) % 16 == 0);
 static_assert(offsetof(FrameData, environment_waves) % 16 == 0);
 static_assert(offsetof(FrameData, cloud_center) % 16 == 8);
 
+/// Half spaces that a view may need. Those that it does not use stay zero and hold everything.
+constexpr u32 plane_limit = 12;
+
 struct CullView {
-  std::array<Vec4, 6> planes;
+  std::array<Vec4, plane_limit> planes;
   f32 level_scale;
   u32 mode;
   u32 pyramid;
@@ -120,6 +123,7 @@ struct CullView {
   Vec2 pyramid_projection;
   Vec2 pyramid_size;
   f32 pyramid_near;
+  f32 coarse;
 };
 
 // Matrices begin at a multiple of 16 bytes in HLSL.

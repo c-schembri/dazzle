@@ -439,10 +439,15 @@ float3 through_fog(float3 light, float3 direction, float distance)
 }
 
 // Where a pixel is in front of the camera, with y up and z backwards.
+float3 view_position(float depth, float2 uv)
+{
+  float distance = frame.near_distance / max(depth, 1e-7);
+  return float3((uv * float2(2, -2) + float2(-1, 1) - frame.jitter) / frame.projection * distance, -distance);
+}
+
 float3 view_position(Texture2D<float> depths, float2 uv)
 {
-  float distance = frame.near_distance / max(depths.SampleLevel(nearest_clamp, uv, 0), 1e-7);
-  return float3((uv * float2(2, -2) + float2(-1, 1) - frame.jitter) / frame.projection * distance, -distance);
+  return view_position(depths.SampleLevel(nearest_clamp, uv, 0), uv);
 }
 
 float3 view_normal(Texture2D<float> depths, float2 uv, float3 center)

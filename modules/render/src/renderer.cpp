@@ -17,6 +17,7 @@
 #include <GrowCS.h>
 #include <HistogramCS.h>
 #include <OcclusionCS.h>
+#include <PickCS.h>
 #include <ParticlePS.h>
 #include <EmitterVS.h>
 #include <CloudNoiseCS.h>
@@ -118,17 +119,28 @@ struct InstanceSetObject {
   /// What the next draw() has to copy.
   struct Change {
     u32 first = 0;
-    std::vector<SetInstance> instances;
+    u32 count = 0;
   };
 
   std::vector<Change> changes;
+  /// What all of them write, one after another.
+  std::vector<SetInstance> changed;
 };
 
-/// What draws the surfaces of one shader. One-sided, then two-sided. Depth also has one-sided with holes, for things
-/// that fade.
+/// One pipeline for each way to find out where things are: one-sided, two-sided with holes, one-sided with holes, for
+/// things that fade, and two-sided. Only those with holes need a pixel shader, and without one the card is much faster.
+constexpr u32 draw_kinds = 4;
+using DrawPipelines = std::array<Pipeline, draw_kinds>;
+
+u32 draw_kind(u32 flags)
+{
+  return flags & cutout_flag ? 1 : flags & two_sided_flag ? 3 : 0;
+}
+
+/// What draws the surfaces of one shader. Where it says two, those are one-sided and two-sided.
 struct SurfacePipelines {
-  std::array<Pipeline, 3> depth;
-  std::array<Pipeline, 2> shadow;
+  DrawPipelines depth;
+  DrawPipelines shadow;
   std::array<Pipeline, 2> surface;
   std::array<Pipeline, 2> blended;
   /// The same two with rays in mirrors, if anybody ever wanted them.
@@ -138,7 +150,8 @@ struct SurfacePipelines {
   std::vector<Pipeline> all() const
   {
     std::vector<Pipeline> out{depth.begin(), depth.end()};
-    for (auto *pair : {&shadow, &surface, &blended, &traced_surface, &traced_blended}) {
+    out.insert(out.end(), {shadow[0], shadow[1], shadow[3]});
+    for (auto *pair : {&surface, &blended, &traced_surface, &traced_blended}) {
       if ((*pair)[0]) {
         out.insert(out.end(), pair->begin(), pair->end());
       }
@@ -191,6 +204,7 @@ struct Pipelines {
   Pipeline sort;
   Pipeline pyramid;
   Pipeline clusters;
+  Pipeline pick;
   Pipeline occlusion;
   Pipeline smooth;
   Pipeline antialias;
@@ -327,18 +341,88 @@ f32 halton(u32 index, u32 base)
   return out;
 }
 
-/// Room for the draws of one view. Each surface shader has two buckets in it, one-sided and two-sided.
+/// Room for the draws of one view. Each surface shader has a bucket in it for each kind of draw.
 struct Buckets {
   u32 first = 0;
   /// Where each bucket begins after that, and at last where the next view would.
   std::span<const u32> places;
 };
 
-/// The same for instance sets. Each surface shader has three buckets there.
+/// The same for instance sets.
 struct SetBuckets {
   std::vector<u32> places;
   u32 draw_count = 0;
 };
+
+/// An instance to draw after all solid ones.
+struct Blended {
+  f32 distance = 0;
+  GpuInstance gpu;
+  const Instance *source = nullptr;
+};
+
+/// One draw of instance sets, before they are in order.
+struct SetDraw {
+  u32 bucket = 0;
+  u32 part = 0;
+  bool fading = false;
+  GpuSetDraw gpu;
+};
+
+/// Lists that one draw() fills. They keep their memory for the next.
+struct Scratch {
+  std::vector<GpuMesh> meshes;
+  std::vector<GpuMaterial> materials;
+  std::vector<Surface> surfaces;
+  std::vector<GpuInstance> instances;
+  std::vector<Blended> blended;
+  std::vector<Transform> joints;
+  std::vector<f32> morph_weights;
+  std::vector<RayInstance> rays;
+  std::vector<PoseJob> pose_jobs;
+  std::vector<GpuSet> sets;
+  std::vector<GpuModel> models;
+  std::vector<GpuPart> parts;
+  std::vector<GpuSetDraw> set_draws;
+  std::vector<GpuLight> lights;
+  std::vector<CameraView> light_views;
+  std::vector<Vec4> light_eyes;
+  std::vector<GpuDecal> decals;
+  std::vector<GpuParticle> particles;
+  std::vector<GpuEmitter> emitters;
+  std::vector<Matrix> light_matrices;
+  std::vector<std::byte> material_constants;
+  std::vector<SurfacePipelines> shaders;
+  std::vector<u32> bucket_instances;
+  std::vector<u64> bucket_looks;
+  std::vector<std::pair<u32, f32>> shader_places;
+  std::vector<SetDraw> all_draws;
+  SetBuckets set_buckets;
+  std::vector<std::pair<Buffer, InstanceSetObject::Change>> set_changes;
+  std::vector<SetInstance> set_changed;
+  std::vector<u32> places;
+  std::vector<u32> last_places;
+  std::vector<DispatchArguments> dispatches;
+  std::vector<CullView> views;
+  std::vector<std::byte> bytes;
+  std::vector<u32> nothing;
+
+  /// Never written, so it stays zero.
+  template <class T>
+  std::span<const T> zeros(std::size_t count)
+  {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) == alignof(u32));
+    nothing.resize(std::max(nothing.size(), count * sizeof(T) / sizeof(u32)));
+    return {reinterpret_cast<const T *>(nothing.data()), count};
+  }
+};
+
+template <class T>
+std::vector<T> &fresh(std::vector<T> &list)
+{
+  list.clear();
+  return list;
+}
 
 constexpr u32 set_group = 64;
 /// As many groups as one dispatch can have.
@@ -443,6 +527,7 @@ struct Renderer::Impl {
   std::vector<BuiltMesh> built;
   /// What draw() remembers when it is given no View.
   ViewState main_view;
+  Scratch scratch;
 
   /// Whether new meshes should be ready for rays. draw() takes care of those that were made without.
   std::atomic<bool> wants_rays = false;
@@ -519,9 +604,9 @@ struct Renderer::Impl {
   Result<void> remember_size(ViewState &state, u32 next_width, u32 next_height);
   void effect(
     Frame &frame,
-    std::string name,
+    std::string_view name,
     Pipeline pipeline,
-    std::vector<Use> uses,
+    Uses uses,
     EffectConstants constants,
     u64 frame_data);
   Result<Texture> bloom(Frame &frame, const ViewState &state, Texture light, u64 frame_data);
@@ -570,7 +655,7 @@ struct Renderer::Impl {
   /// Draw what one list holds of surface shader number shader with its pipelines.
   void draw_instances(
     RenderPass &pass,
-    std::span<const Pipeline> pipelines,
+    const DrawPipelines &pipelines,
     u32 shader,
     u32 view,
     u32 list,
@@ -579,7 +664,7 @@ struct Renderer::Impl {
   /// The same for what a list shows of instance sets. There is a pipeline for each kind of bucket, or none.
   void draw_sets(
     RenderPass &pass,
-    const std::array<Pipeline, 3> &pipelines,
+    const DrawPipelines &pipelines,
     u32 shader,
     u32 view,
     u32 list,
@@ -653,6 +738,7 @@ Renderer::Impl::~Impl()
       p.arrange,
       p.sort,
       p.pyramid,
+      p.pick,
       p.occlusion,
       p.smooth,
       p.antialias,
@@ -743,19 +829,21 @@ Result<SurfacePipelines> Renderer::Impl::make_surface(const SurfaceCode &code, c
       .cull = both ? Cull::none : Cull::back,
     };
     auto surface = depth;
-    if (both) {
-      depth.pixel = code.cutout;
-    }
+    auto holes = depth;
+    holes.pixel = code.cutout;
     depth.name = name + ": depth";
-    out.depth[both] = keep(device.create_pipeline(depth));
-    if (!both) {
-      auto holes = depth;
-      holes.pixel = code.cutout;
-      out.depth[2] = keep(device.create_pipeline(holes));
-    }
+    holes.name = depth.name + ", holes";
+    out.depth[both ? 3 : 0] = keep(device.create_pipeline(depth));
+    out.depth[both ? 1 : 2] = keep(device.create_pipeline(holes));
     depth.depth_clip = false;
     depth.name = name + ": shadow";
-    out.shadow[both] = keep(device.create_pipeline(depth));
+    out.shadow[both ? 3 : 0] = keep(device.create_pipeline(depth));
+    if (both) {
+      // Shadows have none that fade.
+      holes.depth_clip = false;
+      holes.name = depth.name + ", holes";
+      out.shadow[1] = keep(device.create_pipeline(holes));
+    }
     surface.pixel = code.pixel;
     surface.colors = {{light_format}, {motion_format}};
     surface.depth_write = false;
@@ -925,6 +1013,7 @@ Result<void> Renderer::Impl::make_pipelines()
   pipelines.halve = keep(device.create_pipeline(ComputePipelineDesc{embedded(HalveCS), "Halve environment"}));
   pipelines.blur = keep(device.create_pipeline(ComputePipelineDesc{embedded(BlurCS), "Blur environment"}));
   pipelines.waves = keep(device.create_pipeline(ComputePipelineDesc{embedded(WavesCS), "Light of the sky"}));
+  pipelines.pick = keep(device.create_pipeline(ComputePipelineDesc{embedded(PickCS), "Pick"}));
   pipelines.occlusion = keep(device.create_pipeline(ComputePipelineDesc{embedded(OcclusionCS), "Occlusion"}));
   pipelines.smooth = keep(device.create_pipeline(ComputePipelineDesc{embedded(SmoothCS), "Smooth"}));
   pipelines.antialias = keep(device.create_pipeline(ComputePipelineDesc{embedded(AntialiasCS), "Antialias"}));
@@ -1318,7 +1407,7 @@ void Renderer::Impl::build_pyramid(Frame &frame, const ViewState &state, Texture
     std::array<u32, 2> size;
   } constants{};
 
-  auto drawn = device.description(depth);
+  auto &drawn = device.description(depth);
   constants.size = {drawn.width, drawn.height};
   for (u32 i = 0; i < state.pyramid_desc.mips; ++i) {
     TextureRange from{.mip = i ? i - 1 : 0, .mips = 1};
@@ -1339,13 +1428,13 @@ void Renderer::Impl::build_pyramid(Frame &frame, const ViewState &state, Texture
 
 void Renderer::Impl::effect(
   Frame &frame,
-  std::string name,
+  std::string_view name,
   Pipeline pipeline,
-  std::vector<Use> uses,
+  Uses uses,
   EffectConstants constants,
   u64 frame_data)
 {
-  auto pass = frame.compute({.name = std::move(name), .uses = std::move(uses)});
+  auto pass = frame.compute({.name = name, .uses = std::move(uses)});
   pass.bind(pipeline);
   pass.uniforms(1, frame_data);
   pass.constants(constants);
@@ -1446,7 +1535,7 @@ CloudConstants Renderer::Impl::draw_clouds(
 {
   auto &desc = scene.clouds;
   auto next = state.step % 2;
-  auto size = device.description(state.clouds[next]);
+  auto &size = device.description(state.clouds[next]);
   auto top = cloud_top(desc);
   auto altitude = scene.camera.position.y;
   // Around the camera they need a closer look.
@@ -1464,7 +1553,7 @@ CloudConstants Renderer::Impl::draw_clouds(
     .scale = std::max(desc.size, 1.0f),
     .guide = device.storage(state.cloud_guides[next]),
   };
-  std::vector<Use> uses{
+  Uses uses{
     {state.clouds[next], Access::storage},
     {state.cloud_guides[next], Access::storage},
     {cloud_noise, Access::sampled},
@@ -1478,7 +1567,7 @@ CloudConstants Renderer::Impl::draw_clouds(
     uses.emplace_back(state.cloud_guides[1 - next], Access::sampled);
   }
   state.clouds_step = state.step;
-  auto run = [&](const char *name, Pipeline pipeline, std::vector<Use> used, const CloudConstants &values) {
+  auto run = [&](const char *name, Pipeline pipeline, Uses used, const CloudConstants &values) {
     auto pass = frame.compute({.name = name, .uses = std::move(used)});
     pass.bind(pipeline);
     pass.uniforms(1, frame_data);
@@ -1490,7 +1579,7 @@ CloudConstants Renderer::Impl::draw_clouds(
     auto values = constants;
     values.target = device.storage(cloud_volume);
     values.size = {static_cast<f32>(cloud_volume_width), static_cast<f32>(cloud_volume_height)};
-    std::vector<Use> used{{cloud_volume, Access::storage}, {cloud_noise, Access::sampled}};
+    Uses used{{cloud_volume, Access::storage}, {cloud_noise, Access::sampled}};
     used.insert(used.end(), sky.begin(), sky.end());
     run("Cloud volume", pipelines.cloud_volume, std::move(used), values);
   }
@@ -1578,7 +1667,7 @@ Result<std::size_t> Renderer::Impl::take_posed(Mesh handle, const MeshObject &me
 void Renderer::Impl::pose_meshes(Frame &frame, std::span<const PoseJob> pose_jobs, u64 frame_data)
 {
   if (!pose_jobs.empty()) {
-    std::vector<Use> uses;
+    Uses uses;
     for (auto &job : pose_jobs) {
       uses.emplace_back(posed[job.place].vertices, Access::storage);
     }
@@ -1640,21 +1729,21 @@ void Renderer::Impl::bounce(
 {
   auto next = state.step % 2;
   auto last = 1 - next;
-  auto desc = device.description(state.bounced[0]);
+  auto &desc = device.description(state.bounced[0]);
   BounceConstants constants{
     .target = device.storage(rooms[0]),
     .guide = device.storage(state.guides[next]),
     .last_guide = device.sampled(state.guides[last]),
     .size = {static_cast<f32>(desc.width), static_cast<f32>(desc.height)},
   };
-  auto run = [&](std::string name, Pipeline pipeline, std::vector<Use> uses) {
-    auto pass = frame.compute({.name = std::move(name), .uses = std::move(uses)});
+  auto run = [&](std::string_view name, Pipeline pipeline, Uses uses) {
+    auto pass = frame.compute({.name = name, .uses = std::move(uses)});
     pass.bind(pipeline);
     pass.uniforms(1, frame_data);
     pass.constants(constants);
     pass.dispatch((desc.width + 7) / 8, (desc.height + 7) / 8);
   };
-  std::vector<Use> uses{
+  Uses uses{
     {device.buffer(ray_scene), Access::rays},
     {depth, Access::sampled},
     {rooms[0], Access::storage},
@@ -1718,12 +1807,12 @@ struct CubeConstants {
 
 void Renderer::Impl::blur_cube(Frame &frame, Texture sharp, Texture cube)
 {
-  auto desc = device.description(sharp);
+  auto &desc = device.description(sharp);
   auto levels = device.description(cube).mips;
   CubeConstants constants{.source_size = static_cast<f32>(desc.width)};
-  auto run = [&](std::string name, Pipeline pipeline, Use source, Texture target, u32 level) {
+  auto run = [&](std::string_view name, Pipeline pipeline, Use source, Texture target, u32 level) {
     Use written{target, Access::storage, {.mip = level, .mips = 1}};
-    auto pass = frame.compute({.name = std::move(name), .uses = {source, written}});
+    auto pass = frame.compute({.name = name, .uses = {source, written}});
     constants.target = device.storage(target, level);
     constants.size = desc.width >> level;
     pass.bind(pipeline);
@@ -1821,7 +1910,7 @@ Result<Texture> Renderer::Impl::bloom(Frame &frame, const ViewState &state, Text
       static_cast<f32>(std::max(1u, state.width >> (level + 1))),
       static_cast<f32>(std::max(1u, state.height >> (level + 1)))};
   };
-  std::vector<Texture> levels;
+  List<Texture, bloom_levels> levels;
   for (u32 i = 0; i < bloom_levels; ++i) {
     auto size = level_size(i);
     auto made = frame.temporary({
@@ -1924,12 +2013,10 @@ void Renderer::Impl::collect_meshes()
 void Renderer::Impl::read_detail()
 {
   std::erase_if(measured, [&](Readback readback) {
-    auto bytes = device.read(readback);
-    if (!bytes) {
+    if (!device.read(readback, scratch.bytes)) {
       return false;
     }
-    std::vector<u32> values(bytes->size() / sizeof(u32));
-    std::memcpy(values.data(), bytes->data(), values.size() * sizeof(u32));
+    std::span values(reinterpret_cast<const u32 *>(scratch.bytes.data()), scratch.bytes.size() / sizeof(u32));
     detail.resize(std::max(detail.size(), values.size()));
     for (std::size_t i = 0; i < detail.size(); ++i) {
       // Each picture looks at other pixels, so a smaller number only takes over slowly.
@@ -1943,12 +2030,12 @@ void Renderer::Impl::read_detail()
 void Renderer::Impl::read_counts()
 {
   std::erase_if(counted, [&](const Counted &entry) {
-    auto bytes = device.read(entry.readback);
-    if (!bytes) {
+    if (!device.read(entry.readback, scratch.bytes)) {
       return false;
     }
-    std::vector<DrawCounts> views(bytes->size() / sizeof(DrawCounts));
-    std::memcpy(views.data(), bytes->data(), views.size() * sizeof(DrawCounts));
+    std::span views(
+      reinterpret_cast<const DrawCounts *>(scratch.bytes.data()),
+      scratch.bytes.size() / sizeof(DrawCounts));
     auto *state = entry.view ? this->views.find(entry.view) : &main_view;
     if (!state) {
       return true;
@@ -1964,7 +2051,7 @@ void Renderer::Impl::read_counts()
     for (u32 i = 1; i < entry.last_view; ++i) {
       stats.shadow_draws += views[i].instances;
     }
-    for (auto &view : std::span(views).first(entry.last_view + 1)) {
+    for (auto &view : views.first(entry.last_view + 1)) {
       stats.lost += view.lost;
     }
     return true;
@@ -2029,7 +2116,7 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
 
 void Renderer::Impl::draw_instances(
   RenderPass &pass,
-  std::span<const Pipeline> kinds,
+  const DrawPipelines &kinds,
   u32 shader,
   u32 view,
   u32 list,
@@ -2041,10 +2128,10 @@ void Renderer::Impl::draw_instances(
   pass.indices(indices);
   pass.vertices(0, numbers, sizeof(Which));
   auto bucket_count = buckets.places.size() - 1;
-  for (u32 both : {0u, 1u}) {
-    auto bucket = shader * 2 + both;
+  for (u32 kind = 0; kind < draw_kinds; ++kind) {
+    auto bucket = shader * draw_kinds + kind;
     auto room = buckets.places[bucket + 1] - buckets.places[bucket];
-    if (room && pass.bind(kinds[both])) {
+    if (room && pass.bind(kinds[kind])) {
       pass.draw_indexed_batched(
         arguments,
         u64{buckets.first + buckets.places[bucket]} * sizeof(BatchedArguments),
@@ -2057,7 +2144,7 @@ void Renderer::Impl::draw_instances(
 
 void Renderer::Impl::draw_sets(
   RenderPass &pass,
-  const std::array<Pipeline, 3> &kinds,
+  const DrawPipelines &kinds,
   u32 shader,
   u32 view,
   u32 list,
@@ -2068,9 +2155,9 @@ void Renderer::Impl::draw_sets(
   pass.constants(view);
   pass.indices(indices);
   pass.vertices(0, sorted, sizeof(Which));
-  for (u32 kind = 0; kind < 3; ++kind) {
-    auto first = buckets.places[shader * 3 + kind];
-    auto count = buckets.places[shader * 3 + kind + 1] - first;
+  for (u32 kind = 0; kind < draw_kinds; ++kind) {
+    auto first = buckets.places[shader * draw_kinds + kind];
+    auto count = buckets.places[shader * draw_kinds + kind + 1] - first;
     if (count && kinds[kind] && pass.bind(kinds[kind])) {
       auto place = u64{list} * buckets.draw_count + first;
       pass.draw_indexed_batched(set_arguments, place * sizeof(BatchedArguments), count);
@@ -2479,7 +2566,8 @@ void Renderer::update(InstanceSet set, u32 first, std::span<const SetInstance> i
   bool fits = first <= object->capacity && instances.size() <= object->capacity - first;
   require(fits, "More than the capacity of this instance set");
   if (!instances.empty()) {
-    object->changes.push_back({first, {instances.begin(), instances.end()}});
+    object->changes.push_back({first, static_cast<u32>(instances.size())});
+    object->changed.insert(object->changed.end(), instances.begin(), instances.end());
     object->count = std::max(object->count, first + static_cast<u32>(instances.size()));
   }
 }
@@ -2687,7 +2775,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto &device = impl.device;
   require(scene.lights.size() <= light_limit, "A scene has more than 1024 lights");
   require(scene.decals.size() <= decal_limit, "A scene has more than 256 decals");
-  auto description = device.description(target);
+  auto &description = device.description(target);
   require(description.format == impl.options.target, "The target has another format than the Renderer was made for");
   auto aspect = static_cast<f32>(description.width) / static_cast<f32>(description.height);
   auto scale = impl.options.antialiasing ? std::clamp(scene.render_scale, 0.25f, 1.0f) : 1.0f;
@@ -2698,11 +2786,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto width = scaled(description.width);
   auto height = scaled(description.height);
 
-  std::vector<GpuMesh> meshes;
-  std::vector<GpuMaterial> materials;
-  std::vector<Surface> surfaces;
+  auto &scratch = impl.scratch;
+  auto &meshes = fresh(scratch.meshes);
+  auto &materials = fresh(scratch.materials);
+  auto &surfaces = fresh(scratch.surfaces);
   /// The pipelines of each surface shader. That of Dazzle comes first.
-  std::vector<SurfacePipelines> shaders{impl.pipelines.standard};
+  auto &shaders = fresh(scratch.shaders);
+  shaders.push_back(impl.pipelines.standard);
   // Until all pipelines with rays are ready, those without them do.
   auto are_ready = [&](std::initializer_list<Pipeline> pipelines) {
     return std::ranges::all_of(pipelines, [&](Pipeline pipeline) {
@@ -2716,7 +2806,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   };
   bool ray_mirrors = impl.options.ray_traced_reflections && impl.uses_rays() && with_rays(shaders[0]) &&
     are_ready({impl.pipelines.traced_skin[0], impl.pipelines.traced_skin[1]});
-  std::vector<std::byte> material_constants;
+  auto &material_constants = fresh(scratch.material_constants);
   std::vector<Mesh> unbuilt;
   {
     std::scoped_lock lock(impl.mutex);
@@ -2741,7 +2831,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   {
     std::scoped_lock lock(impl.mutex);
     /// The place of each surface shader among those above, and how far it moves vertices.
-    std::vector<std::pair<u32, f32>> shader_places;
+    auto &shader_places = fresh(scratch.shader_places);
     impl.surface_shaders.each([&](SurfaceShader handle, SurfaceObject &shader) {
       impl.settle(shader);
       shader_places.resize(handle.index + 1);
@@ -2767,7 +2857,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         require(impl.surface_shaders.find(material.shader), "A material names a surface shader that was destroyed");
         std::tie(shader, gpu.reach) = shader_places[material.shader.index];
       }
-      gpu.bucket = shader * 2 + ((gpu.flags & (cutout_flag | two_sided_flag)) != 0);
+      gpu.bucket = shader * draw_kinds + draw_kind(gpu.flags);
       if (!material.constants.empty()) {
         gpu.constants = static_cast<u32>(material_constants.size());
         material_constants.insert(material_constants.end(), material.constants.begin(), material.constants.end());
@@ -2786,26 +2876,22 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   }
 
   // Blended instances come last, from far to near. The GPU picks among the others.
-  std::vector<GpuInstance> instances;
+  auto &instances = fresh(scratch.instances);
 
-  struct Blended {
-    f32 distance = 0;
-    GpuInstance gpu;
-    const Instance *source = nullptr;
-  };
-
-  std::vector<Blended> blended;
-  std::vector<Transform> joints;
-  std::vector<f32> morph_weights;
-  std::vector<RayInstance> rays;
-  std::vector<PoseJob> pose_jobs;
+  auto &blended = fresh(scratch.blended);
+  auto &joints = fresh(scratch.joints);
+  auto &morph_weights = fresh(scratch.morph_weights);
+  auto &rays = fresh(scratch.rays);
+  auto &pose_jobs = fresh(scratch.pose_jobs);
   /// What shaders read when a ray hits something.
-  std::vector<Use> ray_uses;
+  Uses ray_uses;
   instances.reserve(scene.instances.size());
-  auto bucket_count = static_cast<u32>(shaders.size()) * 2;
+  auto bucket_count = static_cast<u32>(shaders.size()) * draw_kinds;
   /// For each bucket the instances in it, and the jobs for all of their meshlets.
-  std::vector<u32> bucket_instances(bucket_count);
-  std::vector<u64> bucket_looks(bucket_count);
+  auto &bucket_instances = fresh(scratch.bucket_instances);
+  bucket_instances.resize(bucket_count);
+  auto &bucket_looks = fresh(scratch.bucket_looks);
+  bucket_looks.resize(bucket_count);
   bool skin = false;
   /// Let rays hit an instance, which is about to join the others.
   auto add_ray = [&](GpuInstance &out, const Instance &instance) -> Result<void> {
@@ -2883,7 +2969,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       return added;
     }
     auto bucket = materials[out.material].bucket;
-    skin = skin || (bucket < 2 && materials[out.material].scatter != Vec3{});
+    skin = skin || (bucket < draw_kinds && materials[out.material].scatter != Vec3{});
     ++bucket_instances[bucket];
     if (!posed && !out.morph_count) {
       bucket_looks[bucket] += mesh->jobs;
@@ -2893,13 +2979,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto count = static_cast<u32>(instances.size());
 
   // What instance sets show. None of this looks at single things.
-  std::vector<GpuSet> sets;
-  std::vector<GpuModel> models;
-  std::vector<GpuPart> parts;
-  std::vector<GpuSetDraw> set_draws;
-  SetBuckets set_buckets{.places = std::vector<u32>(shaders.size() * 3 + 1)};
-  std::vector<Use> set_uses;
-  std::vector<std::pair<Buffer, InstanceSetObject::Change>> set_changes;
+  auto &sets = fresh(scratch.sets);
+  auto &models = fresh(scratch.models);
+  auto &parts = fresh(scratch.parts);
+  auto &set_draws = fresh(scratch.set_draws);
+  auto &set_buckets = scratch.set_buckets;
+  fresh(set_buckets.places).resize(shaders.size() * draw_kinds + 1);
+  set_buckets.draw_count = 0;
+  Uses set_uses;
+  auto &set_changes = fresh(scratch.set_changes);
+  auto &set_changed = fresh(scratch.set_changed);
   u32 group_count = 0;
   u32 set_limit = 0;
   if (!scene.sets.empty()) {
@@ -2910,9 +2999,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         auto *set = impl.sets.find(handle);
         require(set, "A scene names an instance set that was destroyed or never existed");
         for (auto &change : set->changes) {
-          set_changes.emplace_back(set->buffer, std::move(change));
+          set_changes.emplace_back(set->buffer, change);
         }
+        set_changed.insert(set_changed.end(), set->changed.begin(), set->changed.end());
         set->changes.clear();
+        set->changed.clear();
         if (!set->count) {
           continue;
         }
@@ -2932,14 +3023,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       }
     }
 
-    struct Draw {
-      u32 bucket = 0;
-      u32 part = 0;
-      bool fading = false;
-      GpuSetDraw gpu;
-    };
-
-    std::vector<Draw> all_draws;
+    auto &all_draws = fresh(scratch.all_draws);
     u32 most_parts = 0;
     // A level may stray by more the farther away it is.
     auto level_scale = camera_view(scene.camera, aspect).projection.y * static_cast<f32>(height) / 2 /
@@ -2957,8 +3041,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         require(!(material.flags & blended_flag), "A model has a blended material");
         auto &ball = mesh->bounds.whole;
         gpu.radius = std::max(gpu.radius, length(ball.center) + ball.radius);
-        auto shader = material.bucket / 2;
-        bool holes = material.bucket % 2;
+        auto shader = material.bucket / draw_kinds;
+        auto kind = material.bucket % draw_kinds;
         skin = skin || (!shader && material.scatter != Vec3{});
         for (u32 level = 0; level < mesh->gpu.level_count; ++level) {
           auto edge = [&](u32 number) {
@@ -2980,9 +3064,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
           }
           GpuSetDraw triangles{mesh->gpu.first_index[level], mesh->gpu.index_count[level]};
           auto place = static_cast<u32>(parts.size());
-          all_draws.push_back({shader * 3 + holes, place, false, triangles});
-          if (!holes) {
-            all_draws.push_back({shader * 3 + 2, place, true, triangles});
+          all_draws.push_back({material.bucket, place, false, triangles});
+          if (kind != 1) {
+            all_draws.push_back({shader * draw_kinds + (kind ? 1 : 2), place, true, triangles});
           }
           parts.push_back(out);
         }
@@ -2990,12 +3074,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       gpu.part_count = static_cast<u32>(parts.size()) - gpu.first_part;
       most_parts = std::max(most_parts, gpu.part_count);
     });
-    std::ranges::stable_sort(all_draws, {}, &Draw::bucket);
+    // In the order in which they came, within each bucket.
+    std::ranges::sort(all_draws, {}, [](const SetDraw &draw) {
+      return u64{draw.bucket} << 32 | draw.part * 2 | (draw.fading ? 1 : 0);
+    });
     for (auto &draw : all_draws) {
       auto place = static_cast<u32>(set_draws.size());
       auto &part = parts[draw.part];
       (draw.fading ? part.fading_draw : part.draw) = place;
-      if (draw.bucket % 3 == 1) {
+      if (materials[part.material].bucket % draw_kinds == 1) {
         part.fading_draw = place;
       }
       set_draws.push_back(draw.gpu);
@@ -3020,9 +3107,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     instances.push_back(entry.gpu);
   }
 
-  std::vector<GpuLight> lights;
-  std::vector<CameraView> light_views;
-  std::vector<Vec4> light_eyes;
+  auto &lights = fresh(scratch.lights);
+  auto &light_views = fresh(scratch.light_views);
+  auto &light_eyes = fresh(scratch.light_eyes);
   for (auto &light : scene.lights) {
     bool spot = light.outer_angle > 0;
     auto outer = std::cos(light.outer_angle);
@@ -3043,7 +3130,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .point_light = !spot,
     });
   }
-  std::vector<GpuDecal> decals;
+  auto &decals = fresh(scratch.decals);
   for (auto &decal : scene.decals) {
     auto &m = decal.transform;
     Vec3 x{m[0], m[4], m[8]};
@@ -3068,7 +3155,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .metalness = decal.metalness,
     });
   }
-  std::vector<GpuParticle> particles;
+  auto &particles = fresh(scratch.particles);
   for (auto &particle : scene.particles) {
     particles.push_back({
       .position = particle.position,
@@ -3084,7 +3171,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   std::ranges::sort(particles, std::ranges::greater{}, [&](const GpuParticle &particle) {
     return dot(particle.position - scene.camera.position, ahead);
   });
-  std::vector<GpuEmitter> emitters;
+  auto &emitters = fresh(scratch.emitters);
   for (auto &emitter : scene.emitters) {
     require(emitter.rate >= 0 && emitter.life >= 0, "An emitter has a negative rate or life");
     if (emitter.rate <= 0 || emitter.life <= 0 || emitter.time < 0) {
@@ -3136,16 +3223,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto all_looks = std::accumulate(bucket_looks.begin(), bucket_looks.end(), u64{0});
   auto job_limit = static_cast<u32>(std::min<u64>(all_looks, impl.options.meshlet_limit / meshlet_group));
   /// Where each bucket begins in a view that takes up so many jobs.
-  auto places_for = [&](u32 room) {
-    std::vector<u32> places{0};
+  auto places_for = [&](u32 room, std::vector<u32> &places) -> const std::vector<u32> & {
+    places.assign(1, 0);
     for (u32 i = 0; i < bucket_count; ++i) {
       auto divided = static_cast<u32>(std::min<u64>(bucket_looks[i], room)) * job_draws;
       places.push_back(places.back() + bucket_instances[i] + divided);
     }
     return places;
   };
-  auto places = places_for(job_limit);
-  auto last_places = places_for(job_limit * 2);
+  auto &places = places_for(job_limit, scratch.places);
+  auto &last_places = places_for(job_limit * 2, scratch.last_places);
   auto buckets = [&](u32 view) {
     return Buckets{view * places.back(), view == last_view ? last_places : places};
   };
@@ -3243,7 +3330,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   bool cloudy = scene.clouds.cover > 0 && !state.transparent;
   /// The cube with the light of the sky, if it does not come from three colours, and what reads it.
   auto sky_cube = own_sky ? own_sky->light : environment ? environment->cube : Texture{};
-  std::vector<Use> sky_uses;
+  Uses sky_uses;
   if (sky_cube) {
     sky_uses.emplace_back(sky_cube, Access::sampled);
   }
@@ -3285,7 +3372,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto listed = [&]<class T>(const std::vector<T> &elements) {
     return elements.empty() ? no_index : frame.structured(std::span<const T>(elements));
   };
-  std::vector<Matrix> light_matrices;
+  auto &light_matrices = fresh(scratch.light_matrices);
   for (auto &view : light_views) {
     light_matrices.push_back(view.view_projection);
   }
@@ -3302,8 +3389,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       return reserved;
     }
     auto pass = frame.copy({.name = "Reset detail", .uses = {{impl.detail_buffer, Access::copy_destination}}});
-    std::vector<u32> nothing(material_count);
-    pass.write(impl.detail_buffer, std::as_bytes(std::span(nothing)));
+    std::span nothing = scratch.zeros<u32>(material_count);
+    pass.write(impl.detail_buffer, std::as_bytes(nothing));
   }
   auto passes_at = [&](Stage stage) {
     return std::ranges::any_of(scene.passes, [&](const ScenePass &pass) {
@@ -3458,15 +3545,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     pass.dispatch_indirect(impl.dispatches, job_view * sizeof(DispatchArguments));
   };
   if (!set_changes.empty()) {
-    std::vector<Use> uses;
+    Uses uses;
     for (auto &[buffer, change] : set_changes) {
       if (uses.empty() || uses.back().buffer != buffer) {
         uses.emplace_back(buffer, Access::copy_destination);
       }
     }
     auto pass = frame.copy({.name = "Change sets", .uses = uses});
+    std::span<const SetInstance> values(set_changed);
     for (auto &[buffer, change] : set_changes) {
-      pass.write(buffer, std::as_bytes(std::span(change.instances)), u64{change.first} * sizeof(SetInstance));
+      pass.write(buffer, std::as_bytes(values.first(change.count)), u64{change.first} * sizeof(SetInstance));
+      values = values.subspan(change.count);
     }
   }
   auto models_index = group_count ? listed(models) : no_index;
@@ -3562,9 +3651,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         .name = "Reset sets",
         .uses = {{impl.set_counts, Access::copy_destination}, {impl.set_places, Access::copy_destination}},
       });
-      std::vector<u32> nothing((last_view + 1) * std::max(set_buckets.draw_count, 1u));
-      pass.write(impl.set_places, std::as_bytes(std::span(nothing)));
-      pass.write(impl.set_counts, std::as_bytes(std::span(nothing).first(last_view + 1)));
+      auto nothing = scratch.zeros<u32>((last_view + 1) * std::max(set_buckets.draw_count, 1u));
+      pass.write(impl.set_places, std::as_bytes(nothing));
+      pass.write(impl.set_counts, std::as_bytes(nothing.first(last_view + 1)));
     }
     {
       auto pass = frame.copy({
@@ -3576,14 +3665,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
             {impl.dispatches, Access::copy_destination},
           },
       });
-      std::vector<u32> empty_buckets((last_view + 1) * bucket_count);
-      pass.write(impl.draw_counts, std::as_bytes(std::span(empty_buckets)));
-      std::vector<DrawCounts> no_draws(impl.view_limit());
-      std::vector<DispatchArguments> no_dispatches(impl.view_limit());
-      pass.write(impl.counts, std::as_bytes(std::span(no_draws)));
-      pass.write(impl.dispatches, std::as_bytes(std::span(no_dispatches)));
+      pass.write(impl.draw_counts, std::as_bytes(scratch.zeros<u32>((last_view + 1) * bucket_count)));
+      pass.write(impl.counts, std::as_bytes(scratch.zeros<DrawCounts>(impl.view_limit())));
+      fresh(scratch.dispatches).resize(impl.view_limit());
+      pass.write(impl.dispatches, std::as_bytes(std::span(scratch.dispatches)));
     }
-    std::vector<CullView> views{{
+    auto &views = fresh(scratch.views);
+    views.push_back({
       .planes = camera.planes,
       .mode = 1,
       .pyramid = continues ? device.sampled(state.pyramid) : no_index,
@@ -3592,9 +3680,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .eye = {eye.x, eye.y, eye.z, 1},
       .pyramid_projection = state.last_camera.projection,
       .pyramid_near = state.last_near,
-    }};
+    });
     for (auto &cascade : cascades) {
-      views.push_back({.planes = cascade.planes, .eye = {sun.x, sun.y, sun.z, 0}});
+      views.push_back({
+        .planes = cascade.planes,
+        .eye = {sun.x, sun.y, sun.z, 0},
+        // Where a pixel of the picture covers half a texel.
+        .coarse = cascade.texel * camera.projection.y * static_cast<f32>(height) / 4,
+      });
     }
     for (std::size_t i = 0; i < light_views.size(); ++i) {
       views.push_back({.planes = light_views[i].planes, .eye = light_eyes[i]});
@@ -3609,7 +3702,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         }
       }
     };
-    std::vector<Use> uses{
+    Uses uses{
       {impl.arguments, Access::storage},
       {impl.counts, Access::storage},
       {impl.draw_counts, Access::storage},
@@ -3652,7 +3745,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     pass.dispatch(cluster_grid[0] / 4, cluster_grid[1] / 3, cluster_grid[2] / 4);
   }
 
-  std::vector<Use> draws(scene.uses.begin(), scene.uses.end());
+  Uses draws(scene.uses.begin(), scene.uses.end());
   if (solid) {
     draws.emplace_back(impl.arguments, Access::indirect);
     draws.emplace_back(impl.draw_counts, Access::indirect);
@@ -3663,20 +3756,19 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     draws.emplace_back(impl.set_arguments, Access::indirect);
   }
   /// Draw one list with the pipelines that each surface shader has for this.
-  auto draw_list = [&](RenderPass &pass, auto kind, u32 view, u32 list, u32 first_shader = 0) {
-    for (u32 i = first_shader; i < shaders.size(); ++i) {
-      auto &kinds = shaders[i].*kind;
-      impl.draw_instances(pass, kinds, i, view, list, buckets(list), frame_data);
-      if (group_count) {
-        // Depth knows the holes of things that fade, and shadows have none.
-        std::array<Pipeline, 3> chosen{
-          kinds[0],
-          kinds[1],
-          kinds.size() > 2 ? kinds.back()
-            : view         ? Pipeline{}
-                           : kinds[0]};
-        impl.draw_sets(pass, chosen, i, view, list, set_buckets, frame_data);
-      }
+  auto draw_with = [&](RenderPass &pass, const DrawPipelines &kinds, u32 shader, u32 view, u32 list) {
+    impl.draw_instances(pass, kinds, shader, view, list, buckets(list), frame_data);
+    if (group_count) {
+      impl.draw_sets(pass, kinds, shader, view, list, set_buckets, frame_data);
+    }
+  };
+  // Once depth is known, holes no longer matter.
+  auto both_sides = [](const std::array<Pipeline, 2> &pair) {
+    return DrawPipelines{pair[0], pair[1], pair[0], pair[1]};
+  };
+  auto draw_list = [&](RenderPass &pass, DrawPipelines SurfacePipelines::*kinds, u32 view, u32 list) {
+    for (u32 i = 0; i < shaders.size(); ++i) {
+      draw_with(pass, shaders[i].*kinds, i, view, list);
     }
   };
   for (u32 i = 0; shadows && i < cascade_count; ++i) {
@@ -3726,7 +3818,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .pyramid_projection = camera.projection,
       .pyramid_near = scene.camera.near_distance,
     };
-    std::vector<Use> uses{
+    Uses uses{
       {impl.arguments, Access::storage},
       {impl.counts, Access::storage},
       {impl.draw_counts, Access::storage},
@@ -3785,13 +3877,41 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     impl.bounce(frame, state, *depth, rooms, looks_back ? past : Texture{}, continues, ray_uses, frame_data);
   }
   if (*occlusion) {
+    TextureDesc desc{
+      .format = Format::r32_float,
+      .width = std::max(width / 2, 1u),
+      .height = std::max(height / 2, 1u),
+      .mips = std::min(5u, static_cast<u32>(std::bit_width(std::min(width, height) | 2)) - 1),
+      .storage = true,
+      .name = "Picked depth",
+    };
+    auto picked = frame.temporary(desc);
+    if (!picked) {
+      return fail(picked.error());
+    }
+    {
+      auto pass = frame.compute({.name = "Pick", .uses = {{*depth, Access::sampled}, {*picked, Access::storage}}});
+      pass.bind(impl.pipelines.pick);
+      for (u32 i = 0; i < desc.mips; ++i) {
+        pass.constants(
+          EffectConstants{.source = device.sampled(*depth), .target = device.storage(*picked, i), .flag = i + 1});
+        pass.dispatch((std::max(desc.width >> i, 1u) + 7) / 8, (std::max(desc.height >> i, 1u) + 7) / 8);
+      }
+    }
     impl.effect(
       frame,
       "Occlusion",
       impl.pipelines.occlusion,
-      {{*depth, Access::sampled}, {*rough_occlusion, Access::storage}},
-      {.target = device.storage(*rough_occlusion), .depth = device.sampled(*depth), .size = target_size},
+      {{*depth, Access::sampled}, {*picked, Access::sampled}, {*rough_occlusion, Access::storage}},
+      {
+        .source = device.sampled(*picked),
+        .target = device.storage(*rough_occlusion),
+        .depth = device.sampled(*depth),
+        .flag = desc.mips,
+        .size = target_size,
+      },
       frame_data);
+    frame.release(*picked);
     impl.effect(
       frame,
       "Smooth occlusion",
@@ -3833,7 +3953,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     .frame_data = frame_data,
   };
   {
-    std::vector<Use> uses;
+    Uses uses;
     if (*occlusion) {
       uses.emplace_back(*occlusion, Access::sampled);
     }
@@ -3878,8 +3998,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     if (measures) {
       uses.emplace_back(impl.detail_buffer, Access::storage);
     }
-    auto begin = [&](const char *name, Load load, std::vector<ColorTarget> more = {}) {
-      std::vector<ColorTarget> colors{{.texture = *light, .load = load}, {.texture = *motion, .load = load}};
+    auto begin = [&](const char *name, Load load, List<ColorTarget, 8> more = {}) {
+      List<ColorTarget, 8> colors{{.texture = *light, .load = load}, {.texture = *motion, .load = load}};
       colors.insert(colors.end(), more.begin(), more.end());
       auto everything = uses;
       everything.insert(everything.end(), draws.begin(), draws.end());
@@ -3894,8 +4014,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     };
     /// From a surface shader on.
     auto draw_solid = [&](RenderPass &pass, u32 first_shader) {
-      draw_list(pass, &SurfacePipelines::surface, 0, 0, first_shader);
-      draw_list(pass, &SurfacePipelines::surface, 0, last_view, first_shader);
+      for (auto list : {0u, last_view}) {
+        for (u32 i = first_shader; i < shaders.size(); ++i) {
+          draw_with(pass, both_sides(shaders[i].surface), i, 0, list);
+        }
+      }
     };
     // The sky covers every pixel that no surface does.
     auto pass = begin("Surfaces", Load::discard);
@@ -3913,11 +4036,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       pass.end();
       pass = begin("Surfaces with skin", Load::load, {{.texture = *inside}, {.texture = *skins}});
       for (auto list : {0u, last_view}) {
-        auto &kinds = ray_mirrors ? impl.pipelines.traced_skin : impl.pipelines.surface_skin;
-        impl.draw_instances(pass, kinds, 0, 0, list, buckets(list), frame_data);
-        if (group_count) {
-          impl.draw_sets(pass, {kinds[0], kinds[1], kinds[0]}, 0, 0, list, set_buckets, frame_data);
-        }
+        auto &pair = ray_mirrors ? impl.pipelines.traced_skin : impl.pipelines.surface_skin;
+        draw_with(pass, both_sides(pair), 0, 0, list);
       }
       pass.end();
       uses.emplace_back(*inside, Access::sampled);
@@ -3968,7 +4088,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     for (u32 i = count; i < instances.size(); ++i) {
       auto &mesh = meshes[instances[i].mesh];
       auto &material = materials[instances[i].material];
-      if (pass.bind(shaders[material.bucket / 2].blended[(material.flags & two_sided_flag) != 0])) {
+      if (pass.bind(shaders[material.bucket / draw_kinds].blended[(material.flags & two_sided_flag) != 0])) {
         pass.draw_indexed(mesh.index_count[0], 1, mesh.first_index[0], 0, i);
       }
     }
@@ -3988,7 +4108,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   Vec2 moved{jitter.x * 0.5f * target_size.x, jitter.y * -0.5f * target_size.y};
   if (impl.options.antialiasing) {
     finished = state.history[(state.step + 1) % 2];
-    std::vector<Use> uses{
+    Uses uses{
       {*light, Access::sampled},
       {*motion, Access::sampled},
       {*depth, Access::sampled},
@@ -4073,7 +4193,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     }
   }
   {
-    std::vector<Use> uses{{finished, Access::sampled}};
+    Uses uses{{finished, Access::sampled}};
     if (*bloom) {
       uses.emplace_back(*bloom, Access::sampled);
     }
@@ -4100,7 +4220,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .frame_data = frame_data,
     });
   if (auto &generator = impl.options.frame_generator; generator && !view_handle) {
-    std::vector<Use> uses{{*depth, Access::sampled}, {*motion, Access::sampled}};
+    Uses uses{{*depth, Access::sampled}, {*motion, Access::sampled}};
     auto pass = frame.compute({.name = "Frame generation", .uses = uses});
     generator.record(
       generator.context,

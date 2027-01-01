@@ -23,12 +23,36 @@ float luminance(float3 color)
   return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
+// Every other pixel of a picture, every fourth and so on, as they are. What looks far around from each pixel finds them
+// close together in memory here.
+[numthreads(8, 8, 1)]
+void PickCS(uint3 id : SV_DispatchThreadID)
+{
+  Texture2D<float> source = ResourceDescriptorHeap[constants.source];
+  RWTexture2D<float> target = ResourceDescriptorHeap[constants.target];
+  target[id.xy] = source.Load(int3(id.xy << constants.flag, 0));
+}
+
+// The place of a pixel in view space, or of one beside it if it lies so many pixels away that this does not matter.
+float3 position_near(Texture2D<float> depths, Texture2D<float> picked, float2 uv, float away)
+{
+  // At most a tenth of the way off.
+  int level = min(int(log2(max(away, 1)) - 2.3), int(constants.flag));
+  if (level < 1) {
+    return view_position(depths, uv);
+  }
+  int2 last = (int2(constants.size) >> level) - 1;
+  int2 place = clamp(int2(uv * constants.size + exp2(level - 1)) >> level, 0, last);
+  return view_position(picked.Load(int3(place, level - 1)), ((place << level) + 0.5) / constants.size);
+}
+
 // How much of the sky nearby surfaces hide, found by walking over the depth in a few directions and measuring how
 // high the horizon rises on both sides.
 [numthreads(8, 8, 1)]
 void OcclusionCS(uint3 id : SV_DispatchThreadID)
 {
   Texture2D<float> depths = ResourceDescriptorHeap[constants.depth];
+  Texture2D<float> picked = ResourceDescriptorHeap[constants.source];
   RWTexture2D<float> target = ResourceDescriptorHeap[constants.target];
   float2 uv = (id.xy + 0.5) / constants.size;
   if (depths.SampleLevel(nearest_clamp, uv, 0) == 0) {
@@ -65,7 +89,8 @@ void OcclusionCS(uint3 id : SV_DispatchThreadID)
       float way = (s + frac(noise * 7 + 0.5)) / steps;
       way *= way;
       for (uint side = 0; side < 2; ++side) {
-        float3 apart = view_position(depths, uv + screen * way * (side ? 1 : -1)) - center;
+        float2 there = uv + screen * way * (side ? 1 : -1);
+        float3 apart = position_near(depths, picked, there, reach * way * constants.size.y) - center;
         float distance = length(apart);
         if (distance > 1e-4) {
           float fade = saturate(2 - 2 * distance / radius);

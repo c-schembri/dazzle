@@ -568,12 +568,12 @@ bool Device::uploads_finished() const
   return !last || state_->uploader.queue.completed() >= *last;
 }
 
-TextureDesc Device::description(Texture texture) const
+const TextureDesc &Device::description(Texture texture) const
 {
   return state_->texture(texture).desc;
 }
 
-BufferDesc Device::description(Buffer buffer) const
+const BufferDesc &Device::description(Buffer buffer) const
 {
   return state_->buffer(buffer).desc;
 }

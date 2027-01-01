@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dazzle/list.hpp>
 #include <dazzle/gpu/format.hpp>
 #include <dazzle/handle.hpp>
 #include <array>
@@ -178,5 +179,8 @@ struct Use {
   TextureRange range;
   Access access;
 };
+
+/// What a pass uses. Almost every pass finds room without the heap.
+using Uses = List<Use, 24>;
 
 } // namespace dazzle

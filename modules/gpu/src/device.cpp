@@ -534,18 +534,16 @@ void DeviceState::collect()
     slot.pending = false;
     completed_frame = number;
 
-    for (auto &read : slot.reads) {
-      std::vector<std::byte> bytes(read.row_size * read.rows);
-      for (u64 row = 0; row < read.rows; ++row) {
-        std::memcpy(bytes.data() + row * read.row_size, read.data + row * read.row_pitch, read.row_size);
-      }
-      reads.emplace(read.id, std::move(bytes));
-    }
+    reads.insert(
+      reads.end(),
+      std::make_move_iterator(slot.reads.begin()),
+      std::make_move_iterator(slot.reads.end()));
     slot.reads.clear();
 
     LARGE_INTEGER cpu_rate;
     QueryPerformanceFrequency(&cpu_rate);
-    timings.clear();
+    // Resizing keeps the names, and most frames have the same passes.
+    timings.resize(slot.pass_count);
     f64 rate[queue_count]{};
     for (u32 i = 0; i < queue_count; ++i) {
       u64 value = 0;
@@ -560,11 +558,16 @@ void DeviceState::collect()
         static_cast<f64>(base) * 1000.0 / static_cast<f64>(cpu_rate.QuadPart);
     };
     f64 first = 0;
-    for (std::size_t i = 0; i < slot.passes.size(); ++i) {
+    for (std::size_t i = 0; i < slot.pass_count; ++i) {
       auto &timed = slot.passes[i];
       auto start = moment(timed, 0);
       first = i ? std::min(first, start) : start;
-      timings.push_back({timed.name, start, moment(timed, 1) - start, timed.cpu_ms, timed.queue == compute_queue});
+      auto &out = timings[i];
+      out.name = timed.name;
+      out.start_ms = start;
+      out.gpu_ms = moment(timed, 1) - start;
+      out.cpu_ms = timed.cpu_ms;
+      out.async = timed.queue == compute_queue;
     }
     for (auto &timing : timings) {
       timing.start_ms -= first;
@@ -673,20 +676,57 @@ Result<void> Device::wait_idle()
 
 std::optional<std::vector<std::byte>> Device::read(Readback readback)
 {
-  return state_->read(readback);
+  std::vector<std::byte> bytes;
+  return state_->read(readback, bytes) ? std::optional(std::move(bytes)) : std::nullopt;
 }
 
-std::optional<std::vector<std::byte>> detail::DeviceState::read(Readback readback)
+bool Device::read(Readback readback, std::vector<std::byte> &out)
+{
+  return state_->read(readback, out);
+}
+
+detail::PendingRead detail::DeviceState::start_read(u64 size)
+{
+  {
+    std::scoped_lock lock(retire_mutex);
+    // Not in much more than it needs, or small reads would take the room of large ones.
+    auto found = std::ranges::find_if(spare_reads, [&](const PendingRead &spare) {
+      return spare.room >= size && spare.room <= size * 2;
+    });
+    if (found != spare_reads.end()) {
+      auto read = std::move(*found);
+      spare_reads.erase(found);
+      read.id = next_read++;
+      return read;
+    }
+  }
+  auto chunk = create_chunk(size, D3D12_HEAP_TYPE_READBACK);
+  if (!chunk) {
+    return {};
+  }
+  return {.id = next_read++, .allocation = chunk->allocation, .room = size, .data = chunk->data};
+}
+
+bool detail::DeviceState::read(Readback readback, std::vector<std::byte> &out)
 {
   collect();
   std::scoped_lock lock(retire_mutex);
-  auto found = reads.find(readback.id);
+  auto found = std::ranges::find(reads, readback.id, &PendingRead::id);
   if (found == reads.end()) {
-    return std::nullopt;
+    return false;
   }
-  auto bytes = std::move(found->second);
+  auto &read = *found;
+  out.resize(read.row_size * read.rows);
+  for (u64 row = 0; row < read.rows; ++row) {
+    std::memcpy(out.data() + row * read.row_size, read.data + row * read.row_pitch, read.row_size);
+  }
+  constexpr std::size_t kept = 8;
+  if (spare_reads.size() == kept) {
+    spare_reads.erase(spare_reads.begin());
+  }
+  spare_reads.push_back(std::move(read));
   reads.erase(found);
-  return bytes;
+  return true;
 }
 
 std::vector<PassTiming> Device::timings() const

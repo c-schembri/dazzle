@@ -13,7 +13,7 @@ dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleV
 dazzle_add_shaders(dazzle_render SOURCE shaders/clouds.hlsl ENTRIES CloudNoiseCS CloudsCS CloudsPS CloudShadowCS CloudVolumeCS
   EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS EMBED)
-dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
+dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES PickCS OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
   HistogramCS ExposureCS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SUFFIX Traced EMBED)

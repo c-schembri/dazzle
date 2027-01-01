@@ -4,8 +4,10 @@
 
 using namespace dazzle;
 
+static const uint plane_limit = 12;
+
 struct CullView {
-  float4 planes[6];
+  float4 planes[plane_limit];
   // Pixels that one metre covers at a distance of one metre, over the error in pixels that is fine.
   float level_scale;
   // 0 looks only at the planes. 1 leaves out what was hidden in the last picture, and notes it. 2 looks at what was
@@ -20,6 +22,9 @@ struct CullView {
   float2 pyramid_projection;
   float2 pyramid_size;
   float pyramid_near;
+  // What is nearer to the camera than this casts shadows with the detail that it has here, because the texels of this
+  // view cannot show more.
+  float coarse;
 };
 
 ConstantBuffer<CullView> view : register(b2);
@@ -70,7 +75,7 @@ float largest_scale(float3x4 transform)
 
 bool outside(float3 center, float radius)
 {
-  for (uint i = 0; i < 6; ++i) {
+  for (uint i = 0; i < plane_limit; ++i) {
     if (dot(view.planes[i], float4(center, 1)) < -radius) {
       return true;
     }

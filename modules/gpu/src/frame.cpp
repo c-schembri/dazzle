@@ -147,13 +147,23 @@ bool is_writing(D3D12_RESOURCE_STATES state)
   return (state & writes) != 0;
 }
 
+void FrameState::begin()
+{
+  pass_count = 0;
+  batch_count = 0;
+  std::ranges::fill(open, no_index);
+  std::ranges::fill(waited, 0ull);
+  presents.clear();
+  temporaries.clear();
+}
+
 PassState &FrameState::create_pass(std::string_view name, QueueKind queue)
 {
-  auto &pass = *passes.emplace_back(std::make_unique<PassState>());
-  pass.frame = this;
-  pass.name = name;
-  pass.queue = queue;
-  pass.started = time_ticks();
+  if (pass_count == passes.size()) {
+    passes.push_back(std::make_unique<PassState>());
+  }
+  auto &pass = *passes[pass_count++];
+  pass.begin(*this, name, queue);
 
   auto &lists = slot.lists[queue];
   auto index = slot.lists_used[queue]++;
@@ -179,7 +189,10 @@ PassState &FrameState::create_pass(std::string_view name, QueueKind queue)
     pass.list = nullptr;
     return pass;
   }
-  pass.list->SetName(wide(name).c_str());
+  if (auto &known = lists[index].name; known != name) {
+    known = name;
+    pass.list->SetName(wide(name).c_str());
+  }
   ID3D12DescriptorHeap *heaps[] = {device.views.Get(), device.samplers.Get()};
   pass.list->SetDescriptorHeaps(2, heaps);
   pass.list->SetComputeRootSignature(device.root.Get());
@@ -228,7 +241,7 @@ void FrameState::need(BufferObject &buffer, D3D12_RESOURCE_STATES state)
   buffer.needed |= state;
 }
 
-void FrameState::need(const std::vector<Use> &uses, QueueKind queue)
+void FrameState::need(std::span<const Use> uses, QueueKind queue)
 {
   for (auto &use : uses) {
     auto state = native_access(use.access, queue);
@@ -269,8 +282,15 @@ void FrameState::put_in_batch(PassState &pass, u64 wait)
     waited[queue] = wait;
   }
   if (open[queue] == no_index) {
-    open[queue] = static_cast<u32>(batches.size());
-    batches.push_back({.queue = queue, .number = ++device.queues[queue].last, .wait = waits ? wait : 0});
+    open[queue] = static_cast<u32>(batch_count);
+    if (batch_count == batches.size()) {
+      batches.emplace_back();
+    }
+    auto &fresh = batches[batch_count++];
+    fresh.queue = queue;
+    fresh.number = ++device.queues[queue].last;
+    fresh.wait = waits ? wait : 0;
+    fresh.passes.clear();
   }
   auto &batch = batches[open[queue]];
   batch.passes.push_back(&pass);
@@ -280,7 +300,7 @@ void FrameState::put_in_batch(PassState &pass, u64 wait)
 PassState &FrameState::place(std::string_view name, QueueKind queue, bool timed)
 {
   auto other = queue == graphics_queue ? compute_queue : graphics_queue;
-  std::vector<D3D12_RESOURCE_BARRIER> barriers;
+  barriers.clear();
   auto alias = [&](TextureObject &texture) {
     if (texture.aliased) {
       D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
@@ -292,7 +312,7 @@ PassState &FrameState::place(std::string_view name, QueueKind queue, bool timed)
   u64 wait = 0;
   if (queue == compute_queue) {
     // What only the graphics queue can do happens there first, in a pass of its own.
-    std::vector<TextureObject *> fixes;
+    fixes.clear();
     u64 fix_wait = 0;
     for (auto *texture : used_textures) {
       if (texture_changes(*texture).graphics) {
@@ -399,10 +419,17 @@ PassState &FrameState::place(std::string_view name, QueueKind queue, bool timed)
   if (!pass.list) {
     return pass;
   }
-  if (timed && slot.passes.size() < timing_limit) {
+  if (timed && slot.pass_count < timing_limit) {
     pass.timed = true;
-    pass.timing = static_cast<u32>(slot.passes.size());
-    slot.passes.push_back({.name = pass.name, .queue = queue, .query = pass.timing * 2});
+    pass.timing = static_cast<u32>(slot.pass_count++);
+    if (pass.timing == slot.passes.size()) {
+      slot.passes.emplace_back();
+    }
+    auto &measured = slot.passes[pass.timing];
+    measured.name = pass.name;
+    measured.queue = queue;
+    measured.query = pass.timing * 2;
+    measured.cpu_ms = 0;
     pass.list->EndQuery(slot.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, pass.timing * 2);
   }
   if (!barriers.empty()) {
@@ -447,8 +474,8 @@ std::pair<ID3D12Resource *, u64> FrameState::locate(const FrameMemory &memory)
 
 Result<void> FrameState::submit()
 {
-  for (auto handle : std::exchange(temporaries, {})) {
-    release(handle);
+  while (!temporaries.empty()) {
+    release(temporaries.back());
   }
   bool presents_something = false;
   for (auto *presenter : presents) {
@@ -463,7 +490,7 @@ Result<void> FrameState::submit()
   if (presents_something) {
     place("Present", graphics_queue, false).finish();
   }
-  for (auto &pass : passes) {
+  for (auto &pass : made()) {
     require(pass->ended, "A Pass still existed when its frame was submitted");
   }
 
@@ -471,8 +498,8 @@ Result<void> FrameState::submit()
   Result<void> result = uploaded ? Result<void>{} : fail(uploaded.error());
   bool wait_for_upload[queue_count];
   std::ranges::fill(wait_for_upload, uploaded && device.uploader.queue.completed() < *uploaded);
-  std::vector<ID3D12CommandList *> lists;
-  for (auto &batch : batches) {
+  for (std::size_t i = 0; i < batch_count; ++i) {
+    auto &batch = batches[i];
     auto &queue = device.queues[batch.queue];
     auto &other = device.queues[batch.queue == graphics_queue ? compute_queue : graphics_queue];
     if (std::exchange(wait_for_upload[batch.queue], false)) {
@@ -481,14 +508,14 @@ Result<void> FrameState::submit()
     if (batch.wait) {
       queue.queue->Wait(other.fence.Get(), batch.wait);
     }
-    lists.clear();
+    submitted.clear();
     for (auto *pass : batch.passes) {
       if (pass->list) {
-        lists.push_back(pass->list);
+        submitted.push_back(pass->list);
       }
     }
-    if (!lists.empty()) {
-      queue.queue->ExecuteCommandLists(static_cast<UINT>(lists.size()), lists.data());
+    if (!submitted.empty()) {
+      queue.queue->ExecuteCommandLists(static_cast<UINT>(submitted.size()), submitted.data());
     }
     if (auto signalled = device.checked(queue.queue->Signal(queue.fence.Get(), batch.number)); !signalled) {
       result = signalled;
@@ -512,6 +539,26 @@ Result<void> FrameState::submit()
     return fail(Errc::device_lost);
   }
   return result;
+}
+
+void PassState::begin(FrameState &owner, std::string_view text, QueueKind where)
+{
+  frame = &owner;
+  name = text;
+  queue = where;
+  list = nullptr;
+  batch = 0;
+  ended = false;
+  ready = false;
+  rays = nullptr;
+  graph = nullptr;
+  timed = false;
+  timing = 0;
+  started = time_ticks();
+  cpu_ms = 0;
+  after.clear();
+  resolves.clear();
+  local = {};
 }
 
 void PassState::finish()
@@ -569,7 +616,7 @@ Result<Frame> Device::begin_frame()
     return fail(Errc::device_lost);
   }
   slot.number = number;
-  slot.passes.clear();
+  slot.pass_count = 0;
   slot.color_count = 0;
   slot.depth_count = 0;
   for (auto &used : slot.lists_used) {
@@ -589,7 +636,11 @@ Result<Frame> Device::begin_frame()
   ++state.pass;
   state.allocator->SetCurrentFrameIndex(static_cast<UINT>(number));
   state.trim_temporaries();
-  return Frame(new detail::FrameState{state, slot});
+  if (!slot.frame) {
+    slot.frame.reset(new detail::FrameState{state, slot});
+  }
+  slot.frame->begin();
+  return Frame(slot.frame.get());
 }
 
 Result<void> Device::submit(Frame frame)
@@ -600,10 +651,10 @@ Result<void> Device::submit(Frame frame)
 
 Result<void> Frame::finish()
 {
-  std::unique_ptr<detail::FrameState> state(std::exchange(state_, nullptr));
+  auto *state = std::exchange(state_, nullptr);
   auto result = state->submit();
   // Only now has every pass reported how long it took to record.
-  for (auto &pass : state->passes) {
+  for (auto &pass : state->made()) {
     if (pass->timed) {
       state->slot.passes[pass->timing].cpu_ms = pass->cpu_ms;
     }
@@ -630,15 +681,26 @@ u64 Frame::number() const noexcept
 
 RenderPass Frame::render(const RenderPassDesc &desc)
 {
-  return std::move(render_parallel(desc, 1).front());
+  detail::PassState *pass = nullptr;
+  state_->render(desc, {&pass, 1});
+  return RenderPass(pass);
 }
 
 std::vector<RenderPass> Frame::render_parallel(const RenderPassDesc &desc, u32 pieces)
 {
-  using namespace detail;
-  auto &frame = *state_;
-  auto &device = frame.device;
-  auto &slot = frame.slot;
+  std::vector<detail::PassState *> made(pieces);
+  state_->render(desc, made);
+  std::vector<RenderPass> out;
+  for (auto *pass : made) {
+    out.push_back(RenderPass(pass));
+  }
+  return out;
+}
+
+void detail::FrameState::render(const RenderPassDesc &desc, std::span<PassState *> out)
+{
+  auto &frame = *this;
+  auto pieces = out.size();
   require(pieces > 0, "A render pass needs at least one piece");
   require(desc.colors.size() <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, "A render pass has at most 8 colour targets");
 
@@ -712,11 +774,10 @@ std::vector<RenderPass> Frame::render_parallel(const RenderPassDesc &desc, u32 p
     device.device->CreateDepthStencilView(texture.resource.Get(), &view, depth);
   }
 
-  std::vector<RenderPass> out;
-  for (u32 piece = 0; piece < pieces; ++piece) {
+  for (std::size_t piece = 0; piece < pieces; ++piece) {
     auto &pass = piece ? frame.place(std::format("{} {}", desc.name, piece), graphics_queue)
                        : frame.place(desc.name, graphics_queue);
-    out.push_back(RenderPass(&pass));
+    out[piece] = &pass;
     auto *list = pass.list;
     if (!list) {
       continue;
@@ -749,12 +810,14 @@ std::vector<RenderPass> Frame::render_parallel(const RenderPassDesc &desc, u32 p
     }
     list
       ->OMSetRenderTargets(static_cast<UINT>(desc.colors.size()), colors, FALSE, desc.depth.texture ? &depth : nullptr);
-    out.back().viewport({.width = static_cast<f32>(width), .height = static_cast<f32>(height)});
-    out.back().scissor(0, 0, width, height);
+    D3D12_VIEWPORT viewport{0, 0, static_cast<f32>(width), static_cast<f32>(height), 0, 1};
+    list->RSSetViewports(1, &viewport);
+    D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    list->RSSetScissorRects(1, &scissor);
   }
 
   // The last piece averages the samples once everything has been drawn.
-  auto &last = *frame.passes.back();
+  auto &last = *out.back();
   for (auto &target : desc.colors) {
     if (!target.resolve) {
       continue;
@@ -773,7 +836,6 @@ std::vector<RenderPass> Frame::render_parallel(const RenderPassDesc &desc, u32 p
     });
     source.states[index] = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
   }
-  return out;
 }
 
 ComputePass Frame::compute(const PassDesc &desc)
@@ -835,29 +897,25 @@ Readback Frame::read_back(Texture texture, u32 mip, u32 layer)
   detail::TextureCopy copy;
   bool planned = copy.plan(object.desc, {.mip = mip, .layer = layer}, ~0ull, 0) && object.desc.samples == 1;
   detail::require(planned, "This level or layer does not exist, or the texture is multisampled");
-  auto chunk = device.create_chunk(copy.size, D3D12_HEAP_TYPE_READBACK);
-  if (!chunk) {
+  auto read = device.start_read(copy.size);
+  if (!read.allocation) {
     return {};
   }
   state_->need(object, {mip, 1, layer, 1}, D3D12_RESOURCE_STATE_COPY_SOURCE);
   auto &pass = state_->place("Read back", detail::graphics_queue);
   if (pass.list) {
-    D3D12_TEXTURE_COPY_LOCATION to{chunk->allocation->GetResource(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    D3D12_TEXTURE_COPY_LOCATION to{read.allocation->GetResource(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
     to.PlacedFootprint = copy.footprint(0);
     D3D12_TEXTURE_COPY_LOCATION from{object.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     from.SubresourceIndex = mip + layer * object.desc.mips;
     pass.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
   }
   pass.finish();
-  Readback readback{device.next_read++};
-  state_->slot.reads.push_back({
-    .id = readback.id,
-    .allocation = chunk->allocation,
-    .data = chunk->data,
-    .row_size = copy.row_size,
-    .row_pitch = copy.pitch,
-    .rows = static_cast<u64>(copy.rows) * copy.region.depth,
-  });
+  read.row_size = copy.row_size;
+  read.row_pitch = copy.pitch;
+  read.rows = static_cast<u64>(copy.rows) * copy.region.depth;
+  Readback readback{read.id};
+  state_->slot.reads.push_back(std::move(read));
   return readback;
 }
 
@@ -867,19 +925,21 @@ Readback Frame::read_back(Buffer buffer, u64 offset, u64 size)
   auto &object = device.buffer(buffer);
   detail::require(offset < object.desc.size, "This part of the buffer does not exist");
   size = std::min(size, object.desc.size - offset);
-  auto chunk = device.create_chunk(size, D3D12_HEAP_TYPE_READBACK);
-  if (!chunk) {
+  auto read = device.start_read(size);
+  if (!read.allocation) {
     return {};
   }
   state_->need(object, D3D12_RESOURCE_STATE_COPY_SOURCE);
   auto &pass = state_->place("Read back", detail::graphics_queue);
   if (pass.list) {
-    pass.list->CopyBufferRegion(chunk->allocation->GetResource(), 0, object.resource.Get(), offset, size);
+    pass.list->CopyBufferRegion(read.allocation->GetResource(), 0, object.resource.Get(), offset, size);
   }
   pass.finish();
-  Readback readback{device.next_read++};
-  state_->slot.reads.push_back(
-    {.id = readback.id, .allocation = chunk->allocation, .data = chunk->data, .row_size = size, .row_pitch = size});
+  read.row_size = size;
+  read.row_pitch = size;
+  read.rows = 1;
+  Readback readback{read.id};
+  state_->slot.reads.push_back(std::move(read));
   return readback;
 }
 

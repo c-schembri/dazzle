@@ -89,6 +89,72 @@ CameraView camera_view(const Camera &camera, f32 aspect)
   return out;
 }
 
+// The part of a view between two distances, with everything between it and the sun.
+std::array<Vec4, plane_limit> caster_planes(
+  const Camera &camera,
+  Vec2 slopes,
+  f32 begin,
+  f32 end,
+  Vec3 toward,
+  f32 margin)
+{
+  auto right = rotate(camera.rotation, {1, 0, 0});
+  auto up = rotate(camera.rotation, {0, 1, 0});
+  auto forward = rotate(camera.rotation, {0, 0, -1});
+  // From the camera, where numbers are small and exact. Bit 0 is right, bit 1 is up and bit 2 is far.
+  std::array<Vec3, 8> corners;
+  Vec3 middle{};
+  for (u32 i = 0; i < 8; ++i) {
+    auto distance = i & 4 ? end : begin;
+    corners[i] =
+      (forward + right * (i & 1 ? slopes.x : -slopes.x) + up * (i & 2 ? slopes.y : -slopes.y)) * distance;
+    middle = middle + corners[i] * 0.125f;
+  }
+  std::array<Vec4, plane_limit> out{};
+  u32 count = 0;
+  auto add = [&](Vec3 normal, Vec3 through) {
+    if (dot(normal, middle - through) < 0) {
+      normal = normal * -1;
+    }
+    out[count++] = {normal.x, normal.y, normal.z, margin - dot(normal, through) - dot(normal, camera.position)};
+  };
+  // For each axis the side at its low end, and the one at its high end.
+  bool open[3][2];
+  for (u32 axis = 0; axis < 3; ++axis) {
+    auto a = 1u << (axis + 1) % 3;
+    auto b = 1u << (axis + 2) % 3;
+    for (u32 high = 0; high < 2; ++high) {
+      auto from = high << axis;
+      // Across both diagonals.
+      auto normal = normalize(cross(corners[from | a | b] - corners[from], corners[from | a] - corners[from | b]));
+      normal = dot(normal, middle - corners[from]) < 0 ? normal * -1 : normal;
+      // Whatever lies towards the sun is still inside.
+      open[axis][high] = dot(normal, toward) >= 0;
+      if (open[axis][high]) {
+        add(normal, corners[from]);
+      }
+    }
+  }
+  // Where a side that the sun shines through meets one that it does not, a plane towards the sun joins them.
+  for (u32 axis = 0; axis < 3; ++axis) {
+    auto a = (axis + 1) % 3;
+    auto b = (axis + 2) % 3;
+    for (u32 i = 0; i < 4; ++i) {
+      auto at_a = i & 1;
+      auto at_b = i >> 1;
+      if (open[a][at_a] == open[b][at_b]) {
+        continue;
+      }
+      auto from = at_a << a | at_b << b;
+      auto normal = cross(corners[from | 1u << axis] - corners[from], toward);
+      if (auto size = length(normal); size > 1e-6f) {
+        add(normal * (1 / size), corners[from]);
+      }
+    }
+  }
+  return out;
+}
+
 void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out)
 {
   constexpr f32 near_distance = 0.02f;
@@ -157,12 +223,8 @@ std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect
       {right.z * s, up.z * s, toward.z * s / 2, 0},
       {-x * s, -y * s, 0.5f - z * s / 2, 1},
     }};
-    auto rx = row(out[i].matrix, 0);
-    auto ry = row(out[i].matrix, 1);
-    auto rz = row(out[i].matrix, 2);
-    auto rw = row(out[i].matrix, 3);
-    out[i].planes =
-      {plane(rx, 1, rw), plane(rx, -1, rw), plane(ry, 1, rw), plane(ry, -1, rw), plane(rz, 1, {}), everything};
+    // A few texels more, because lookups move along the normal and reach the texels around that.
+    out[i].planes = caster_planes(camera, {half * aspect, half}, begin, end, toward, 6 * texel);
     out[i].texel = texel;
     out[i].end = end;
     begin = end;

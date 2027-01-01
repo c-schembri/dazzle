@@ -9,12 +9,13 @@ struct CameraView {
   Matrix view;
   Matrix view_projection;
   Vec2 projection;
-  std::array<Vec4, 6> planes;
+  std::array<Vec4, plane_limit> planes;
 };
 
 struct Cascade {
   Matrix matrix;
-  std::array<Vec4, 6> planes;
+  /// Around everything that can cast a shadow into this part of the view.
+  std::array<Vec4, plane_limit> planes;
   /// Size of a texel in the world.
   f32 texel = 0;
   /// Distance along the view where the next cascade begins.

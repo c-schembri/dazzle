@@ -217,6 +217,8 @@ struct WorkGraphObject {
 struct CommandList {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList6> list;
+  /// What it was last called.
+  std::string name;
 };
 
 /// Mapped memory in an upload heap.
@@ -231,6 +233,8 @@ struct UploadChunk {
 struct PendingRead {
   u64 id = 0;
   ComPtr<D3D12MA::Allocation> allocation;
+  /// What fits in there.
+  u64 room = 0;
   std::byte *data = nullptr;
   u64 row_size = 0;
   u64 row_pitch = 0;
@@ -244,6 +248,8 @@ struct TimedPass {
   u32 query = 0;
   f64 cpu_ms = 0;
 };
+
+struct FrameState;
 
 /// Everything that is reused once the GPU has finished a frame.
 struct FrameSlot {
@@ -263,10 +269,13 @@ struct FrameSlot {
   ComPtr<ID3D12QueryHeap> queries;
   ComPtr<D3D12MA::Allocation> query_results;
   const u64 *query_data = nullptr;
+  /// As in FrameState, more than there are now.
   std::vector<TimedPass> passes;
+  std::size_t pass_count = 0;
   u64 gpu_clock[queue_count]{};
   u64 cpu_clock[queue_count]{};
   std::vector<PendingRead> reads;
+  std::unique_ptr<FrameState> frame;
 };
 
 /// Something to let go of once the GPU has finished with it.
@@ -314,6 +323,8 @@ struct TemporaryHeap {
   u64 size = 0;
   /// By offset, and never touching.
   std::vector<Hole> holes;
+  /// For trim_temporaries().
+  bool needed = false;
 };
 
 /// A temporary texture that is kept, because most frames ask for the same ones.
@@ -384,7 +395,9 @@ struct DeviceState {
   mutable std::mutex retire_mutex;
   u64 completed_frame = 0;
   std::vector<Retired> retired;
-  std::unordered_map<u64, std::vector<std::byte>> reads;
+  std::vector<PendingRead> reads;
+  /// Memory of reads that the program has taken, for the next ones.
+  std::vector<PendingRead> spare_reads;
   std::vector<PassTiming> timings;
   std::atomic<u64> next_read = 1;
 
@@ -468,7 +481,9 @@ struct DeviceState {
   /// Let go of what the GPU has finished with.
   void collect();
   /// See Device::read().
-  std::optional<std::vector<std::byte>> read(Readback readback);
+  bool read(Readback readback, std::vector<std::byte> &out);
+  /// Memory for this many bytes from the GPU, or none.
+  PendingRead start_read(u64 size);
   Result<void> wait_idle();
   /// Forget temporaries that recent frames did not need.
   void trim_temporaries();
@@ -502,7 +517,7 @@ struct Presenter {
   virtual Result<void> present() = 0;
   virtual Texture current() const = 0;
   /// What else is read while presenting.
-  virtual std::vector<Texture> overlays() const = 0;
+  virtual std::span<const Texture> overlays() = 0;
 };
 
 struct PassState {
@@ -539,6 +554,8 @@ struct PassState {
     return list && !ended;
   }
 
+  /// Become the next pass.
+  void begin(FrameState &owner, std::string_view text, QueueKind where);
   void finish();
 };
 
@@ -550,11 +567,16 @@ struct Batch {
   std::vector<PassState *> passes;
 };
 
+/// A frame that is being made. Each slot keeps its own, with all lists at the sizes that they once grew to, so that
+/// frames like those before them need nothing from the heap.
 struct FrameState {
   DeviceState &device;
   FrameSlot &slot;
+  /// The first ones belong to this frame, and the others wait for a longer one.
   std::vector<std::unique_ptr<PassState>> passes;
+  std::size_t pass_count = 0;
   std::vector<Batch> batches;
+  std::size_t batch_count = 0;
   /// The batch of each queue that still takes passes.
   u32 open[queue_count]{no_index, no_index};
   /// What each queue has already waited for on the other one.
@@ -564,16 +586,30 @@ struct FrameState {
   /// What the pass that is being made uses.
   std::vector<TextureObject *> used_textures;
   std::vector<BufferObject *> used_buffers;
+  /// Only for the length of a call.
+  std::vector<D3D12_RESOURCE_BARRIER> barriers;
+  std::vector<TextureObject *> fixes;
+  std::vector<ID3D12CommandList *> submitted;
+
+  /// Forget the last frame, but not the memory.
+  void begin();
+
+  std::span<const std::unique_ptr<PassState>> made() const
+  {
+    return {passes.data(), pass_count};
+  }
 
   PassState &create_pass(std::string_view name, QueueKind queue);
   void need(TextureObject &texture, const TextureRange &range, D3D12_RESOURCE_STATES state);
   void need(BufferObject &buffer, D3D12_RESOURCE_STATES state);
-  void need(const std::vector<Use> &uses, QueueKind queue);
+  void need(std::span<const Use> uses, QueueKind queue);
   /// Start over when a pass cannot be made after all.
   void forget_uses();
   /// Work out the order and the barriers for everything that was needed, put the pass in a batch and start recording.
   PassState &place(std::string_view name, QueueKind queue, bool timed = true);
   void put_in_batch(PassState &pass, u64 wait);
+  /// Begin a render pass in as many pieces as there is room for.
+  void render(const RenderPassDesc &desc, std::span<PassState *> out);
   Result<Texture> temporary(const TextureDesc &desc);
   void release(Texture texture);
   FrameMemory allocate(std::size_t size, std::size_t alignment);

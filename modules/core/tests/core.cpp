@@ -1,8 +1,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 #include <dazzle/core/detail/pool.hpp>
+#include <dazzle/list.hpp>
 #include <dazzle/result.hpp>
 #include <dazzle/workers.hpp>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <vector>
 
@@ -15,6 +18,28 @@ TEST_CASE("errors compare with their code and have a message")
   CHECK(result.error() == Errc::device_lost);
   CHECK_FALSE(result.error().message().empty());
   CHECK(detail::native_error(static_cast<long>(0x887A0005)) == Errc::device_lost);
+}
+
+TEST_CASE("a list keeps its values when it outgrows itself, is copied and is moved")
+{
+  List<int, 4> list{1, 2, 3};
+  list.push_back(4);
+  // From the list itself, while it grows.
+  list.push_back(list[0]);
+  CHECK(std::ranges::equal(list, std::array{1, 2, 3, 4, 1}));
+  auto copy = list;
+  copy.emplace_back(9);
+  CHECK(list.size() == 5);
+  auto moved = std::move(copy);
+  CHECK(moved.back() == 9);
+  CHECK(copy.empty());
+  copy = {7, 8};
+  moved = std::move(copy);
+  CHECK(std::ranges::equal(moved, std::array{7, 8}));
+  std::vector<int> others{5, 6};
+  moved = others;
+  moved.insert(moved.end(), list.begin(), list.end());
+  CHECK(std::ranges::equal(moved, std::array{5, 6, 1, 2, 3, 4, 1}));
 }
 
 TEST_CASE("a handle goes stale when its object is removed")

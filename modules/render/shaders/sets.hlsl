@@ -87,14 +87,19 @@ bool look_at(uint set_index, InstanceSet set, uint index)
   float radius = model.radius * scale;
   StructuredBuffer<Part> parts = ResourceDescriptorHeap[frame.parts];
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
+  float last = 0;
   for (uint i = 0; i < model.part_count; ++i) {
-    radius = max(radius, model.radius * scale + materials[parts[model.first_part + i].material].reach);
+    Part part = parts[model.first_part + i];
+    radius = max(radius, model.radius * scale + materials[part.material].reach);
+    last = part.shadows ? max(last, part.far) : last;
   }
   if (outside(center, radius)) {
     return false;
   }
   float3 position = float3(instance.transform[0].w, instance.transform[1].w, instance.transform[2].w);
   float distance = length(position - frame.camera) / max(scale, 1e-6);
+  // Never so coarse that nothing is left.
+  distance = max(distance, min(view.coarse / max(scale, 1e-6), last * 0.999));
   bool checked = false;
   for (uint i = 0; i < model.part_count; ++i) {
     Part part = parts[model.first_part + i];
@@ -165,9 +170,11 @@ void FindCS(uint index : SV_GroupIndex, uint group_id : SV_GroupID)
   }
 }
 
-// Once for each view: give each draw a place in the sorted list.
-[numthreads(1, 1, 1)]
-void ArrangeCS(uint group : SV_GroupID)
+groupshared uint block[64];
+
+// One group for each view: give each draw a place in the sorted list, 64 of them at a time.
+[numthreads(64, 1, 1)]
+void ArrangeCS(uint index : SV_GroupIndex, uint group : SV_GroupID)
 {
   uint this_view = constants.view + group;
   RWStructuredBuffer<uint> counts = ResourceDescriptorHeap[constants.counts];
@@ -179,19 +186,33 @@ void ArrangeCS(uint group : SV_GroupID)
   uint first = this_view * constants.draw_count;
   uint next = this_view * constants.limit;
   uint triangles = 0;
-  for (uint i = 0; i < constants.draw_count; ++i) {
-    uint count = places[first + i];
-    DrawArguments draw = {draws[i].index_count, count, draws[i].first_index, 0, next};
-    arguments[first + i] = draw;
-    places[first + i] = next;
-    next += count;
-    triangles += count * (draw.index_count / 3);
+  for (uint start = 0; start < constants.draw_count; start += 64) {
+    uint i = start + index;
+    uint count = i < constants.draw_count ? places[first + i] : 0;
+    block[index] = count;
+    GroupMemoryBarrierWithGroupSync();
+    uint before = 0;
+    uint all = 0;
+    for (uint j = 0; j < 64; ++j) {
+      before += j < index ? block[j] : 0;
+      all += block[j];
+    }
+    if (i < constants.draw_count) {
+      DrawArguments draw = {draws[i].index_count, count, draws[i].first_index, 0, next + before};
+      arguments[first + i] = draw;
+      places[first + i] = next + before;
+      triangles += count * (draw.index_count / 3);
+    }
+    next += all;
+    GroupMemoryBarrierWithGroupSync();
   }
-  uint found = counts[this_view];
-  dispatches[this_view] = uint3((min(found, constants.limit) + 63) / 64, 1, 1);
-  totals[this_view].instances += min(found, constants.limit);
-  totals[this_view].triangles += triangles;
-  totals[this_view].lost = found - min(found, constants.limit);
+  InterlockedAdd(totals[this_view].triangles, triangles);
+  if (!index) {
+    uint found = counts[this_view];
+    dispatches[this_view] = uint3((min(found, constants.limit) + 63) / 64, 1, 1);
+    totals[this_view].instances += min(found, constants.limit);
+    totals[this_view].lost = found - min(found, constants.limit);
+  }
 }
 
 [numthreads(64, 1, 1)]

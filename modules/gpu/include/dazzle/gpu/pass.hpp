@@ -44,18 +44,19 @@ struct DepthTarget {
 };
 
 struct RenderPassDesc {
-  std::string name;
-  std::vector<ColorTarget> colors;
+  /// Read when the pass is made, as all of this.
+  std::string_view name;
+  List<ColorTarget, 8> colors;
   DepthTarget depth;
-  std::vector<Use> uses;
+  Uses uses;
   /// Width and height if there is no target at all.
   u32 width = 0;
   u32 height = 0;
 };
 
 struct PassDesc {
-  std::string name;
-  std::vector<Use> uses;
+  std::string_view name;
+  Uses uses;
   /// Run beside the graphics work on the compute queue. Only compute passes may ask for it.
   bool async = false;
 };

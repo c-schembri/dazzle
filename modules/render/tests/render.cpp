@@ -58,6 +58,43 @@ TEST_CASE("the sun lights surfaces, and a box casts its shadow on the floor")
   CHECK(studio.draw(scene).at(0.5f - 4 / 21.85f, 0.5f, 0) > 130);
 }
 
+TEST_CASE("the maps of the sun keep everything that casts a shadow into the view, and little else")
+{
+  Vec3 directions[] = {{1, 1, 0}, {-0.3f, 0.2f, -1}, {0, 1, 0}, {0.1f, 0.05f, 1}, {-1, 0.4f, 0.6f}};
+  Vec3 looks[] = {{0, 0, -1}, {1, -0.4f, 0}, {-0.5f, 0.3f, 0.7f}, {0.1f, -1, 0}};
+  Vec3 from{400, 30, -900};
+  for (auto toward : directions) {
+    for (auto look : looks) {
+      Camera camera{.position = from, .rotation = look_at({}, look), .field_of_view = 1};
+      auto cascades = detail::sun_cascades(camera, 1.5f, {.direction = toward, .shadow_distance = 300}, 1024);
+      auto holds = [&](u32 cascade, Vec3 place) {
+        return std::ranges::all_of(cascades[cascade].planes, [&](const Vec4 &plane) {
+          return dot({plane.x, plane.y, plane.z}, place) + plane.w >= 0;
+        });
+      };
+      auto begin = camera.near_distance;
+      for (u32 i = 0; i < detail::cascade_count; ++i) {
+        for (u32 corner = 0; corner < 27; ++corner) {
+          auto at = [&](u32 number) {
+            return static_cast<f32>(number % 3) / 2;
+          };
+          auto distance = begin + (cascades[i].end - begin) * at(corner / 9);
+          auto slope = std::tan(0.5f);
+          Vec3 seen{(at(corner) * 2 - 1) * slope * 1.5f, (at(corner / 3) * 2 - 1) * slope, -1};
+          auto place = from + rotate(camera.rotation, seen) * distance;
+          for (f32 away : {0.0f, 1.0f, 50.0f, 2000.0f}) {
+            CHECK(holds(i, place + normalize(toward) * away));
+          }
+        }
+        // Behind everything that it sees, with the sun in the back of that.
+        auto middle = from + rotate(camera.rotation, {0, 0, -1}) * ((begin + cascades[i].end) / 2);
+        CHECK_FALSE(holds(i, middle - normalize(toward) * (cascades[i].end * 3)));
+        begin = cascades[i].end;
+      }
+    }
+  }
+}
+
 TEST_CASE("the GPU draws only what is in view")
 {
   Studio studio;

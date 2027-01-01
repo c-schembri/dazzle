@@ -2,6 +2,7 @@
 #pragma once
 
 #include <dazzle/handle.hpp>
+#include <dazzle/list.hpp>
 #include <dazzle/log.hpp>
 #include <dazzle/result.hpp>
 #include <dazzle/types.hpp>

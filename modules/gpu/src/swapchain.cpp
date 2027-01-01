@@ -77,6 +77,9 @@ struct Swapchain::Impl final : detail::Presenter {
     return device.capabilities.tearing ? flags | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : flags;
   }
 
+  /// For overlays().
+  List<Texture, 4> shown;
+
   Result<void> open();
   /// Let go of the pictures at once, which a swap chain wants before it changes.
   void release();
@@ -89,15 +92,15 @@ struct Swapchain::Impl final : detail::Presenter {
     return acquired;
   }
 
-  std::vector<Texture> overlays() const override
+  std::span<const Texture> overlays() override
   {
-    std::vector<Texture> out;
+    shown.clear();
     for (auto &hook : options.hooks) {
       if (auto texture = hook.overlay ? hook.overlay(hook.context) : Texture{}) {
-        out.push_back(texture);
+        shown.push_back(texture);
       }
     }
-    return out;
+    return {shown.data(), shown.size()};
   }
 };
 
