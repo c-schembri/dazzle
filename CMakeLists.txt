@@ -11,6 +11,7 @@ set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
 set(DAZZLE_MODULES "core;window;gpu;shaders;imgui;render;compress;streaming;latency;fsr" CACHE STRING "Components to build (dependencies are included automatically)")
 set(DAZZLE_IMGUI_TARGET "" CACHE STRING "A target of the program that holds Dear ImGui, instead of one of Dazzle")
 option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
+set(DAZZLE_TEST_LIMIT 120 CACHE STRING "Seconds that a test may take. Without a graphics card some need many minutes")
 option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_INSTALL "Make install rules" ${PROJECT_IS_TOP_LEVEL})
 

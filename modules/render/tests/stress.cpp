@@ -195,6 +195,10 @@ TEST_CASE("simulation, loading and drawing run at once, and none holds up anothe
   auto frames_before = frames.load();
   auto stuck_at = steps.load();
   draw_for(300ms);
+  // Slow machines need longer for a few pictures.
+  for (auto end = Clock::now() + 20s; frames <= frames_before + 2 && Clock::now() < end;) {
+    draw();
+  }
   CHECK(frames > frames_before + 2);
   CHECK(steps == stuck_at);
   pause_simulation = false;

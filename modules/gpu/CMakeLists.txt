@@ -32,9 +32,9 @@ if(DAZZLE_BUILD_TESTS)
   # Two halves run side by side, and together hold every case, because the second one has no end.
   set_tests_properties(dazzle_gpu_tests PROPERTIES LABELS hardware)
   add_test(NAME dazzle_gpu_more_tests COMMAND dazzle_gpu_tests --first=16)
-  set_tests_properties(dazzle_gpu_more_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+  set_tests_properties(dazzle_gpu_more_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
   add_test(NAME dazzle_gpu_software_tests COMMAND dazzle_gpu_tests --last=15)
   add_test(NAME dazzle_gpu_more_software_tests COMMAND dazzle_gpu_tests --first=16)
   set_tests_properties(dazzle_gpu_software_tests dazzle_gpu_more_software_tests PROPERTIES
-    TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+    TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 endif()

@@ -13,7 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +24,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Configure
-        run: cmake --preset windows
+        # Four slow cores draw what a graphics card would.
+        run: cmake --preset windows -DDAZZLE_TEST_LIMIT=1500
       - name: Build
         run: cmake --build --preset ${{ matrix.configuration }}
       - name: Test

@@ -42,13 +42,13 @@ if(DAZZLE_BUILD_TESTS)
   set(ninth --first=43)
   foreach(part second clouds third fourth fifth sixth seventh eighth ninth)
     add_test(NAME dazzle_render_${part}_tests COMMAND dazzle_render_tests ${${part}})
-    set_tests_properties(dazzle_render_${part}_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+    set_tests_properties(dazzle_render_${part}_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
     add_test(NAME dazzle_render_${part}_software_tests COMMAND dazzle_render_tests ${${part}})
   endforeach()
   set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests dazzle_render_clouds_software_tests
     dazzle_render_third_software_tests dazzle_render_fourth_software_tests dazzle_render_fifth_software_tests
     dazzle_render_sixth_software_tests dazzle_render_seventh_software_tests dazzle_render_eighth_software_tests
-    dazzle_render_ninth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+    dazzle_render_ninth_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
   dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation* --last=5)
@@ -62,9 +62,9 @@ if(DAZZLE_BUILD_TESTS)
   add_test(NAME dazzle_render_scene_second_tests COMMAND dazzle_render_scene_tests -tce=simulation* --first=6)
   add_test(NAME dazzle_render_scene_second_software_tests COMMAND dazzle_render_scene_tests -tce=simulation* --first=6)
   add_test(NAME dazzle_render_stress_software_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
-  set_tests_properties(dazzle_render_scene_tests dazzle_render_scene_second_tests dazzle_render_stress_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+  set_tests_properties(dazzle_render_scene_tests dazzle_render_scene_second_tests dazzle_render_stress_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
   set_tests_properties(dazzle_render_scene_software_tests dazzle_render_scene_second_software_tests
-    dazzle_render_stress_software_tests PROPERTIES TIMEOUT 120
+    dazzle_render_stress_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT}
     ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Start the longest ones first.
