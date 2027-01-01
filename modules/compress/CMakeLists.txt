@@ -1,16 +1,18 @@
 # The encoder itself. It has no header that users see. Debug optimizes it too, because it is very slow otherwise, and
 # the runtime checks do not go with that.
 string(REPLACE "/RTC1" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
-add_library(dazzle_compress_library OBJECT "${DAZZLE_bc7enc_DIR}/bc7enc.cpp" "${DAZZLE_bc7enc_DIR}/rgbcx.cpp")
+add_library(dazzle_compress_library OBJECT "${DAZZLE_bc7enc_DIR}/bc7enc.cpp" "${DAZZLE_bc7enc_DIR}/rgbcx.cpp"
+  "${DAZZLE_directxtex_DIR}/DirectXTex/BC6HBC7.cpp")
 target_compile_options(dazzle_compress_library PRIVATE /W0 /EHs-c- /MP $<$<CONFIG:Debug>:/O2 /Ob2>)
 target_compile_definitions(dazzle_compress_library PRIVATE _HAS_EXCEPTIONS=0)
 
 add_library(dazzle_compress STATIC src/compress.cpp $<TARGET_OBJECTS:dazzle_compress_library>)
 dazzle_module(compress)
-target_include_directories(dazzle_compress SYSTEM PRIVATE "${DAZZLE_bc7enc_DIR}")
+target_include_directories(dazzle_compress SYSTEM PRIVATE "${DAZZLE_bc7enc_DIR}" "${DAZZLE_directxtex_DIR}/DirectXTex")
 target_link_libraries(dazzle_compress PUBLIC dazzle::gpu)
 if(DAZZLE_INSTALL)
   install(FILES "${DAZZLE_bc7enc_DIR}/LICENSE" DESTINATION share/dazzle/licenses RENAME bc7enc-LICENSE)
+  install(FILES "${DAZZLE_directxtex_DIR}/LICENSE" DESTINATION share/dazzle/licenses RENAME DirectXTex-LICENSE)
 endif()
 if(DAZZLE_BUILD_TESTS)
   dazzle_add_test(dazzle_compress_tests tests/compress.cpp)

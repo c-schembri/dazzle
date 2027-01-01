@@ -18,7 +18,9 @@ if (input.pressed(dazzle::Key::escape)) { ... }
   Chinese, Japanese and Korean work.
 - Sizes in `WindowOptions` grow with the scale of the display. Sizes in events and `width()` are pixels.
 - `set_mode(WindowMode::borderless)` covers the display. There is no exclusive fullscreen, which Windows no longer needs.
-- `read_gamepad()` supports controllers that speak XInput, and DualShock 4 and DualSense without rumble. The reports of
-  those two are tested with made-up data, but nobody has tried a real one yet.
+- `read_gamepad()` supports controllers that speak XInput, and others without rumble: DualShock 4, DualSense and some 800
+  more from the [list that SDL games use](https://github.com/mdqinc/SDL_GameControllerDB). `add_gamepad_mappings()` takes
+  more lines in its format. All of these are tested with made-up data, but nobody has tried a real one yet.
+- Some controllers only send reports after a greeting, which Dazzle does not know. A Switch Pro by cable is probably one.
 
 `FrameLimiter` in `dazzle/limiter.hpp` holds a loop to a steady rate, for example to save power in menus.

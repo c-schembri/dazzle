@@ -1,4 +1,4 @@
-#include "playstation.hpp"
+#include "controllers.hpp"
 #include "text.hpp"
 #include <dazzle/input.hpp>
 #include <windows.h>
@@ -154,7 +154,7 @@ std::optional<Gamepad> read_gamepad(u32 index) noexcept
     return std::nullopt;
   }
   if (index >= detail::xinput_limit) {
-    return detail::read_playstation(index - detail::xinput_limit);
+    return detail::read_controller(index - detail::xinput_limit);
   }
   if (time_ns() < retry[index].load(std::memory_order_relaxed)) {
     return std::nullopt;

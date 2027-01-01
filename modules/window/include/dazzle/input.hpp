@@ -250,10 +250,16 @@ struct Gamepad {
 inline constexpr u32 gamepad_limit = 8;
 
 /// The current state of a controller, or nothing if none is connected at this index. The first four places are for
-/// controllers that speak XInput, and the others for DualShock 4 and DualSense, where a is the cross and b the circle.
-/// Those need a Window with the focus, and show up with their first report. Empty places are only looked at once a
-/// second, because asking is slow. Thread-safe.
+/// controllers that speak XInput, and the others for DualShock 4, DualSense and some 800 more that Dazzle has a mapping
+/// for. Buttons go by their place and not by what is printed on them: a is the lowest of the four, so the cross of Sony
+/// and the B of Nintendo. Those others need a Window with the focus, and show up with their first report. Empty places
+/// are only looked at once a second, because asking is slow. Thread-safe.
 std::optional<Gamepad> read_gamepad(u32 index) noexcept;
+
+/// Teach Dazzle more controllers, one in each line, in the format of SDL and of the list at
+/// https://github.com/mdqinc/SDL_GameControllerDB. They go before those that Dazzle brings. Lines for other systems are
+/// skipped. Returns how many were taken. Thread-safe.
+u32 add_gamepad_mappings(std::string_view lines);
 
 /// Set the motors of a controller, from 0 to 1. They keep running until they are set to 0. Only works with XInput.
 /// Thread-safe.

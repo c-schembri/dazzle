@@ -1,27 +1,12 @@
-#include "playstation.hpp"
-#include <windows.h>
-#include <cmath>
-#include <mutex>
-#include <vector>
+#include "controllers.hpp"
+#include <algorithm>
 
 namespace dazzle::detail {
 
 namespace {
 
-constexpr DWORD sony = 0x054c;
 /// By cable every report has this size, and over Bluetooth another one.
 constexpr std::size_t cable_size = 64;
-
-struct Place {
-  HANDLE device = nullptr;
-  u16 product = 0;
-  Gamepad state;
-  /// When to ask again whether it is still there.
-  i64 check = 0;
-};
-
-std::mutex mutex;
-Place places[playstation_limit];
 
 bool is_dualshock(u16 product)
 {
@@ -36,16 +21,9 @@ bool is_dualsense(u16 product)
 /// Y runs down in reports.
 void stick(u8 x, u8 y, f32 &out_x, f32 &out_y)
 {
-  constexpr f32 dead_zone = 0.1f;
-  auto across = (static_cast<f32>(x) - 127.5f) / 127.5f;
-  auto up = (127.5f - static_cast<f32>(y)) / 127.5f;
-  auto length = std::sqrt(across * across + up * up);
-  if (length <= dead_zone) {
-    return;
-  }
-  auto strength = std::min(1.0f, (length - dead_zone) / (1 - dead_zone));
-  out_x = across / length * strength;
-  out_y = up / length * strength;
+  out_x = (static_cast<f32>(x) - 127.5f) / 127.5f;
+  out_y = (127.5f - static_cast<f32>(y)) / 127.5f;
+  remove_dead_zone(out_x, out_y, 0.1f);
 }
 
 f32 trigger(u8 value)
@@ -54,40 +32,13 @@ f32 trigger(u8 value)
   return std::max(0.0f, (static_cast<f32>(value) - dead_zone) / (255 - dead_zone));
 }
 
-bool connected(HANDLE device)
-{
-  RID_DEVICE_INFO info{.cbSize = sizeof(info)};
-  UINT size = sizeof(info);
-  return GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size) != static_cast<UINT>(-1);
-}
-
-/// The place of a controller, or a new one if it is of a kind that we know and there is room.
-Place *find_place(HANDLE device)
-{
-  Place *free = nullptr;
-  for (auto &place : places) {
-    if (place.device == device) {
-      return &place;
-    }
-    if (!free && !place.device) {
-      free = &place;
-    }
-  }
-  RID_DEVICE_INFO info{.cbSize = sizeof(info)};
-  UINT size = sizeof(info);
-  auto read = GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size);
-  if (!free || read == static_cast<UINT>(-1) || info.dwType != RIM_TYPEHID || info.hid.dwVendorId != sony) {
-    return nullptr;
-  }
-  auto product = static_cast<u16>(info.hid.dwProductId);
-  if (!is_dualshock(product) && !is_dualsense(product)) {
-    return nullptr;
-  }
-  *free = {.device = device, .product = product};
-  return free;
-}
-
 } // namespace
+
+bool is_playstation(u16 vendor, u16 product) noexcept
+{
+  constexpr u16 sony = 0x054c;
+  return vendor == sony && (is_dualshock(product) || is_dualsense(product));
+}
 
 std::optional<Gamepad> decode_playstation(u16 product, std::span<const u8> report) noexcept
 {
@@ -137,67 +88,6 @@ std::optional<Gamepad> decode_playstation(u16 product, std::span<const u8> repor
   out.left_stick = buttons[1] & 0x40;
   out.right_stick = buttons[1] & 0x80;
   return out;
-}
-
-void listen_to_playstation() noexcept
-{
-  // Gamepads among the generic desktop devices.
-  RAWINPUTDEVICE device{1, 5, 0, nullptr};
-  RegisterRawInputDevices(&device, 1, sizeof(device));
-}
-
-void add_playstation(void *input) noexcept
-{
-  auto handle = static_cast<HRAWINPUT>(input);
-  UINT size = 0;
-  GetRawInputData(handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
-  if (size < sizeof(RAWINPUTHEADER)) {
-    return;
-  }
-  // RAWINPUT has to be aligned like a pointer.
-  std::vector<u64> memory((size + sizeof(u64) - 1) / sizeof(u64));
-  if (GetRawInputData(handle, RID_INPUT, memory.data(), &size, sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1)) {
-    return;
-  }
-  auto &raw = *reinterpret_cast<const RAWINPUT *>(memory.data());
-  if (raw.header.dwType != RIM_TYPEHID || !raw.data.hid.dwCount) {
-    return;
-  }
-  // The newest report comes last.
-  auto &hid = raw.data.hid;
-  std::span<const u8> report(hid.bRawData + std::size_t{hid.dwCount - 1} * hid.dwSizeHid, hid.dwSizeHid);
-  std::scoped_lock lock(mutex);
-  if (auto *place = find_place(raw.header.hDevice)) {
-    if (auto state = decode_playstation(place->product, report)) {
-      place->state = *state;
-    }
-  }
-}
-
-void rest_playstation() noexcept
-{
-  std::scoped_lock lock(mutex);
-  for (auto &place : places) {
-    place.state = {};
-  }
-}
-
-std::optional<Gamepad> read_playstation(u32 index) noexcept
-{
-  std::scoped_lock lock(mutex);
-  auto &place = places[index];
-  if (!place.device) {
-    return std::nullopt;
-  }
-  auto now = time_ns();
-  if (now >= place.check) {
-    place.check = now + 1'000'000'000;
-    if (!connected(place.device)) {
-      place = {};
-      return std::nullopt;
-    }
-  }
-  return place.state;
 }
 
 } // namespace dazzle::detail

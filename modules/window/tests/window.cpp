@@ -1,5 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include "playstation.hpp"
+#include "controllers.hpp"
 #include <doctest/doctest.h>
 #include <dazzle/limiter.hpp>
 #include <dazzle/window.hpp>
@@ -260,4 +260,127 @@ TEST_CASE("reports of PlayStation controllers mean the same by cable and Bluetoo
   CHECK_FALSE(detail::decode_playstation(dualshock, {}));
   rest[0] = 0x05;
   CHECK_FALSE(detail::decode_playstation(dualshock, rest));
+}
+
+TEST_CASE("numbers in reports become sticks and directions")
+{
+  using detail::axis_value;
+  CHECK(axis_value(0, 8, 0, 255) == -1);
+  CHECK(axis_value(255, 8, 0, 255) == 1);
+  CHECK(axis_value(128, 8, 0, 255) == doctest::Approx(0).epsilon(0.01));
+  // 65535 that a description wrote as -1.
+  CHECK(axis_value(65535, 16, 0, -1) == 1);
+  CHECK(axis_value(32768, 16, 0, -1) == doctest::Approx(0).epsilon(0.01));
+  CHECK(axis_value(0xffffffff, 32, 0, -1) == 1);
+  // Below zero.
+  CHECK(axis_value(0x81, 8, -127, 127) == -1);
+  CHECK(axis_value(0, 8, -127, 127) == 0);
+  CHECK(axis_value(127, 8, -127, 127) == 1);
+  CHECK(axis_value(1000, 16, 0, 255) == 1);
+  // One that cannot move.
+  CHECK(axis_value(5, 8, 3, 3) == 0);
+
+  using detail::hat_value;
+  CHECK(hat_value(0, 0, 7) == 1);
+  CHECK(hat_value(3, 0, 7) == (2 | 4));
+  CHECK(hat_value(8, 0, 7) == 0);
+  CHECK(hat_value(0, 1, 8) == 0);
+  CHECK(hat_value(7, 1, 8) == 8);
+  CHECK(hat_value(1, 0, 3) == 2);
+}
+
+TEST_CASE("mappings say which button is which")
+{
+  detail::HidState state;
+  state.axes[0] = -1;
+  state.axes[1] = -1;
+  state.axes[5] = 1;
+  state.buttons.set(0);
+  state.buttons.set(11);
+  state.hats[0] = 2 | 4;
+  auto mapping = detail::parse_mapping(
+    "03000000d11800000094000011010000,Test, pad,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,"
+    "guide:b10,lefttrigger:b11,leftx:a0,lefty:a1,righttrigger:a5,rightx:a3,righty:a4~,platform:Windows,\r");
+  REQUIRE(mapping);
+  if (!mapping) {
+    return;
+  }
+  CHECK(mapping->vendor == 0x18d1);
+  CHECK(mapping->product == 0x9400);
+  CHECK(mapping->version == 0x0111);
+  state.axes[4] = 0.5f;
+  auto pad = detail::apply(*mapping, state);
+  // Left and up at once reach the edge of a circle, not the corner of a square.
+  CHECK(pad.left_x == doctest::Approx(-0.7071).epsilon(0.01));
+  CHECK(pad.left_y == doctest::Approx(0.7071).epsilon(0.01));
+  CHECK(pad.right_x == 0);
+  CHECK(pad.right_y > 0.3f);
+  CHECK(pad.left_trigger == 1);
+  CHECK(pad.right_trigger == 1);
+  CHECK((pad.a && !pad.b && !pad.back && pad.down && pad.right && !pad.up && !pad.left));
+
+  // Triggers that share an axis, a stick made of buttons, and a direction pad made of an axis.
+  mapping = detail::parse_mapping(
+    "03000000d11800000194000000000000,Odd,lefttrigger:+a2,righttrigger:-a2,-leftx:b2,+leftx:b3,dpup:-a1,dpdown:+a1,");
+  REQUIRE(mapping);
+  if (!mapping) {
+    return;
+  }
+  state = {};
+  state.axes[1] = 1;
+  state.axes[2] = -1;
+  state.buttons.set(2);
+  pad = detail::apply(*mapping, state);
+  CHECK(pad.left_trigger == 0);
+  CHECK(pad.right_trigger == 1);
+  CHECK(pad.left_x == -1);
+  CHECK((pad.down && !pad.up));
+  CHECK(detail::apply(*mapping, {}).left_x == 0);
+
+  for (auto line :
+    {"",
+      "# a comment",
+      "03000000d11800000094000000000000,Mac,a:b0,platform:Mac OS X,",
+      "05000000d11800000094000000000000,Bluetooth,a:b0,",
+      "03000000d118000000940000,Short,a:b0,",
+      "03000000d11800000094000000000000,Nothing,platform:Windows,",
+      "03000000d11800000094000000000000,Broken,a:b500,platform:Windows,",
+      "03000000d11800000094000000000000,Broken,a:h7.1,platform:Windows,",
+      "03000000d11800000094000000000000,Broken,a:,platform:Windows,",
+      "030000007e0500000920000000000000,Labels,a:b0,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,platform:Windows,"}) {
+    CAPTURE(line);
+    CHECK_FALSE(detail::parse_mapping(line));
+  }
+}
+
+TEST_CASE("many controllers are known, and programs can add more")
+{
+  auto lines = detail::known_mappings();
+  CHECK(lines.size() > 800);
+  for (auto line : lines) {
+    CAPTURE(line);
+    CHECK(detail::parse_mapping(line));
+  }
+  auto pro = detail::find_mapping(0x057e, 0x2009, 0x0200);
+  REQUIRE(pro);
+  if (pro) {
+    detail::HidState state;
+    state.buttons.set(0);
+    CHECK(detail::apply(*pro, state).a);
+  }
+
+  CHECK_FALSE(detail::find_mapping(0xfffe, 0x0001, 0));
+  CHECK(
+    add_gamepad_mappings(
+      "# mine\n030000000feff0000000000000000000,Broken\n"
+      "03000000feff00000100000000000000,Any,a:b4,platform:Windows,\n"
+      "03000000feff00000100000005000000,Fifth,a:b5,platform:Windows,") == 2);
+  for (u16 version : {u16{0}, u16{5}, u16{6}}) {
+    CAPTURE(version);
+    auto mine = detail::find_mapping(0xfffe, 0x0001, version);
+    REQUIRE(mine);
+    if (mine) {
+      CHECK(mine->bindings[0].index == (version == 5 ? 5 : 4));
+    }
+  }
 }

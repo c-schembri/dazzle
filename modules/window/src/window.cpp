@@ -1,4 +1,4 @@
-#include "playstation.hpp"
+#include "controllers.hpp"
 #include "text.hpp"
 #include <dazzle/window.hpp>
 #include <windows.h>
@@ -229,7 +229,7 @@ Result<void> Window::Impl::open()
   if (!window) {
     return fail(last_error());
   }
-  detail::listen_to_playstation();
+  detail::listen_to_controllers();
   // The display, and so the scale, is only known now.
   auto dpi = GetDpiForWindow(window);
   scale = dpi / 96.0f;
@@ -539,7 +539,7 @@ LRESULT Window::Impl::handle(UINT message, WPARAM wparam, LPARAM lparam)
     focused = false;
     release_all();
     apply_capture();
-    detail::rest_playstation();
+    detail::rest_controllers();
     push({.type = EventType::blur});
     return 0;
   case WM_KEYDOWN:
@@ -630,7 +630,7 @@ LRESULT Window::Impl::handle(UINT message, WPARAM wparam, LPARAM lparam)
         .y = static_cast<f32>(mouse.lLastY),
       });
     }
-    detail::add_playstation(reinterpret_cast<void *>(lparam));
+    detail::add_controller_input(reinterpret_cast<void *>(lparam));
     break;
   }
   case WM_SETCURSOR:

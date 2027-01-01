@@ -58,7 +58,25 @@ function(dazzle_files url folder)
   endwhile()
 endfunction()
 
+if("window" IN_LIST DAZZLE_MODULES)
+  # Which button is which on controllers that do not say so themselves.
+  set(DAZZLE_controllers_DIR "${PROJECT_BINARY_DIR}/_deps/controllers" CACHE INTERNAL "")
+  dazzle_files(mdqinc/SDL_GameControllerDB/ad9777100860e892d4970b7061e0efddd08f9f8a "${DAZZLE_controllers_DIR}"
+    gamecontrollerdb.txt c1f20cc2d80da42dcd056aaa95b4f1f1faa40eee7bb1bc8584b9633919b913b8
+    LICENSE 97f35b302b361680ec1e891e95d2d52097bb95abff361434916d99dc1305f127)
+endif()
+
 if("compress" IN_LIST DAZZLE_MODULES)
+  # The encoder for HDR pictures, which is one file of a much larger library.
+  set(DAZZLE_directxtex_DIR "${PROJECT_BINARY_DIR}/_deps/directxtex" CACHE INTERNAL "")
+  dazzle_files(microsoft/DirectXTex/297b7979cc797f846720f7064fa36e15b77c87aa "${DAZZLE_directxtex_DIR}"
+    LICENSE c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
+    DirectXTex/BC.h d92ab836ddc9cd49ff59ad7f3b4d1d2145eb00a2f1c2f7af4cf1823081267f72
+    DirectXTex/BC6HBC7.cpp 94af50712e84b001421d22cb793129441c7ec7cad68c602917fa55cd1315828e
+    DirectXTex/DirectXTex.h 99c8b23e14d55778109748decb756441c559a2899b8aad48934a749d30980026
+    DirectXTex/DirectXTex.inl bdffe79fcb857db1ad286cf59e1f6fab41008518357d6809ef0aa95bcf06688a
+    DirectXTex/DirectXTexP.h 2a6f15ed8767dc92bdef5b56c2cc35b3fd1d123d73e69fa982a507eefa58aa59
+    DirectXTex/scoped.h 7537cecaf8a3c7e591cc1c0c8aecfd964f20d9f551218abee9db42f86df9c1a3)
   # Only the few files of the encoder that are needed, because the repository is full of pictures.
   set(DAZZLE_bc7enc_DIR "${PROJECT_BINARY_DIR}/_deps/bc7enc" CACHE INTERNAL "")
   dazzle_files(richgel999/bc7enc_rdo/2ec7ff3da56b174336d581a75cace56ebb3d68ff "${DAZZLE_bc7enc_DIR}"

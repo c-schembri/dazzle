@@ -9,5 +9,14 @@ auto blocks = compress(*image, {.workers = threads.workers()});
 auto texture = create_texture(device, *blocks, "Wall");
 ```
 
-BC7 takes time, so compress when building a game and not when starting it. The blocks come from
-[bc7enc](https://github.com/richgel999/bc7enc_rdo). HDR pictures (BC6H) are not supported.
+HDR pictures, such as skies and lamps, go into BC6H:
+
+```cpp
+HdrImage light{.width = 1024, .height = 512, .pixels = floats};
+auto blocks = compress(light, {.workers = threads.workers()});
+```
+
+BC7 and above all BC6H take time, so compress when building a game and not when starting it. One thread needs about half
+a minute for a million pixels of BC6H. The blocks come from
+[bc7enc](https://github.com/richgel999/bc7enc_rdo), and those for BC6H from
+[DirectXTex](https://github.com/microsoft/DirectXTex).
