@@ -31,3 +31,12 @@ FetchContent_Declare(dazzle_memory
   SOURCE_SUBDIR none)
 FetchContent_MakeAvailable(dazzle_memory)
 set(DAZZLE_memory_DIR "${dazzle_memory_SOURCE_DIR}" CACHE INTERNAL "")
+
+if("imgui" IN_LIST DAZZLE_MODULES)
+  FetchContent_Declare(dazzle_imgui_source
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG 1ddd7ee13d12cf2663ca175141e38398fab39711
+    SOURCE_SUBDIR none)
+  FetchContent_MakeAvailable(dazzle_imgui_source)
+  set(DAZZLE_imgui_DIR "${dazzle_imgui_source_SOURCE_DIR}" CACHE INTERNAL "")
+endif()

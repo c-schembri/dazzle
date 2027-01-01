@@ -8,7 +8,7 @@ endif()
 string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
 
-set(DAZZLE_MODULES "core;window;gpu" CACHE STRING "Components to build (dependencies are included automatically)")
+set(DAZZLE_MODULES "core;window;gpu;shaders;imgui" CACHE STRING "Components to build (dependencies are included automatically)")
 option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
 option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
 
@@ -16,12 +16,18 @@ include(development/build/DazzlePackages.cmake)
 include(development/build/DazzleModule.cmake)
 include(development/build/DazzleShaders.cmake)
 
+# What each module needs besides core.
+set(DAZZLE_shaders_NEEDS gpu)
+set(DAZZLE_imgui_NEEDS gpu window)
+
+# Keep dependency order explicit; each module owns its sources, headers and tests.
+set(DAZZLE_ALL_MODULES core window gpu shaders imgui)
 set(DAZZLE_ENABLED_MODULES core)
 foreach(module IN LISTS DAZZLE_MODULES)
-  if(NOT module MATCHES "^(core|window|gpu)$")
+  if(NOT module IN_LIST DAZZLE_ALL_MODULES)
     message(FATAL_ERROR "Unknown Dazzle component: ${module}")
   endif()
-  list(APPEND DAZZLE_ENABLED_MODULES "${module}")
+  list(APPEND DAZZLE_ENABLED_MODULES "${module}" ${DAZZLE_${module}_NEEDS})
 endforeach()
 list(REMOVE_DUPLICATES DAZZLE_ENABLED_MODULES)
 
@@ -34,8 +40,7 @@ if(DAZZLE_BUILD_TESTS)
   FetchContent_MakeAvailable(doctest)
 endif()
 
-# Keep dependency order explicit; each module owns its sources, headers and tests.
-foreach(module IN ITEMS core window gpu)
+foreach(module IN LISTS DAZZLE_ALL_MODULES)
   if(module IN_LIST DAZZLE_ENABLED_MODULES)
     add_subdirectory(modules/${module})
   endif()
