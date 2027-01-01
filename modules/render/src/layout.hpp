@@ -78,10 +78,15 @@ struct FrameData {
   u32 bounced;
   u32 bounce_guide;
   u32 indices;
+  u32 ray_scene;
+  u32 last_guide;
+  u32 mirrors;
+  u32 unused;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
+static_assert(offsetof(FrameData, environment_waves) % 16 == 0);
 
 struct CullView {
   std::array<Vec4, 6> planes;

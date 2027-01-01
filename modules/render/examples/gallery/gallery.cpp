@@ -3,7 +3,7 @@
 //   --screenshot FILE   Save the last frame as a PNG.
 //   --scale S           Draw this part of the width and height and let antialiasing fill in the rest.
 //   --sunset            Light it with a picture of a sunset and make the ground shine.
-//   --rays              Follow light from surface to surface.
+//   --rays              Follow light from surface to surface, and to mirrors.
 //   --validation        Check every Direct3D call.
 #include <dazzle/gpu/image.hpp>
 #include <dazzle/gpu/swapchain.hpp>
@@ -170,7 +170,9 @@ int run(const Options &options)
   if (!swapchain) {
     return fail_with("Swapchain", swapchain.error());
   }
-  auto renderer = Renderer::create(*device, {.target = swapchain->format(), .ray_traced_light = options.rays});
+  auto renderer = Renderer::create(
+    *device,
+    {.target = swapchain->format(), .ray_traced_light = options.rays, .ray_traced_reflections = options.rays});
   if (!renderer) {
     return fail_with("Renderer", renderer.error());
   }

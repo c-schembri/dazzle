@@ -1,4 +1,8 @@
+#ifdef TRACED
+#include "rays.hlsli"
+#else
 #include "scene.hlsli"
+#endif
 
 struct Constants {
   // 0 for the camera, then the cascades of the sun, then the maps of the lights.
@@ -407,10 +411,25 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
     mirrored = lerp(sky_color(way) * open, around, roughness);
   }
   float smooth_enough = 1 - smoothstep(0.25, 0.5, roughness);
-  if (frame.last_light != no_index && smooth_enough > 0) {
-    float4 seen = trace_picture(input.world, normal, way, input.position.xy);
-    mirrored = lerp(mirrored, seen.rgb, seen.a * smooth_enough);
+  float4 seen = 0;
+  if (frame.mirrors && smooth_enough > 0) {
+    seen = trace_picture(input.world, normal, way, input.position.xy);
   }
+#ifdef TRACED
+  // Rays find what the picture does not show.
+  if (frame.ray_scene != no_index && smooth_enough > 0 && seen.a < 1) {
+    uint seed = scramble(uint(input.position.x) + scramble(uint(input.position.y) + scramble(frame.step)));
+    // Normal maps may point a ray into the surface itself.
+    float3 flat = normalize(input.normal) * (front ? 1 : -1);
+    float3 out_way = normalize(way + flat * max(0.02 - dot(way, flat), 0));
+    float4 found = trace_scene(input.world + flat * (0.002 * depth + 0.005), out_way, true, seed);
+    if (found.a == 0 && frame.environment != no_index) {
+      found.rgb = environment_color(way, roughness);
+    }
+    seen = float4(lerp(found.rgb, seen.rgb, seen.a), 1);
+  }
+#endif
+  mirrored = lerp(mirrored, seen.rgb, seen.a * smooth_enough);
   // The fit by Brian Karis for how much of that a surface reflects.
   float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
   float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;

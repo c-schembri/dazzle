@@ -1,4 +1,4 @@
-#include "scene.hlsli"
+#include "rays.hlsli"
 
 struct Constants {
   uint source;
@@ -7,7 +7,6 @@ struct Constants {
   uint guide;
   uint last_guide;
   uint history;
-  uint scene;
   float2 size;
   uint step;
   // The short averages.
@@ -16,19 +15,6 @@ struct Constants {
 };
 
 ConstantBuffer<Constants> constants : register(b0);
-
-uint scramble(uint value)
-{
-  uint state = value * 747796405 + 2891336453;
-  uint word = ((state >> ((state >> 28) + 4)) ^ state) * 277803737;
-  return (word >> 22) ^ word;
-}
-
-float next_random(inout uint seed)
-{
-  seed = scramble(seed);
-  return (seed >> 8) / 16777216.0;
-}
 
 // The middle of the pixel in the depth that a texel of these smaller pictures stands for.
 float2 place_of(uint2 id)
@@ -39,72 +25,6 @@ float2 place_of(uint2 id)
 float3 world_position(float2 uv, float distance)
 {
   return view_to_world(float3((uv * float2(2, -2) + float2(-1, 1) - frame.jitter) / frame.projection, -1) * distance);
-}
-
-float3 to_last(float3 world)
-{
-  float4 last = mul(frame.last_view_projection, float4(world, 1));
-  return float3(last.xy / last.w * float2(0.5, -0.5) + 0.5, last.w);
-}
-
-bool blocked(float3 from, float3 direction, float distance)
-{
-  RaytracingAccelerationStructure scene = ResourceDescriptorHeap[constants.scene];
-  RayDesc ray = {from, 0, direction, distance};
-  RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-  query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
-  query.Proceed();
-  return query.CommittedStatus() != COMMITTED_NOTHING;
-}
-
-// Light that one surface sends on evenly.
-float3 light_from(
-  float3 position, float3 normal, float3 direction, float distance, float2 uv, uint material_index, inout uint seed)
-{
-  // If the last picture shows the place, it already knows all light there, even what bounced more often.
-  float3 last = to_last(position);
-  if (frame.last_light != no_index && last.z > 0 && all(last.xy > 0.01) && all(last.xy < 0.99)) {
-    Texture2D<float4> guides = ResourceDescriptorHeap[constants.last_guide];
-    float4 guide = guides.SampleLevel(nearest_clamp, last.xy, 0);
-    if (abs(guide.w - last.z) < 0.03 * last.z && dot(guide.xyz, normal) > 0.7) {
-      Texture2D<float4> light = ResourceDescriptorHeap[frame.last_light];
-      return light.SampleLevel(linear_clamp, last.xy, 0).rgb;
-    }
-  }
-  StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
-  Material material = materials[material_index];
-  float3 color = material.color.rgb;
-  float3 light = material.emission;
-  // Far away only the average of a texture counts.
-  float level = 3 + log2(1 + distance);
-  if (material.color_map != no_index) {
-    Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(material.color_map)];
-    color *= map.SampleLevel(linear_repeat, uv, level).rgb;
-  }
-  if (material.emission_map != no_index) {
-    Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(material.emission_map)];
-    light *= map.SampleLevel(linear_repeat, uv, level).rgb;
-  }
-  float3 start = position + normal * (0.001 * distance + 0.005);
-  float facing = dot(normal, frame.sun_direction);
-  if (facing > 0 && any(frame.sun_color > 0) && !blocked(start, frame.sun_direction, 1e4)) {
-    light += color / pi * facing * frame.sun_color;
-  }
-  if (frame.light_count) {
-    // One of them stands for all.
-    StructuredBuffer<Light> lights = ResourceDescriptorHeap[frame.lights];
-    Light source = lights[min(uint(next_random(seed) * frame.light_count), frame.light_count - 1)];
-    float3 apart = source.position - start;
-    float square = max(dot(apart, apart), 1e-4);
-    float3 way = apart / sqrt(square);
-    float window = saturate(1 - pow(square / (source.range * source.range), 2));
-    float cone = saturate((dot(-way, source.direction) - source.cos_outer) / (source.cos_inner - source.cos_outer));
-    float strength = window * window * cone * cone / square * saturate(dot(normal, way));
-    if (strength > 0 && !blocked(start, way, sqrt(square) * 0.999)) {
-      light += color / pi * source.color * strength * frame.light_count;
-    }
-  }
-  return light;
 }
 
 // Light from one random direction, and the guide for everything after.
@@ -126,43 +46,8 @@ void BounceCS(uint3 id : SV_DispatchThreadID)
   guide[id.xy] = float4(normal, -center.z);
 
   uint seed = scramble(id.x + scramble(id.y + scramble(frame.step)));
-  float angle = next_random(seed) * 2 * pi;
-  float around = next_random(seed);
-  float3 side = normalize(cross(abs(normal.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0), normal));
-  float3 direction = side * cos(angle) * sqrt(around) + cross(normal, side) * sin(angle) * sqrt(around) +
-    normal * sqrt(1 - around);
-
-  RaytracingAccelerationStructure scene = ResourceDescriptorHeap[constants.scene];
-  RayDesc ray = {position + normal * (0.002 * -center.z + 0.005), 0, direction, 1e4};
-  RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-  query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
-  query.Proceed();
-  float3 light;
-  if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-    StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
-    StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
-    StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
-    StructuredBuffer<uint> indices = ResourceDescriptorHeap[frame.indices];
-    Instance instance = instances[query.CommittedInstanceID()];
-    Mesh mesh = meshes[instance.mesh];
-    uint first = mesh.first_index[0] + query.CommittedPrimitiveIndex() * 3;
-    float2 b = query.CommittedTriangleBarycentrics();
-    float3 parts = float3(1 - b.x - b.y, b.x, b.y);
-    float3 hit_normal = 0;
-    float2 hit_uv = 0;
-    for (uint i = 0; i < 3; ++i) {
-      Vertex vertex = vertices[mesh.first_vertex + indices[first + i]];
-      hit_normal += vertex.normal * parts[i];
-      hit_uv += vertex.uv * parts[i];
-    }
-    hit_normal = normalize(mul((float3x3)instance.transform, hit_normal));
-    hit_normal *= dot(hit_normal, direction) > 0 ? -1 : 1;
-    float distance = query.CommittedRayT();
-    light = light_from(
-      ray.Origin + direction * distance, hit_normal, direction, distance, hit_uv, instance.material, seed);
-  } else {
-    light = sky_color(direction);
-  }
+  float3 direction = scatter(normal, seed);
+  float3 light = trace_scene(position + normal * (0.002 * -center.z + 0.005), direction, false, seed).rgb;
   // Rare bright hits would flicker.
   float brightest = max(light.r, max(light.g, light.b));
   target[id.xy] = float4(light * min(1, 20 / max(brightest, 1e-4)), 1);

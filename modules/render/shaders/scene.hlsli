@@ -79,6 +79,12 @@ struct FrameData {
   uint bounced;
   uint bounce_guide;
   uint indices;
+  // What rays hit, and the guide of the last picture, or no_index.
+  uint ray_scene;
+  uint last_guide;
+  // Whether surfaces mirror the last picture.
+  uint mirrors;
+  uint unused;
   float4 environment_waves[9];
 };
 

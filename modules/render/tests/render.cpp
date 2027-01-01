@@ -902,6 +902,21 @@ TEST_CASE("an environment fills the sky, lights surfaces and shows up in mirrors
     studio.renderer().create_environment({.pixels = few, .width = 2, .height = 2}).error() == Errc::invalid_argument);
 }
 
+namespace {
+
+/// The colour of a picture where a place in the world appears.
+i32 shown(const Picture &picture, const detail::CameraView &camera, Vec3 p, u32 channel)
+{
+  auto &m = camera.view_projection;
+  auto sum = [&](f32 Vec4::*part) {
+    return m[0].*part * p.x + m[1].*part * p.y + m[2].*part * p.z + m[3].*part;
+  };
+  auto w = sum(&Vec4::w);
+  return picture.at(sum(&Vec4::x) / w * 0.5f + 0.5f, 0.5f - sum(&Vec4::y) / w * 0.5f, channel);
+}
+
+} // namespace
+
 TEST_CASE("smooth floors mirror what the picture shows")
 {
   auto options = Studio::plain;
@@ -938,6 +953,105 @@ TEST_CASE("smooth floors mirror what the picture shows")
   CHECK(draw(true, 0.9f).at(0.5f, mirrored, 0) < 20);
 }
 
+TEST_CASE("rays mirror what the picture does not show")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  for (bool rays : {false, true}) {
+    CAPTURE(rays);
+    options.ray_traced_reflections = rays;
+    Studio studio(options);
+    if (!studio.device->capabilities().inline_ray_tracing) {
+      return;
+    }
+    auto floor = studio.material({.color = {0.9f, 0.9f, 0.9f, 1}, .roughness = 0.05f, .metalness = 1});
+    auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.6f, 0, 0}});
+    auto green = studio.material({.color = {0.05f, 0.8f, 0.05f, 1}, .roughness = 1});
+    Instance instances[] = {
+      {studio.cube, floor, transform({0, -1, -10}, {}, {20, 1, 20})},
+      {studio.cube, glow, transform({0, 3, -6}, {}, {0.5f, 0.5f, 0.5f})},
+    };
+    // The camera looks down, and only the mirror image of the box is in the picture.
+    Scene scene{
+      .camera = {.position = {0, 2, 0}, .rotation = look_at({0, 2, 0}, {0, 0, -4}), .field_of_view = 1},
+      .instances = instances,
+      .sun = {.intensity = 0, .shadows = false},
+      .sky = {black, black, black},
+    };
+    auto camera = detail::camera_view(scene.camera, 1);
+    auto settle = [&] {
+      Picture picture;
+      for (u32 i = 0; i < 12; ++i) {
+        picture = studio.draw(scene);
+      }
+      return picture;
+    };
+    // Below the floor as far as the front of the box is above it.
+    Vec3 image{0, -3.2f, -5.5f};
+    Vec3 beside{2, -3, -6};
+    auto picture = settle();
+    CHECK((shown(picture, camera, image, 0) > 100) == rays);
+    CHECK(shown(picture, camera, beside, 0) < 20);
+
+    // The sun shines at the box from behind the camera.
+    instances[1].material = green;
+    scene.sun = {.direction = {0, 0.3f, 1}, .color = {1, 1, 1}, .intensity = 4, .shadows = false};
+    picture = settle();
+    CHECK((shown(picture, camera, image, 1) > 100) == rays);
+    CHECK(shown(picture, camera, image, 0) < 60);
+    scene.sun.intensity = 0;
+    scene.sky = {{0.3f, 0.3f, 0.3f}, {0.3f, 0.3f, 0.3f}, {0, 0, 0}};
+    picture = settle();
+    CHECK(shown(picture, camera, beside, 0) > 100);
+    CHECK((shown(picture, camera, image, 0) < 40) == rays);
+
+    // So does a lamp.
+    Light lamp{.position = {0, 3, -3}, .range = 20, .intensity = 10};
+    scene.lights = std::span(&lamp, 1);
+    scene.sky = {black, black, black};
+    picture = settle();
+    CHECK((shown(picture, camera, image, 1) > 60) == rays);
+  }
+}
+
+TEST_CASE("bounced light settles without antialiasing or reflections")
+{
+  for (bool antialiasing : {false, true}) {
+    CAPTURE(antialiasing);
+    auto options = Studio::plain;
+    options.antialiasing = antialiasing;
+    options.screen_reflections = false;
+    options.ray_traced_light = true;
+    Studio studio(options);
+    if (!studio.device->capabilities().inline_ray_tracing) {
+      return;
+    }
+    Instance instances[] = {
+      {studio.cube, studio.white, transform({0, -2, -10}, {}, {8, 1, 8})},
+      {studio.cube, studio.white, transform({3, 1, -10}, {}, {0.2f, 2, 4})},
+    };
+    Scene scene{
+      .camera = {.position = {-3, 5, -2}, .rotation = look_at({-3, 5, -2}, {1, -1, -10}), .field_of_view = 1},
+      .instances = instances,
+      .sun = {.direction = {-1, 0, 0}, .color = {1, 1, 1}, .intensity = 4, .shadows = false},
+      .sky = {black, black, black},
+    };
+    for (u32 i = 0; i < 30; ++i) {
+      studio.draw(scene);
+    }
+    auto one = studio.draw(scene);
+    auto two = studio.draw(scene);
+    i32 apart = 0;
+    for (u32 i = 0; i < 400; ++i) {
+      auto x = static_cast<f32>(i % 20) / 20 + 0.02f;
+      auto y = static_cast<f32>(i / 20) / 20 + 0.02f;
+      apart += std::abs(one.at(x, y, 0) - two.at(x, y, 0));
+    }
+    // Less than one step on average.
+    CHECK(apart < 400);
+  }
+}
+
 TEST_CASE("rays carry light from surface to surface and into the shade")
 {
   auto options = Studio::plain;
@@ -969,12 +1083,7 @@ TEST_CASE("rays carry light from surface to surface and into the shade")
     return picture;
   };
   auto at = [&](const Picture &picture, Vec3 p, u32 channel) {
-    auto &m = camera.view_projection;
-    auto sum = [&](f32 Vec4::*part) {
-      return m[0].*part * p.x + m[1].*part * p.y + m[2].*part * p.z + m[3].*part;
-    };
-    auto w = sum(&Vec4::w);
-    return picture.at(sum(&Vec4::x) / w * 0.5f + 0.5f, 0.5f - sum(&Vec4::y) / w * 0.5f, channel);
+    return shown(picture, camera, p, channel);
   };
   Vec3 near_wall{1.8f, -1, -10};
   Vec3 far_off{-4, -1, -12};

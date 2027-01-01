@@ -39,6 +39,9 @@ struct RendererOptions {
   /// the place of ambient occlusion. Things with joints or morph weights and blended surfaces do not take part, and
   /// cutouts have no holes. Does nothing without Capabilities::inline_ray_tracing.
   bool ray_traced_light = false;
+  /// Follow rays to what smooth surfaces mirror, where the last picture does not show it. Leaves out the same things,
+  /// and shows metal as if it were painted. Does nothing without Capabilities::inline_ray_tracing.
+  bool ray_traced_reflections = false;
   /// Part of the light that spreads around bright places. Zero turns it off.
   f32 bloom = 0.04f;
   /// Adapt to how bright the scene is, like an eye.

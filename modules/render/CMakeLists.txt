@@ -1,7 +1,8 @@
 add_library(dazzle_render STATIC src/bounds.cpp src/environment.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
 dazzle_module(render)
 target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
-set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli" EMBED)
+set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli"
+  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/rays.hlsli" EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/cull.hlsl ENTRIES CullCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/pyramid.hlsl ENTRIES PyramidCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/bounce.hlsl ENTRIES BounceCS GatherCS SpreadCS ${shared})
@@ -11,6 +12,7 @@ dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS
 dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
   HistogramCS ExposureCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SUFFIX Traced ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/screen.hlsl ENTRIES ScreenVS SkyPS ToneMapPS ${shared})
 if(DAZZLE_BUILD_TESTS)
   dazzle_add_test(dazzle_render_tests tests/render.cpp ARGUMENTS --last=13)
@@ -22,14 +24,16 @@ if(DAZZLE_BUILD_TESTS)
   set_tests_properties(dazzle_render_tests PROPERTIES LABELS hardware)
   add_test(NAME dazzle_render_software_tests COMMAND dazzle_render_tests --last=13)
   set(second --first=14 --last=22)
-  set(third --first=23)
-  foreach(part second third)
+  set(third --first=23 --last=26)
+  set(fourth --first=27)
+  foreach(part second third fourth)
     add_test(NAME dazzle_render_${part}_tests COMMAND dazzle_render_tests ${${part}})
     set_tests_properties(dazzle_render_${part}_tests PROPERTIES TIMEOUT 60 LABELS hardware)
     add_test(NAME dazzle_render_${part}_software_tests COMMAND dazzle_render_tests ${${part}})
   endforeach()
   set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests
-    dazzle_render_third_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+    dazzle_render_third_software_tests dazzle_render_fourth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
   # Start the longest ones first.
-  set_tests_properties(dazzle_render_third_software_tests dazzle_render_second_software_tests PROPERTIES COST 1000)
+  set_tests_properties(dazzle_render_second_software_tests dazzle_render_third_software_tests
+    dazzle_render_fourth_software_tests PROPERTIES COST 1000)
 endif()

@@ -20,6 +20,7 @@
 #include <SkyPS.h>
 #include <SmoothCS.h>
 #include <SurfacePS.h>
+#include <SurfacePSTraced.h>
 #include <SurfaceVS.h>
 #include <ToneMapPS.h>
 #include <UnrollCS.h>
@@ -131,7 +132,6 @@ struct BounceConstants {
   u32 guide = no_index;
   u32 last_guide = no_index;
   u32 history = no_index;
-  u32 scene = no_index;
   Vec2 size;
   u32 step = 0;
   u32 recent = no_index;
@@ -259,9 +259,18 @@ struct Renderer::Impl {
     u64 frame_data);
   Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
   Result<void> prepare(Frame &frame, EnvironmentObject &environment);
+  /// Whether light bounces.
   bool traces() const;
+  /// Whether anything needs rays.
+  bool uses_rays() const;
   Result<void> build_rays(Frame &frame, std::span<const RayInstance> instances);
-  void bounce(Frame &frame, Texture depth, const std::array<Texture, 2> &rooms, Texture last_light, u64 frame_data);
+  void bounce(
+    Frame &frame,
+    Texture depth,
+    const std::array<Texture, 2> &rooms,
+    Texture past,
+    bool continues,
+    u64 frame_data);
   bool take_room(MeshObject &mesh);
   void give_back(const MeshObject &mesh);
   void collect_meshes();
@@ -394,7 +403,8 @@ Result<void> Renderer::Impl::make_pipelines()
     shadow.depth_clip = false;
     shadow.name = "Shadow";
     pipelines.shadow[both] = keep(device.create_pipeline(shadow));
-    surface.pixel = embedded(SurfacePS);
+    bool traced = options.ray_traced_reflections && uses_rays();
+    surface.pixel = traced ? embedded(SurfacePSTraced) : embedded(SurfacePS);
     surface.colors = {{light_format}, {motion_format}};
     surface.depth_write = false;
     // Whatever shows was already found, including the holes of cutouts.
@@ -615,6 +625,11 @@ bool Renderer::Impl::traces() const
   return options.ray_traced_light && device.capabilities().inline_ray_tracing;
 }
 
+bool Renderer::Impl::uses_rays() const
+{
+  return (options.ray_traced_light || options.ray_traced_reflections) && device.capabilities().inline_ray_tracing;
+}
+
 Result<void> Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstance> instances)
 {
   if (instances.size() > ray_limit || !ray_limit) {
@@ -644,7 +659,8 @@ void Renderer::Impl::bounce(
   Frame &frame,
   Texture depth,
   const std::array<Texture, 2> &rooms,
-  Texture last_light,
+  Texture past,
+  bool continues,
   u64 frame_data)
 {
   auto next = step % 2;
@@ -654,7 +670,6 @@ void Renderer::Impl::bounce(
     .target = device.storage(rooms[0]),
     .guide = device.storage(guides[next]),
     .last_guide = device.sampled(guides[last]),
-    .scene = device.sampled(ray_scene),
     .size = {static_cast<f32>(desc.width), static_cast<f32>(desc.height)},
   };
   auto run = [&](std::string name, Pipeline pipeline, std::vector<Use> uses) {
@@ -670,8 +685,10 @@ void Renderer::Impl::bounce(
     {rooms[0], Access::storage},
     {guides[next], Access::storage},
   };
-  if (last_light) {
-    uses.emplace_back(last_light, Access::sampled);
+  if (past) {
+    uses.emplace_back(past, Access::sampled);
+  }
+  if (continues) {
     uses.emplace_back(guides[last], Access::sampled);
   }
   run("Bounce light", pipelines.bounce, uses);
@@ -686,7 +703,7 @@ void Renderer::Impl::bounce(
     {bounced[next], Access::storage},
     {recent[next], Access::storage},
   };
-  if (last_light) {
+  if (continues) {
     constants.history = device.sampled(bounced[last]);
     constants.last_recent = device.sampled(recent[last]);
     uses.emplace_back(recent[last], Access::sampled);
@@ -1005,7 +1022,7 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   fill(impl.indices, desc.indices, mesh.first_index);
   fill(impl.skins, desc.skin, mesh.gpu.first_skin);
   fill(impl.morphs, desc.morphs, mesh.gpu.first_morph);
-  if (filled && impl.traces()) {
+  if (filled && impl.uses_rays()) {
     auto rays = impl.device.create_ray_mesh({
       .geometries = {{
         .vertices = impl.vertices,
@@ -1327,6 +1344,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     jitter = {(halton(place, 2) * 2 - 1) / target_size.x, (halton(place, 3) * 2 - 1) / target_size.y};
   }
   bool traces = impl.traces() && count;
+  bool uses_rays = impl.uses_rays() && count;
   std::array<Texture, 2> rooms;
   for (auto &room : rooms) {
     if (traces) {
@@ -1368,8 +1386,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       return prepared;
     }
   }
-  bool reflects = continues && impl.options.antialiasing && impl.options.screen_reflections;
   auto past = impl.history[impl.step % 2];
+  // Whether the last picture is there to look things up in.
+  bool looks_back = continues && impl.options.antialiasing;
+  bool reflects = looks_back && impl.options.screen_reflections;
+  if (uses_rays) {
+    if (auto ready = impl.build_rays(frame, rays); !ready) {
+      return ready;
+    }
+  }
   auto cascades = sun_cascades(scene.camera, aspect, scene.sun, impl.options.shadow_size);
   bool shadows = scene.sun.shadows && count;
   auto listed = [&]<class T>(const std::vector<T> &elements) {
@@ -1431,11 +1456,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .environment_levels = environment ? static_cast<f32>(device.description(environment->cube).mips) : 0,
     .environment_turn = {std::cos(scene.sky.environment_turn), std::sin(scene.sky.environment_turn)},
     .environment_strength = scene.sky.environment_strength,
-    .last_light = reflects ? device.sampled(past) : no_index,
+    .last_light = looks_back ? device.sampled(past) : no_index,
     .scene_depth = device.sampled(*depth),
     .bounced = traces ? device.sampled(rooms[1]) : no_index,
     .bounce_guide = traces ? device.sampled(impl.guides[impl.step % 2]) : no_index,
     .indices = device.sampled(impl.indices),
+    .ray_scene = uses_rays ? device.sampled(impl.ray_scene) : no_index,
+    .last_guide = traces && continues ? device.sampled(impl.guides[1 - impl.step % 2]) : no_index,
+    .mirrors = reflects,
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   impl.last_view_projection = camera.view_projection;
@@ -1591,10 +1619,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.draw_instances(pass, impl.pipelines.depth, 0, last_view, buckets(last_view), frame_data);
   }
   if (traces) {
-    if (auto ready = impl.build_rays(frame, rays); !ready) {
-      return ready;
-    }
-    impl.bounce(frame, *depth, rooms, reflects ? past : Texture{}, frame_data);
+    impl.bounce(frame, *depth, rooms, looks_back ? past : Texture{}, continues, frame_data);
   }
   if (*occlusion) {
     impl.effect(
@@ -1628,8 +1653,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (!particles.empty() || reflects) {
       uses.emplace_back(*depth, Access::sampled);
     }
-    if (reflects) {
+    bool ray_mirrors = uses_rays && impl.options.ray_traced_reflections;
+    if (reflects || (ray_mirrors && looks_back)) {
       uses.emplace_back(past, Access::sampled);
+    }
+    if (ray_mirrors) {
+      uses.emplace_back(device.buffer(impl.ray_scene), Access::rays);
+    }
+    if (ray_mirrors && traces && continues) {
+      uses.emplace_back(impl.guides[1 - impl.step % 2], Access::sampled);
     }
     if (traces) {
       uses.emplace_back(rooms[1], Access::sampled);
