@@ -116,6 +116,25 @@ public:
     return buffer;
   }
 
+  /// Tiles of a sparse texture.
+  SparseLayout sparse_layout(Texture texture) const;
+  /// Give tiles memory. Their content is undefined until upload(). Mapping a tile again changes nothing.
+  Result<void> map_tiles(Texture texture, std::span<const TileRegion> regions);
+  /// Take the memory back. Shaders read zero there from the next submitted frame on.
+  void unmap_tiles(Texture texture, std::span<const TileRegion> regions);
+
+  /// Make a texture in which shaders record what they wanted to sample from another, through storage() and
+  /// FeedbackTexture2D<SAMPLER_FEEDBACK_MIN_MIP>. Each texel of the record covers a square region of this size, a power
+  /// of two from 4 up to half of the texture. Needs Capabilities::sampler_feedback.
+  Result<Texture> create_feedback(Texture texture, u32 region);
+
+  /// Move something evictable out of video memory once the GPU has finished with it, or back in, which blocks. Frames
+  /// must not use it in between. Every evict() needs one make_resident().
+  void evict(Texture texture);
+  void evict(Buffer buffer);
+  Result<void> make_resident(Texture texture);
+  Result<void> make_resident(Buffer buffer);
+
   /// Whether the data of every upload() so far has arrived.
   bool uploads_finished() const;
 
@@ -158,6 +177,8 @@ public:
   Result<RayScene> create_ray_scene(u32 instance_limit, std::string name = {});
   /// Compiles before it returns, so call it from a worker if that takes too long.
   Result<RayPipeline> create_ray_pipeline(const RayPipelineDesc &desc);
+  Result<WorkGraph> create_work_graph(const WorkGraphDesc &desc);
+  void destroy(WorkGraph graph);
   void destroy(RayMesh mesh);
   void destroy(RayScene scene);
   void destroy(RayPipeline pipeline);

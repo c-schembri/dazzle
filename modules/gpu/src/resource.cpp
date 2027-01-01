@@ -107,6 +107,18 @@ u32 DeviceState::make_sampled(
 
 u32 DeviceState::make_storage(ID3D12Resource *resource, const TextureDesc &desc, u32 mip, bool as_array)
 {
+  auto index = allocate_view();
+  write_storage_view(resource, desc, mip, as_array, view_handle(index));
+  return index;
+}
+
+void DeviceState::write_storage_view(
+  ID3D12Resource *resource,
+  const TextureDesc &desc,
+  u32 mip,
+  bool as_array,
+  D3D12_CPU_DESCRIPTOR_HANDLE place)
+{
   D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
   view.Format = native_format(desc.format).storage;
   if (desc.kind == TextureKind::volume) {
@@ -119,9 +131,7 @@ u32 DeviceState::make_storage(ID3D12Resource *resource, const TextureDesc &desc,
     view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     view.Texture2D = {mip, 0};
   }
-  auto index = allocate_view();
-  device->CreateUnorderedAccessView(resource, nullptr, &view, view_handle(index));
-  return index;
+  device->CreateUnorderedAccessView(resource, nullptr, &view, place);
 }
 
 u32 DeviceState::make_buffer_view(ID3D12Resource *resource, u64 offset, u64 size, u32 stride, bool storage)
@@ -152,8 +162,10 @@ Result<Texture> DeviceState::add_texture(TextureObject object)
   object.resource->SetName(wide(desc.name).c_str());
   object.states.assign(static_cast<std::size_t>(desc.mips) * desc.layers, D3D12_RESOURCE_STATE_COMMON);
   object.needed.assign(object.states.size(), no_state);
-  object.sampled = make_sampled(object.resource.Get(), desc, {}, false);
-  if (desc.storage) {
+  if (!object.feedback) {
+    object.sampled = make_sampled(object.resource.Get(), desc, {}, false);
+  }
+  if (desc.storage && !object.feedback) {
     for (u32 mip = 0; mip < desc.mips; ++mip) {
       object.storage.push_back(make_storage(object.resource.Get(), desc, mip, false));
     }
@@ -275,6 +287,10 @@ Result<void> DeviceState::flush_uploads_locked()
   }
   auto closed = checked(up.open.commands.list->Close());
   if (closed) {
+    if (tile_value) {
+      // Tiles get their memory on the graphics queue, and must have it before anything is copied there.
+      up.queue.queue->Wait(tile_fence.Get(), tile_value);
+    }
     ID3D12CommandList *lists[] = {up.open.commands.list.Get()};
     up.queue.queue->ExecuteCommandLists(1, lists);
   }
@@ -302,11 +318,25 @@ void DeviceState::discard(Texture texture)
     return;
   }
   auto descriptors = std::move(object.storage);
-  descriptors.push_back(object.sampled);
+  if (object.sampled != no_index) {
+    descriptors.push_back(object.sampled);
+  }
   for (auto &view : object.views) {
     descriptors.push_back(view.index);
   }
-  retire({.object = object.resource, .allocation = object.allocation, .descriptors = std::move(descriptors)});
+  std::vector<Tile> tiles;
+  if (object.sparse) {
+    tiles = std::move(object.sparse->packed);
+    for (auto &entry : object.sparse->tiles) {
+      tiles.push_back(entry.second);
+    }
+  }
+  retire({
+    .object = object.resource,
+    .allocation = object.allocation,
+    .descriptors = std::move(descriptors),
+    .tiles = std::move(tiles),
+  });
 }
 
 void DeviceState::discard(Buffer buffer)
@@ -377,10 +407,15 @@ Result<Texture> Device::create_texture(const TextureDesc &wanted)
   HRESULT made = S_OK;
   if (desc.sparse) {
     resource.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    if (!desc.target) {
+      resource.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+      object.simultaneous = true;
+    }
     made = state_->device->CreateReservedResource(&resource, state, clear_value, IID_PPV_ARGS(&object.resource));
   } else {
     // Memory of its own lets the driver compress targets best, and saves having to clear them first.
-    auto flags = desc.target ? D3D12MA::ALLOCATION_FLAG_COMMITTED : D3D12MA::ALLOCATION_FLAG_NONE;
+    bool alone = desc.target || desc.evictable;
+    auto flags = alone ? D3D12MA::ALLOCATION_FLAG_COMMITTED : D3D12MA::ALLOCATION_FLAG_NONE;
     D3D12MA::ALLOCATION_DESC memory{.Flags = flags, .HeapType = D3D12_HEAP_TYPE_DEFAULT};
     made = state_->allocator->CreateResource(
       &memory,
@@ -392,6 +427,11 @@ Result<Texture> Device::create_texture(const TextureDesc &wanted)
   }
   if (auto result = state_->checked(made); !result) {
     return fail(result.error());
+  }
+  if (desc.sparse) {
+    if (auto mapped = state_->set_up_sparse(object); !mapped) {
+      return fail(mapped.error());
+    }
   }
   return state_->add_texture(std::move(object));
 }
@@ -425,7 +465,8 @@ Result<Buffer> Device::create_buffer(const BufferDesc &wanted)
     heap = D3D12_HEAP_TYPE_READBACK;
     state = D3D12_RESOURCE_STATE_COPY_DEST;
   }
-  D3D12MA::ALLOCATION_DESC memory{.HeapType = heap};
+  auto flags = desc.evictable ? D3D12MA::ALLOCATION_FLAG_COMMITTED : D3D12MA::ALLOCATION_FLAG_NONE;
+  D3D12MA::ALLOCATION_DESC memory{.Flags = flags, .HeapType = heap};
   auto made = state_->allocator->CreateResource(
     &memory,
     &resource,

@@ -54,6 +54,8 @@ Visual Studio 2022 is all you need. CMake downloads the Direct3D runtime, the sh
 
 - [Frames, passes and resources](modules/gpu/README.md)
 - [Windows and input](modules/window/README.md)
+- [Shaders at run time](modules/shaders/README.md)
+- [Dear ImGui](modules/imgui/README.md)
 - [Threads](docs/threads.md)
 - [What is done and what is not](docs/status.md)
 - [Development rules](AGENTS.md)

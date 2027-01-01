@@ -30,6 +30,7 @@ constexpr u32 sampler_limit = 2048;
 constexpr u32 target_limit = 4096;
 constexpr u32 timing_limit = 1024;
 constexpr u32 constant_limit = 32;
+constexpr u32 clear_view_limit = 1024;
 /// Shader tables start at a multiple of this, so that one record each keeps every table simple.
 constexpr u32 ray_record = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
 constexpr u64 upload_chunk = 16ull << 20;
@@ -90,6 +91,25 @@ struct TemporaryMemory {
   u64 size = 0;
 };
 
+/// 64 KB somewhere in the tile heaps.
+struct Tile {
+  u32 heap = 0;
+  u32 index = 0;
+};
+
+struct TileHeap {
+  ComPtr<ID3D12Heap> heap;
+  bool targets = false;
+  std::vector<u32> free;
+};
+
+/// Which memory the tiles of a sparse texture have.
+struct SparseState {
+  SparseLayout layout;
+  std::unordered_map<u64, Tile> tiles;
+  std::vector<Tile> packed;
+};
+
 struct TextureObject {
   TextureDesc desc;
   ComPtr<ID3D12Resource> resource;
@@ -104,6 +124,12 @@ struct TextureObject {
   u64 pass = 0;
   Batches used;
   Batches written;
+  std::unique_ptr<SparseState> sparse;
+  /// Returns to the common state after every pass, which lets uploads and frames use it at once.
+  bool simultaneous = false;
+  /// Records what shaders sample.
+  bool feedback = false;
+  ComPtr<ID3D12Resource> paired;
   TemporaryMemory temporary;
   /// Took over memory from another temporary and was not used since.
   bool aliased = false;
@@ -165,6 +191,13 @@ struct RayPipelineObject {
   u64 address = 0;
   u32 misses = 0;
   u32 hits = 0;
+};
+
+struct WorkGraphObject {
+  ComPtr<ID3D12StateObject> state;
+  D3D12_PROGRAM_IDENTIFIER program{};
+  Buffer memory;
+  bool initialized = false;
 };
 
 struct CommandList {
@@ -229,6 +262,9 @@ struct Retired {
   ComPtr<IUnknown> object;
   ComPtr<D3D12MA::Allocation> allocation;
   std::vector<u32> descriptors;
+  std::vector<Tile> tiles;
+  /// Move out of video memory instead of letting go.
+  ComPtr<ID3D12Pageable> evicted;
 };
 
 /// Copies to the GPU in the background.
@@ -303,6 +339,16 @@ struct DeviceState {
   Pool<RayMeshObject, RayMeshTag> ray_meshes;
   Pool<RaySceneObject, RaySceneTag> ray_scenes;
   Pool<RayPipelineObject, RayPipelineTag> ray_pipelines;
+  Pool<WorkGraphObject, WorkGraphTag> work_graphs;
+
+  std::mutex tile_mutex;
+  std::vector<TileHeap> tile_heaps;
+  /// Signalled by the graphics queue after tiles were mapped, for uploads to wait on.
+  ComPtr<ID3D12Fence> tile_fence;
+  u64 tile_value = 0;
+  /// Views that only the CPU sees, which clearing needs.
+  ComPtr<ID3D12DescriptorHeap> clear_views;
+  std::atomic<u32> clear_view = 0;
   Uploader uploader;
 
   std::mutex pipeline_mutex;
@@ -360,6 +406,12 @@ struct DeviceState {
     bool stencil,
     bool as_array = false);
   u32 make_storage(ID3D12Resource *resource, const TextureDesc &desc, u32 mip, bool as_array);
+  void write_storage_view(
+    ID3D12Resource *resource,
+    const TextureDesc &desc,
+    u32 mip,
+    bool as_array,
+    D3D12_CPU_DESCRIPTOR_HANDLE place);
   u32 make_buffer_view(ID3D12Resource *resource, u64 offset, u64 size, u32 stride, bool storage);
 
   Result<Texture> add_texture(TextureObject object);
@@ -367,6 +419,10 @@ struct DeviceState {
 
   /// Memory for acceleration structures, or for what building them needs in between.
   Result<Buffer> create_ray_buffer(u64 size, bool acceleration, std::string name);
+
+  Result<Tile> allocate_tile(bool targets);
+  void free_tiles(std::span<const Tile> tiles);
+  Result<void> set_up_sparse(TextureObject &object);
 
   void discard(Texture texture);
   void discard(Buffer buffer);
@@ -440,6 +496,7 @@ struct PassState {
   /// The bound pipeline works, so draws and dispatches may go ahead.
   bool ready = false;
   RayPipelineObject *rays = nullptr;
+  WorkGraphObject *graph = nullptr;
   bool timed = false;
   u32 timing = 0;
   i64 started = 0;

@@ -2,6 +2,7 @@
 
 #include <dazzle/gpu/rays.hpp>
 #include <dazzle/gpu/resource.hpp>
+#include <dazzle/gpu/streaming.hpp>
 #include <string_view>
 #include <type_traits>
 
@@ -213,6 +214,22 @@ public:
   bool bind(RayPipeline pipeline);
   /// Start one ray generation shader for each point of a grid. The number picks one of RayPipelineDesc::generation.
   void trace(u32 x, u32 y = 1, u32 z = 1, u32 generation = 0);
+  /// Use a work graph for dispatch_graph().
+  bool bind(WorkGraph graph);
+
+  /// Start the first node of the graph once for each record. Nodes without input ignore what the records hold.
+  template <class T>
+  void dispatch_graph(std::span<const T> records)
+  {
+    static_assert(std::is_trivially_copyable_v<T>);
+    start_graph(records.data(), static_cast<u32>(records.size()), sizeof(T));
+  }
+
+  /// Fill every level and layer of a texture with storage.
+  void clear(Texture texture, std::array<f32, 4> value = {});
+  void clear(Texture texture, std::array<u32, 4> value);
+  /// Forget what a feedback texture recorded. Needed before its first use too.
+  void clear_feedback(Texture feedback);
   /// Finish writes to a buffer or texture before later dispatches of this same pass use it.
   void storage_barrier(Buffer buffer);
   void storage_barrier(Texture texture);
@@ -220,6 +237,8 @@ public:
 private:
   using Pass::Pass;
   friend class Frame;
+
+  void start_graph(const void *records, u32 count, u32 stride);
 };
 
 /// Copies between buffers and textures.
@@ -228,6 +247,10 @@ public:
   void copy(Buffer source, Buffer destination, u64 size, u64 source_offset = 0, u64 destination_offset = 0);
   /// Copy one region between textures whose formats have the same size. Sizes come from the source.
   void copy(Texture source, const TextureRegion &from, Texture destination, const TextureRegion &to);
+  /// Turn what shaders recorded into an r8_uint texture with one texel for each region: the finest level that was
+  /// wanted there, or 255 for none. Declare them as resolve_source and
+  /// resolve_destination.
+  void read_feedback(Texture feedback, Texture destination);
   void write(Buffer destination, std::span<const std::byte> data, u64 offset = 0);
   /// Rows follow each other without gaps unless a pitch is given.
   void write(Texture destination, const TextureRegion &region, std::span<const std::byte> data, u32 row_pitch = 0);

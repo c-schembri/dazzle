@@ -296,6 +296,14 @@ Result<void> DeviceState::create_heaps()
   if (auto result = check(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&samplers))); !result) {
     return result;
   }
+  D3D12_DESCRIPTOR_HEAP_DESC hidden{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, clear_view_limit};
+  if (auto result = check(device->CreateDescriptorHeap(&hidden, IID_PPV_ARGS(&clear_views))); !result) {
+    return result;
+  }
+  auto fence = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tile_fence));
+  if (auto result = check(fence); !result) {
+    return result;
+  }
   view_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   sampler_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
   color_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -555,6 +563,11 @@ void DeviceState::collect()
       return false;
     }
     free_views_now(object.descriptors);
+    free_tiles(object.tiles);
+    if (object.evicted) {
+      ID3D12Pageable *pageable = object.evicted.Get();
+      device->Evict(1, &pageable);
+    }
     return true;
   });
 }

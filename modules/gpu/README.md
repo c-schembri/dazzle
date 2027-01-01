@@ -39,7 +39,8 @@ float value = depth.SampleLevel(linear_clamp, place, 0);
 `Device::sampled()` and `Device::storage()` give the indices. `b0` holds up to 128 bytes of `constants()`, and `b1` and
 `b2` hold `uniforms()`. Use `NonUniformResourceIndex` when neighbouring pixels may use different indices.
 
-`dazzle_add_shaders()` compiles them with the program. The end of each name tells the stage: `VS`, `PS`, `CS`, `MS`, `AS`.
+`dazzle_add_shaders()` compiles them with the program. The end of each name tells the stage: `VS`, `PS`, `CS`, `MS`, `AS`, or `RT` for a library of
+ray tracing or work graph shaders.
 
 ## Recording on many threads
 
@@ -57,6 +58,26 @@ dazzle::parallel_for(workers, 8, [&](u32 i) {
 - `Frame::temporary()` is for targets that only one frame needs. They take turns in the same memory.
 - `Device::upload()` fills new textures and buffers in the background. Frames wait for it on the GPU only.
 - `Device::destroy()` is always safe. The object stays until the GPU has finished with it.
+
+## Textures larger than memory
+
+Create a texture with `sparse`, and give only the tiles that are needed memory with `Device::map_tiles()` before
+`upload()`. Shaders read zero elsewhere, and `CheckAccessFullyMapped()` tells them. `create_feedback()` records which
+levels shaders wanted, and `CopyPass::read_feedback()` turns that into numbers.
+
+## Rays
+
+```cpp
+frame.build(std::span(&mesh, 1));
+frame.build(scene, instances);
+auto pass = frame.compute({.name = "Rays", .uses = {{device.buffer(scene), Access::rays}, {light, Access::storage}}});
+```
+
+Any shader can then ask `RaytracingAccelerationStructure scene = ResourceDescriptorHeap[index]` with a `RayQuery`. The
+index comes from `Device::sampled(scene)`. `create_ray_pipeline()` and `ComputePass::trace()` are for shaders per hit.
+Build a mesh once, or `update()` it when its vertices move. Build the scene whenever anything moved.
+
+Rays, sparse textures, feedback and work graphs depend on the card. Look at `Device::capabilities()` first.
 
 ## Finding mistakes
 

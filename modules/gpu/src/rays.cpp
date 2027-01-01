@@ -19,7 +19,8 @@ std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> native_geometries(const DeviceState 
     triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
     triangles.VertexCount = geometry.vertex_count;
     triangles.VertexBuffer = {
-      device.buffer(geometry.vertices).address + geometry.vertex_offset, geometry.vertex_stride};
+      device.buffer(geometry.vertices).address + geometry.vertex_offset,
+      geometry.vertex_stride};
     if (geometry.indices) {
       triangles.IndexFormat = geometry.index_size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
       triangles.IndexCount = geometry.index_count;
@@ -76,8 +77,8 @@ Result<Buffer> DeviceState::create_ray_buffer(u64 size, bool acceleration, std::
   BufferObject object;
   object.desc = {.size = size, .name = std::move(name)};
   object.acceleration = acceleration;
-  auto made = allocator->CreateResource(
-    &memory, &desc, state, nullptr, &object.allocation, IID_PPV_ARGS(&object.resource));
+  auto made = allocator
+                ->CreateResource(&memory, &desc, state, nullptr, &object.allocation, IID_PPV_ARGS(&object.resource));
   if (auto result = checked(made); !result) {
     return fail(result.error());
   }
@@ -310,7 +311,9 @@ Result<RayPipeline> Device::create_ray_pipeline(const RayPipelineDesc &desc)
   // Name what is needed, because the file may hold shaders of other kinds too.
   std::vector<D3D12_EXPORT_DESC> exports;
   auto use_export = [&](const std::string &text) {
-    auto known = [&](const D3D12_EXPORT_DESC &entry) { return wide(text) == entry.Name; };
+    auto known = [&](const D3D12_EXPORT_DESC &entry) {
+      return wide(text) == entry.Name;
+    };
     if (!text.empty() && std::ranges::none_of(exports, known)) {
       exports.push_back({name(text), nullptr, D3D12_EXPORT_FLAG_NONE});
     }
@@ -337,7 +340,9 @@ Result<RayPipeline> Device::create_ray_pipeline(const RayPipelineDesc &desc)
     parts.push_back({D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &group});
   }
   D3D12_STATE_OBJECT_DESC native{
-    D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, static_cast<UINT>(parts.size()), parts.data()};
+    D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
+    static_cast<UINT>(parts.size()),
+    parts.data()};
   RayPipelineObject object;
   auto made = state_->device->CreateStateObject(&native, IID_PPV_ARGS(&object.state));
   if (FAILED(made)) {

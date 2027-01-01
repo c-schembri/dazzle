@@ -48,6 +48,8 @@ struct TextureDesc {
   bool storage = false;
   /// Reserve only addresses. Nothing has memory until Device::map_tiles().
   bool sparse = false;
+  /// Device::evict() can take it out of video memory for a while.
+  bool evictable = false;
   /// Clearing to these values is fastest.
   std::array<f32, 4> clear_color{};
   /// Zero suits depth that runs from 1 up close to 0 far away, which keeps the most precision.
@@ -72,6 +74,8 @@ struct BufferDesc {
   Memory memory = Memory::gpu;
   /// Shaders may write to it.
   bool storage = false;
+  /// Device::evict() can take it out of video memory for a while.
+  bool evictable = false;
   std::string name;
 };
 
@@ -143,6 +147,9 @@ enum class Access : u8 {
   storage,
   copy_source,
   copy_destination,
+  /// Of CopyPass::read_feedback().
+  resolve_source,
+  resolve_destination,
   /// Arguments of indirect draws and dispatches.
   indirect,
   vertices,

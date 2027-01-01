@@ -27,6 +27,10 @@ D3D12_RESOURCE_STATES native_access(Access access, QueueKind queue)
     return D3D12_RESOURCE_STATE_COPY_SOURCE;
   case Access::copy_destination:
     return D3D12_RESOURCE_STATE_COPY_DEST;
+  case Access::resolve_source:
+    return D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+  case Access::resolve_destination:
+    return D3D12_RESOURCE_STATE_RESOLVE_DEST;
   case Access::indirect:
     return D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
   case Access::vertices:
@@ -339,6 +343,19 @@ PassState &FrameState::place(std::string_view name, QueueKind queue, bool timed)
     texture->used.on[queue] = pass.batch;
     if (texture_changes(*texture).any) {
       texture->written.on[queue] = pass.batch;
+    }
+    if (texture->simultaneous) {
+      // Nothing is left behind, so the next pass starts from the common state again.
+      for (std::size_t i = 0; i < texture->states.size(); ++i) {
+        auto needed = texture->needed[i];
+        if (needed != no_state && needed != D3D12_RESOURCE_STATE_COMMON) {
+          D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+          barrier.Transition = {texture->resource.Get(), static_cast<UINT>(i), needed, D3D12_RESOURCE_STATE_COMMON};
+          pass.after.push_back(barrier);
+        }
+      }
+      std::ranges::fill(texture->needed, no_state);
+      continue;
     }
     settle(*texture);
   }
