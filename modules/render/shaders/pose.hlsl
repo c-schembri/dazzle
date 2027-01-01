@@ -1,4 +1,6 @@
-#include "pose.hlsli"
+#include <dazzle/render/pose.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   uint target;

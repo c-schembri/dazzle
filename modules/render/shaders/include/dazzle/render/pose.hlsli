@@ -1,6 +1,8 @@
 #pragma once
 // Moving vertices with joints and morph targets.
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+namespace dazzle {
 
 struct JointTransform {
   row_major float3x4 transform;
@@ -22,8 +24,13 @@ float3x4 blend_joints(uint joints, SkinVertex skin)
 // transform of the instance.
 Vertex posed_vertex(Instance instance, Mesh mesh, uint id, out float3 last_position)
 {
+  Vertex vertex = {0.0.xxx, float3(0, 1, 0), float4(1, 0, 0, 1), 0.0.xx};
+  last_position = 0;
+  if (mesh.first_vertex == no_index) {
+    return vertex;
+  }
   StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
-  Vertex vertex = vertices[mesh.first_vertex + id];
+  vertex = vertices[mesh.first_vertex + id];
   if (instance.morph_weights != no_index) {
     StructuredBuffer<MorphVertex> morphs = ResourceDescriptorHeap[frame.morphs];
     StructuredBuffer<float> weights = ResourceDescriptorHeap[frame.morph_weights];
@@ -48,3 +55,5 @@ Vertex posed_vertex(Instance instance, Mesh mesh, uint id, out float3 last_posit
   }
   return vertex;
 }
+
+} // namespace dazzle

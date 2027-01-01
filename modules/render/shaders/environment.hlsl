@@ -1,4 +1,6 @@
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   uint source;
@@ -86,4 +88,42 @@ void BlurCS(uint3 id : SV_DispatchThreadID)
     }
   }
   target[id] = float4(sum / max(weights, 1e-4), 1);
+}
+
+// Light from everywhere as a few smooth waves, as environment_waves() in src/environment.cpp finds them in a picture.
+[numthreads(1, 1, 1)]
+void WavesCS()
+{
+  TextureCube<float4> source = ResourceDescriptorHeap[constants.source];
+  RWStructuredBuffer<float4> target = ResourceDescriptorHeap[constants.target];
+  const float scale[9] = {
+    0.282095, 0.325735, 0.325735, 0.325735, 0.273137, 0.273137, 0.078848, 0.273137, 0.1365685};
+  float4 sums[9] = (float4[9])0;
+  for (uint face = 0; face < 6; ++face) {
+    for (uint y = 0; y < constants.size; ++y) {
+      for (uint x = 0; x < constants.size; ++x) {
+        float3 d = cube_direction(uint3(x, y, face));
+        float2 p = (float2(x, y) + 0.5) / constants.size * 2 - 1;
+        // Texels near the corners cover less of the sphere.
+        float area = 4 / (constants.size * constants.size * pow(1 + dot(p, p), 1.5));
+        const float waves[9] = {
+          0.282095,
+          0.488603 * d.y,
+          0.488603 * d.z,
+          0.488603 * d.x,
+          1.092548 * d.x * d.y,
+          1.092548 * d.y * d.z,
+          0.315392 * (3 * d.y * d.y - 1),
+          1.092548 * d.x * d.z,
+          0.546274 * (d.x * d.x - d.z * d.z)};
+        float3 light = source.SampleLevel(linear_clamp, d, 0).rgb;
+        for (uint i = 0; i < 9; ++i) {
+          sums[i].rgb += light * (waves[i] * area);
+        }
+      }
+    }
+  }
+  for (uint i = 0; i < 9; ++i) {
+    target[i] = sums[i] * scale[i];
+  }
 }

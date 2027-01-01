@@ -1,4 +1,6 @@
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   uint source;
@@ -34,7 +36,7 @@ Pixel SkyPS(Corner input)
   float4 last = mul(frame.last_view_projection, float4(direction, 0));
   Pixel output;
   direction = normalize(direction);
-  output.light = float4(through_fog(sky_color(direction), direction, 1e5), 1);
+  output.light = frame.transparent ? 0 : float4(through_fog(sky_color(direction), direction, 1e5), 1);
   output.motion = (place - last.xy / last.w) * float2(0.5, -0.5);
   return output;
 }
@@ -67,10 +69,17 @@ float3 to_pq(float3 light)
 float4 ToneMapPS(Corner input) : SV_Target
 {
   Texture2D<float4> source = ResourceDescriptorHeap[constants.source];
-  float3 light = source.Load(int3(input.position.xy, 0)).rgb;
+  float4 picture = source.Load(int3(input.position.xy, 0));
+  float3 light = picture.rgb;
+  float covers = 1;
   if (constants.bloom != no_index) {
     Texture2D<float4> bloom = ResourceDescriptorHeap[constants.bloom];
     light = lerp(light, bloom.SampleLevel(linear_clamp, input.position.xy / frame.output_size, 0).rgb, frame.bloom);
+  }
+  if (frame.transparent) {
+    // Edges hold only a part of the light of what they show.
+    covers = saturate(picture.a);
+    light /= max(covers, 1e-3);
   }
   float exposure = frame.exposure;
   if (frame.auto_exposure != no_index) {
@@ -80,12 +89,12 @@ float4 ToneMapPS(Corner input) : SV_Target
   if (frame.hdr) {
     float3 bright = compress(light * exposure, frame.maximum_nits / frame.paper_nits) * frame.paper_nits;
     if (frame.hdr == 2) {
-      return float4(bright / 80, 1);
+      return float4(bright / 80, covers);
     }
     const float3x3 to_rec2020 = {
       {0.627404, 0.329283, 0.043313}, {0.069097, 0.919540, 0.011362}, {0.016391, 0.088013, 0.895595}};
-    return float4(to_pq(mul(to_rec2020, bright) / 10000), 1);
+    return float4(to_pq(mul(to_rec2020, bright) / 10000), covers);
   }
   float3 color = compress(light * exposure, 1);
-  return float4(frame.encode_srgb ? to_srgb(color) : color, 1);
+  return float4(frame.encode_srgb ? to_srgb(color) : color, covers);
 }

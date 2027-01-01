@@ -1,4 +1,6 @@
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   // Or emitters.

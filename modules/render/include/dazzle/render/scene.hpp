@@ -9,9 +9,21 @@
 
 namespace dazzle {
 
+class Frame;
+
 using Mesh = Handle<struct MeshTag>;
 using Material = Handle<struct MaterialTag>;
 using Environment = Handle<struct EnvironmentTag>;
+/// A function of the program for the colour of the sky.
+using SkyShader = Handle<struct SkyShaderTag>;
+/// What a picture remembers of the one before it.
+using View = Handle<struct ViewTag>;
+/// Meshes that show a thing together and at different distances.
+using Model = Handle<struct ModelTag>;
+/// Any number of things that stay on the GPU.
+using InstanceSet = Handle<struct InstanceSetTag>;
+/// Functions of the program that place vertices and say what surfaces look like.
+using SurfaceShader = Handle<struct SurfaceShaderTag>;
 
 struct Vertex {
   Vec3 position;
@@ -54,12 +66,25 @@ struct MeshDesc {
   /// Draw the triangles in this order, which shows where a blended material covers itself. Parts of the mesh are then
   /// never left out on their own.
   bool keep_order = false;
+  /// Anything that a surface shader of the program wants to know about each vertex, for mesh_extra<T>() there: the same
+  /// number of bytes for each, which is a multiple of 4.
+  std::span<const std::byte> extra;
+  /// Instead of vertices, as for patches of land or water: how many of them the vertex function of a surface shader
+  /// makes from their numbers. Indices below this are still needed, but one such mesh serves any number of instances.
+  /// Rays do not see it, and materials without such a function do not show it.
+  u32 generated = 0;
+  /// A ball around all of those, before the transform of an instance.
+  Vec3 center;
+  f32 radius = 1;
 };
 
 enum class Surface : u8 {
   solid,
   /// Holes where alpha is below MaterialDesc::cutoff.
   cutout,
+  /// Soft edges without an order, for hair, grass and fur: alpha is the part of the pixels that show, others in each
+  /// picture, and antialiasing blends them. Shadows and rays treat it like a cutout.
+  soft,
   /// Mixed with what is behind it. Casts no shadow, and shows no scattering. Rays go through up to four of them.
   blended,
 };
@@ -99,10 +124,24 @@ struct MaterialDesc {
   f32 scatter_distance = 0;
   /// How far each colour gets, as a part of that distance. This is for skin.
   Vec3 scatter_color{1, 0.37f, 0.19f};
+  /// The part of the light from behind that comes through something thin, such as a leaf, as a factor on its colour.
+  /// Black means none. Needs two_sided or a cutout, because such things have no inside.
+  Vec3 translucency;
+  /// Shine like strands of hair, with a white highlight and one in the colour of the hair beside it. The strands run
+  /// along v, with their roots at the top of the textures. Metalness, clear coat and sheen do nothing then. Most hair
+  /// has a roughness of 0.2 to 0.5, and is soft.
+  bool hair = false;
   Surface surface = Surface::solid;
   f32 cutoff = 0.5f;
-  /// Show the back of triangles too. Cutouts always do.
+  /// Show the back of triangles too. Cutouts and soft surfaces always do.
   bool two_sided = false;
+  /// Draw with functions of the program. All members above reach the pixel function as numbers, and with their textures
+  /// if it calls standard_surface(), but scatter_distance does nothing. Rays see the surface as if there were no
+  /// shader: the members above on a mesh that the vertex function has not moved.
+  SurfaceShader shader;
+  /// For material_constants<T>() in that shader, such as indices of more textures. Copied. Members lie as in C++,
+  /// without the padding of constant buffers.
+  std::span<const std::byte> constants;
 };
 
 /// A mesh somewhere in the world. Mirroring transforms need a two-sided material.
@@ -119,6 +158,52 @@ struct Instance {
   std::span<const Transform> last_joints;
   /// How much each morph target counts. Missing ones count nothing.
   std::span<const f32> morph_weights;
+  /// For a surface shader of the program.
+  std::array<f32, 4> values{};
+};
+
+/// One mesh of a model, or one of its levels of detail.
+struct ModelPart {
+  Mesh mesh;
+  /// Any but a blended one.
+  Material material;
+  /// Shows it between these distances from the camera, in metres, for a thing of scale 1. One that is twice as large
+  /// shows it up to twice as far. Zero as the second one means that it never goes.
+  f32 near_distance = 0;
+  f32 far_distance = 0;
+  bool shadows = true;
+};
+
+/// What the things in an instance set look like. Parts that end where others begin are levels of detail, and so are the
+/// levels of each mesh, which change by themselves. Both fade into each other.
+struct ModelDesc {
+  /// A tree may have a trunk and leaves up close, and a flat picture far away.
+  std::span<const ModelPart> parts;
+  /// The part of each distance that a change takes. Pixels of both levels mix meanwhile, and antialiasing blends them.
+  f32 fade = 0.1f;
+};
+
+/// One thing in an instance set. Shaders know it as dazzle::SetInstance.
+struct SetInstance {
+  Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  /// For a surface shader of the program.
+  std::array<f32, 4> values{};
+  /// Model::index, or no_index for nothing at all.
+  u32 model = no_index;
+};
+
+struct InstanceSetDesc {
+  /// The first things in it. Copied in the background.
+  std::span<const SetInstance> instances;
+  /// Room for so many. Zero means that there is only room for those above.
+  u32 capacity = 0;
+  /// Instead of both, things that a compute shader of the program writes, in a buffer with the stride of SetInstance.
+  /// It must stay until the set is destroyed.
+  Buffer buffer;
+  /// How many there are, in a buffer with a stride of 4, at this place counted in numbers. Empty means as many as fit.
+  Buffer count;
+  u32 count_place = 0;
+  std::string name = "Instance set";
 };
 
 /// A light with a place. It is a spotlight if the outer angle is above zero.
@@ -193,6 +278,8 @@ struct Sky {
   Vec3 zenith{0.15f, 0.3f, 0.7f};
   Vec3 horizon{0.6f, 0.7f, 0.85f};
   Vec3 ground{0.2f, 0.18f, 0.16f};
+  /// Takes the place of the three colours and of the environment, once it has been compiled.
+  SkyShader shader;
   /// Takes the place of the three colours.
   Environment environment;
   f32 environment_strength = 1;
@@ -228,6 +315,49 @@ struct Fog {
   Vec3 color{0.6f, 0.7f, 0.85f};
   /// Part of the light of the sun that the haze sends on, most of it straight ahead.
   f32 sun = 0.05f;
+  /// How much the haze takes on the colour of the sky behind it, from 0 to 1, instead of its own.
+  f32 sky = 0;
+};
+
+/// Where in a picture a pass of the program runs.
+enum class Stage : u8 {
+  /// The depth of all solid things and all shadows are there, and the sky behind everything. What a pass draws here
+  /// with depth hides what is behind it, but casts no shadow and darkens no corners.
+  before_surfaces,
+  /// Solid things are there, and nothing see-through yet.
+  after_surfaces,
+  /// The finished picture, for an interface. There is no depth any more that fits its pixels.
+  after_tone_mapping,
+};
+
+/// What a pass of the program can use.
+struct StageInput {
+  /// Linear light in rgba16_float, motion in rg16_float and depth in d32_float, all of the same size. Motion says how
+  /// far each place moved since the last picture, as a part of the width and height, to the right and down. Draw into
+  /// all three with Load::load. Empty after tone mapping.
+  Texture light;
+  Texture motion;
+  Texture depth;
+  /// Copies of light and depth to read while drawing, as light_behind() and depth_behind() do. Only in
+  /// Stage::after_surfaces.
+  Texture solid_light;
+  Texture solid_depth;
+  /// What draw() draws into. Only after tone mapping.
+  Texture target;
+  u32 width = 0;
+  u32 height = 0;
+  /// Give this to Pass::uniforms(1) for everything in <dazzle/render/lighting.hlsli>, and declare the uses below for it
+  /// in the pass. Depth is one of them, so such a pass has to set DepthTarget::read_only.
+  u64 frame_data = 0;
+  std::span<const Use> uses;
+};
+
+/// Passes that the program records in the middle of a picture.
+struct ScenePass {
+  Stage stage = Stage::after_surfaces;
+  /// Called within draw(), once, on the same thread. It may begin any number of passes of the frame, and must end them.
+  void (*record)(void *context, Frame &frame, const StageInput &input) = nullptr;
+  void *context = nullptr;
 };
 
 /// A source of particles that the GPU moves, such as a fire or a fountain. Where each of them is follows from the time
@@ -281,6 +411,9 @@ struct Camera {
 struct Scene {
   Camera camera;
   std::span<const Instance> instances;
+  /// Thousands of resting things, such as plants and stones, or those that compute shaders place. The GPU alone looks
+  /// at each of them, so their number costs the processor nothing. Rays do not see them.
+  std::span<const InstanceSet> sets;
   /// Up to 1024. Any number of them may shine on one place.
   std::span<const Light> lights;
   /// Up to 256. Later ones cover earlier ones.
@@ -302,6 +435,16 @@ struct Scene {
   f32 render_scale = 1;
   /// This picture has nothing to do with the last one, as when the camera jumps.
   bool cut = false;
+  /// For scene_constants<T>() in surface shaders of the program, such as the time and the wind. The renderer keeps them
+  /// for one more picture, to find out how far things moved.
+  std::span<const std::byte> constants;
+  /// Textures and buffers that passes write and surface shaders read.
+  std::span<const Use> uses;
+  /// Passes of the program within this picture. Those of one stage run in this order.
+  std::span<const ScenePass> passes;
+  /// Keep a copy of what is solid for light_behind() and depth_behind() in surface shaders of blended materials, such
+  /// as water and glass.
+  bool refraction = false;
 };
 
 } // namespace dazzle

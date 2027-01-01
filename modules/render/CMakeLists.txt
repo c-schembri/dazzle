@@ -1,26 +1,27 @@
+# For programs with surface shaders or passes of their own, too.
+set(DAZZLE_RENDER_SHADER_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/include" CACHE INTERNAL "")
 add_library(dazzle_render STATIC src/bounds.cpp src/environment.cpp src/mesh_streamer.cpp src/meshlets.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
 dazzle_module(render)
 target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
-set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli"
-  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pose.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/rays.hlsli" EMBED)
-dazzle_add_shaders(dazzle_render SOURCE shaders/pose.hlsl ENTRIES PoseCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/cull.hlsl ENTRIES CullCS MeshletsCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/pyramid.hlsl ENTRIES PyramidCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/bounce.hlsl ENTRIES BounceCS GatherCS SpreadCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/environment.hlsl ENTRIES UnrollCS HalveCS BlurCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleVS EmitterVS ParticlePS ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/pose.hlsl ENTRIES PoseCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/cull.hlsl ENTRIES CullCS MeshletsCS DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/view.hlsli" EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/sets.hlsl ENTRIES FindCS ArrangeCS SortCS DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/view.hlsli" EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/pyramid.hlsl ENTRIES PyramidCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/bounce.hlsl ENTRIES BounceCS GatherCS SpreadCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/environment.hlsl ENTRIES UnrollCS HalveCS BlurCS WavesCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleVS EmitterVS ParticlePS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/clouds.hlsl ENTRIES CloudNoiseCS CloudsCS CloudsPS CloudShadowCS CloudVolumeCS
-  ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS ${shared})
+  EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
-  HistogramCS ExposureCS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SUFFIX Traced ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES SKIN=1 SUFFIX Skin ${shared})
+  HistogramCS ExposureCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SUFFIX Traced EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES SKIN=1 SUFFIX Skin EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SKIN=1
-  SUFFIX TracedSkin ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/skin.hlsl ENTRIES ScatterPS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/screen.hlsl ENTRIES ScreenVS SkyPS ToneMapPS ${shared})
+  SUFFIX TracedSkin EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/skin.hlsl ENTRIES ScatterPS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/screen.hlsl ENTRIES ScreenVS SkyPS ToneMapPS EMBED)
 if(DAZZLE_BUILD_TESTS)
   dazzle_add_test(dazzle_render_tests tests/render.cpp ARGUMENTS --last=16)
   target_link_libraries(dazzle_render_tests PRIVATE dazzle::render)
@@ -49,6 +50,45 @@ if(DAZZLE_BUILD_TESTS)
     dazzle_render_third_software_tests dazzle_render_fourth_software_tests dazzle_render_fifth_software_tests
     dazzle_render_sixth_software_tests dazzle_render_seventh_software_tests dazzle_render_eighth_software_tests
     dazzle_render_ninth_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
+  # Functions of a program for surfaces.
+  dazzle_add_test(dazzle_render_surface_tests tests/surfaces.cpp)
+  target_link_libraries(dazzle_render_surface_tests PRIVATE dazzle::render)
+  target_include_directories(dazzle_render_surface_tests PRIVATE ../gpu/tests)
+  dazzle_add_surface(dazzle_render_surface_tests SOURCE tests/surfaces.hlsl NAME Test)
+  dazzle_add_surface(dazzle_render_surface_tests SOURCE tests/surfaces.hlsl NAME Generated DEFINES GENERATED=1)
+  dazzle_add_surface(dazzle_render_surface_tests SOURCE tests/surfaces.hlsl NAME Green DEFINES GREEN=1)
+  dazzle_deploy(dazzle_render_surface_tests WARP DEBUG_LAYER)
+  add_test(NAME dazzle_render_surface_software_tests COMMAND dazzle_render_surface_tests)
+  set_tests_properties(dazzle_render_surface_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
+  set_tests_properties(dazzle_render_surface_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
+  # Things that stay on the GPU.
+  dazzle_add_test(dazzle_render_set_tests tests/sets.cpp)
+  target_link_libraries(dazzle_render_set_tests PRIVATE dazzle::render)
+  target_include_directories(dazzle_render_set_tests PRIVATE ../gpu/tests)
+  dazzle_add_shaders(dazzle_render_set_tests SOURCE tests/sets.hlsl ENTRIES PlaceCS)
+  dazzle_deploy(dazzle_render_set_tests WARP DEBUG_LAYER)
+  add_test(NAME dazzle_render_set_software_tests COMMAND dazzle_render_set_tests)
+  set_tests_properties(dazzle_render_set_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
+  set_tests_properties(dazzle_render_set_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
+  # Passes, skies, views and options of a program. Two parts run side by side.
+  dazzle_add_test(dazzle_render_program_tests tests/program.cpp ARGUMENTS --last=6)
+  target_link_libraries(dazzle_render_program_tests PRIVATE dazzle::render)
+  target_include_directories(dazzle_render_program_tests PRIVATE ../gpu/tests)
+  dazzle_add_shaders(dazzle_render_program_tests SOURCE tests/program.hlsl ENTRIES RectVS RectPS FlatPS)
+  dazzle_add_surface(dazzle_render_program_tests SOURCE tests/program.hlsl NAME Water DEFINES WATER=1)
+  dazzle_add_sky(dazzle_render_program_tests SOURCE tests/program.hlsl NAME Evening DEFINES SKY=1)
+  dazzle_add_sky(dazzle_render_program_tests SOURCE tests/program.hlsl NAME Second DEFINES SKY=1 SECOND=1)
+  dazzle_deploy(dazzle_render_program_tests WARP DEBUG_LAYER)
+  add_test(NAME dazzle_render_program_second_tests COMMAND dazzle_render_program_tests --first=7)
+  add_test(NAME dazzle_render_program_software_tests COMMAND dazzle_render_program_tests --last=6)
+  add_test(NAME dazzle_render_program_second_software_tests COMMAND dazzle_render_program_tests --first=7)
+  set_tests_properties(dazzle_render_program_tests dazzle_render_program_second_tests PROPERTIES
+    TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
+  set_tests_properties(dazzle_render_program_software_tests dazzle_render_program_second_software_tests PROPERTIES
+    TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
   dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation* --last=5)

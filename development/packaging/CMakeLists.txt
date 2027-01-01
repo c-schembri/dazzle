@@ -26,6 +26,10 @@ if("gpu" IN_LIST DAZZLE_ENABLED_MODULES)
   endif()
 endif()
 
+if("render" IN_LIST DAZZLE_ENABLED_MODULES)
+  install(DIRECTORY "${DAZZLE_RENDER_SHADER_INCLUDE_DIR}/" DESTINATION share/dazzle/shaders)
+endif()
+
 if("streaming" IN_LIST DAZZLE_ENABLED_MODULES)
   install(FILES "${DAZZLE_storage_DIR}/bin/x64/dstorage.dll" "${DAZZLE_storage_DIR}/bin/x64/dstoragecore.dll"
     DESTINATION share/dazzle/storage/bin/x64)

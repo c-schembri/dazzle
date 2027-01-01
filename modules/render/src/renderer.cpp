@@ -11,6 +11,9 @@
 #include <MeshletsCS.h>
 #include <CutoutPS.h>
 #include <ExposureCS.h>
+#include <FindCS.h>
+#include <ArrangeCS.h>
+#include <SortCS.h>
 #include <GrowCS.h>
 #include <HistogramCS.h>
 #include <OcclusionCS.h>
@@ -38,12 +41,17 @@
 #include <UnrollCS.h>
 #include <HalveCS.h>
 #include <BlurCS.h>
+#include <WavesCS.h>
 #include <BounceCS.h>
 #include <GatherCS.h>
 #include <SpreadCS.h>
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <dazzle/log.hpp>
+#include <format>
 #include <numeric>
+#include <tuple>
 #include <optional>
 
 namespace dazzle {
@@ -74,6 +82,9 @@ struct MeshObject {
   u32 morph_vertices = 0;
   u32 first_meshlet = 0;
   u32 meshlets = 0;
+  /// In steps of 4 bytes.
+  u32 first_extra = 0;
+  u32 extras = 0;
   /// What the level with the most of them needs.
   u32 jobs = 0;
   MeshBounds bounds;
@@ -86,6 +97,77 @@ struct MaterialObject {
   Surface surface = Surface::solid;
   /// Textures whose index may change, in the order of the maps in GpuMaterial.
   std::array<Texture, 5> streamed{};
+  SurfaceShader shader;
+  std::vector<std::byte> constants;
+};
+
+struct ModelObject {
+  std::vector<ModelPart> parts;
+  f32 fade = 0;
+};
+
+struct InstanceSetObject {
+  Buffer buffer;
+  /// Whether the renderer made it.
+  bool own = false;
+  Buffer count_buffer;
+  u32 count_place = 0;
+  u32 capacity = 0;
+  u32 count = 0;
+
+  /// What the next draw() has to copy.
+  struct Change {
+    u32 first = 0;
+    std::vector<SetInstance> instances;
+  };
+
+  std::vector<Change> changes;
+};
+
+/// What draws the surfaces of one shader. One-sided, then two-sided. Depth also has one-sided with holes, for things
+/// that fade.
+struct SurfacePipelines {
+  std::array<Pipeline, 3> depth;
+  std::array<Pipeline, 2> shadow;
+  std::array<Pipeline, 2> surface;
+  std::array<Pipeline, 2> blended;
+  /// The same two with rays in mirrors, if anybody ever wanted them.
+  std::array<Pipeline, 2> traced_surface;
+  std::array<Pipeline, 2> traced_blended;
+
+  std::vector<Pipeline> all() const
+  {
+    std::vector<Pipeline> out{depth.begin(), depth.end()};
+    for (auto *pair : {&shadow, &surface, &blended, &traced_surface, &traced_blended}) {
+      if ((*pair)[0]) {
+        out.insert(out.end(), pair->begin(), pair->end());
+      }
+    }
+    return out;
+  }
+};
+
+struct SurfaceObject {
+  /// Empty until the first ones are ready.
+  SurfacePipelines pipelines;
+  f32 reach = 0;
+  /// Those that may still be compiling.
+  SurfacePipelines next;
+  f32 next_reach = 0;
+  PipelineStatus status = PipelineStatus::compiling;
+  std::string name;
+  /// Kept for the day that somebody wants rays.
+  SurfaceCode code;
+  SurfaceCode next_code;
+};
+
+struct SkyObject {
+  Pipeline picture;
+  Pipeline cube;
+  /// Gets blurrier with each level, like that of an environment.
+  Texture light;
+  /// The light from everywhere on each side of a surface.
+  Buffer waves;
 };
 
 struct EnvironmentObject {
@@ -104,6 +186,9 @@ struct OldMesh {
 struct Pipelines {
   Pipeline cull;
   Pipeline meshlets;
+  Pipeline find;
+  Pipeline arrange;
+  Pipeline sort;
   Pipeline pyramid;
   Pipeline clusters;
   Pipeline occlusion;
@@ -115,8 +200,6 @@ struct Pipelines {
   Pipeline exposure;
   Pipeline sky;
   Pipeline tone_map;
-  Pipeline blended;
-  Pipeline blended_two_sided;
   Pipeline particles;
   Pipeline emitters;
   Pipeline cloud_noise;
@@ -126,6 +209,7 @@ struct Pipelines {
   Pipeline cloud_cover;
   /// Surfaces that also write what the last one needs to let light spread in skin.
   std::array<Pipeline, 2> surface_skin{};
+  std::array<Pipeline, 2> traced_skin{};
   Pipeline scatter;
   Pipeline pose;
   Pipeline bounce;
@@ -134,10 +218,9 @@ struct Pipelines {
   Pipeline unroll;
   Pipeline halve;
   Pipeline blur;
-  /// One-sided, then two-sided.
-  std::array<Pipeline, 2> depth;
-  std::array<Pipeline, 2> shadow;
-  std::array<Pipeline, 2> surface;
+  Pipeline waves;
+  /// For materials without a shader of the program.
+  SurfacePipelines standard;
 };
 
 template <std::size_t N>
@@ -242,11 +325,60 @@ f32 halton(u32 index, u32 base)
   return out;
 }
 
-/// Positions within the draws of one view.
+/// Room for the draws of one view. Each surface shader has two buckets in it, one-sided and two-sided.
 struct Buckets {
   u32 first = 0;
-  u32 one_sided = 0;
-  u32 two_sided = 0;
+  /// Where each bucket begins after that, and at last where the next view would.
+  std::span<const u32> places;
+};
+
+/// The same for instance sets. Each surface shader has three buckets there.
+struct SetBuckets {
+  std::vector<u32> places;
+  u32 draw_count = 0;
+};
+
+constexpr u32 set_group = 64;
+/// As many groups as one dispatch can have.
+constexpr u32 group_limit = 65535;
+
+} // namespace
+
+namespace {
+
+/// What a view remembers of its last picture.
+struct ViewState {
+  bool transparent = false;
+  /// The farthest depth in ever larger blocks of the picture.
+  Texture pyramid;
+  TextureDesc pyramid_desc;
+  CameraView last_camera;
+  f32 last_near = 0;
+
+  /// The last picture before tone mapping, and room for the next.
+  std::array<Texture, 2> history;
+  /// What clouds looked like in this picture and the last.
+  std::array<Texture, 2> clouds;
+  /// Where each look at them ended, and how far away they were.
+  std::array<Texture, 2> cloud_guides;
+  /// The step that last drew them.
+  u32 clouds_step = 0;
+  /// Bounced light with the number of pictures in it, and the normals and distances there. Half the size of the
+  /// picture, for the last one and the next.
+  std::array<Texture, 2> bounced;
+  std::array<Texture, 2> guides;
+  /// An average over fewer pictures, which follows changes faster.
+  std::array<Texture, 2> recent;
+  Buffer exposure;
+  u32 width = 0;
+  u32 height = 0;
+  /// Counts the pictures.
+  u32 step = 0;
+  Matrix last_view_projection{};
+  bool has_history = false;
+  /// Scene::constants of the last picture.
+  std::vector<std::byte> last_constants;
+  RenderStats stats;
 };
 
 } // namespace
@@ -260,7 +392,8 @@ struct Renderer::Impl {
   Buffer skins;
   Buffer morphs;
   Buffer meshlets;
-  /// 0, 1, 2 and so on, from which each draw reads its instance.
+  Buffer extras;
+  /// A Which for each instance, from which each draw reads what it is about.
   Buffer numbers;
   u32 number_limit = 0;
   Buffer arguments;
@@ -270,10 +403,24 @@ struct Renderer::Impl {
   u32 job_limit = 0;
   Buffer dispatches;
   Buffer counts;
+  /// How many draws each bucket of each view has.
+  Buffer draw_counts;
+  u32 draw_count_limit = 0;
+  /// What each view found of instance sets, before and after sorting it by draws, and what sorts it.
+  Buffer found;
+  Buffer sorted;
+  u32 found_limit = 0;
+  Buffer set_arguments;
+  Buffer set_places;
+  u32 set_draw_limit = 0;
+  Buffer set_counts;
+  Buffer set_dispatches;
+  /// Two words for each group of things: which of them the first look found hidden.
+  Buffer set_hidden;
+  u32 set_hidden_limit = 0;
   Buffer clusters;
   Texture shadow_map;
   Buffer histogram;
-  Buffer exposure;
   /// One number for each material.
   Buffer detail_buffer;
   u32 detail_limit = 0;
@@ -281,39 +428,20 @@ struct Renderer::Impl {
   /// One number for each instance: whether the first look found it hidden.
   Buffer hidden;
   u32 hidden_limit = 0;
-  /// The farthest depth in ever larger blocks of the picture.
-  Texture pyramid;
-  TextureDesc pyramid_desc;
-  CameraView last_camera;
-  f32 last_near = 0;
-
-  /// The last picture before tone mapping, and room for the next.
-  std::array<Texture, 2> history;
-  /// Bounced light with the number of pictures in it, and the normals and distances there. Half the size of the
-  /// picture, for the last one and the next.
-  /// Shapes that clouds are made of, and what they looked like in this picture and the last.
+  /// Shapes that clouds are made of.
   Texture cloud_noise;
-  std::array<Texture, 2> clouds;
-  /// Where each look at them ended, and how far away they were.
-  std::array<Texture, 2> cloud_guides;
   Texture cloud_shadow;
   Texture cloud_volume;
-  /// The step that last drew them.
-  u32 clouds_step = 0;
-  std::array<Texture, 2> bounced;
-  std::array<Texture, 2> guides;
-  /// An average over fewer pictures, which follows changes faster.
-  std::array<Texture, 2> recent;
   RayScene ray_scene;
   u32 ray_limit = 0;
   std::vector<PosedMesh> posed;
   /// Meshes that may still shrink.
   std::vector<BuiltMesh> built;
-  u32 width = 0;
-  u32 height = 0;
-  u32 step = 0;
-  Matrix last_view_projection{};
-  bool has_history = false;
+  /// What draw() remembers when it is given no View.
+  ViewState main_view;
+
+  /// Whether new meshes should be ready for rays. draw() takes care of those that were made without.
+  std::atomic<bool> wants_rays = false;
 
   /// Guards everything below.
   std::mutex mutex;
@@ -322,9 +450,15 @@ struct Renderer::Impl {
   Ranges skin_ranges;
   Ranges morph_ranges;
   Ranges meshlet_ranges;
+  Ranges extra_ranges;
   Pool<MeshObject, MeshTag> meshes;
   Pool<MaterialObject, MaterialTag> materials;
+  Pool<ModelObject, ModelTag> models;
+  Pool<InstanceSetObject, InstanceSetTag> sets;
+  Pool<SurfaceObject, SurfaceShaderTag> surface_shaders;
   Pool<EnvironmentObject, EnvironmentTag> environments;
+  Pool<ViewState, ViewTag> views;
+  Pool<SkyObject, SkyShaderTag> skies;
   std::vector<OldMesh> old_meshes;
   /// New ones that rays cannot hit yet.
   std::vector<Mesh> unbuilt;
@@ -334,24 +468,34 @@ struct Renderer::Impl {
     Readback readback;
     u32 instances = 0;
     u32 last_view = 0;
+    View view;
   };
 
   std::vector<Counted> counted;
   /// What the materials of a frame needed of their textures.
   std::vector<Readback> measured;
   std::vector<f32> detail;
-  RenderStats stats;
 
   Impl(Device &device, const RendererOptions &options)
       : device(device), options(options), vertex_ranges(options.vertex_limit), index_ranges(options.index_limit),
         skin_ranges(options.skin_limit), morph_ranges(options.morph_limit),
-        meshlet_ranges(detail::meshlet_limit(options.index_limit))
+        meshlet_ranges(detail::meshlet_limit(options.index_limit)), extra_ranges(options.extra_limit / 4)
   {
   }
 
   ~Impl();
   Result<void> open();
   Result<void> make_pipelines();
+  Result<SurfacePipelines> make_surface(const SurfaceCode &code, const std::string &name);
+  /// Add what only rays need to the pipelines, if the options ask for rays and the device knows them.
+  Result<void> add_rays(SurfacePipelines &surface, const SurfaceCode &code, const std::string &name);
+  Result<void> add_rays();
+  /// Shadow maps, and buffers with a place for each view, as the options want them.
+  Result<void> make_maps();
+  Result<void> make_rays(MeshObject &mesh);
+  void forget(const SurfacePipelines &old);
+  /// Take over functions of the program that are ready by now.
+  void settle(SurfaceObject &shader);
 
   /// With instances that show one side and instances that show both.
   u32 view_limit() const
@@ -360,10 +504,15 @@ struct Renderer::Impl {
   }
 
   Result<void> reserve_numbers(u32 instances);
+  /// Make room for what instance sets need: things that all views find, draws of all views, and groups.
+  Result<void> reserve_sets(u32 things, u32 draws, u32 groups);
   Result<void> reserve_detail(u32 count);
-  Result<void> reserve_arguments(u32 instances, u32 draws, u32 looks);
-  void build_pyramid(Frame &frame, Texture depth);
-  Result<void> remember_size(u32 next_width, u32 next_height);
+  Result<void> reserve_arguments(u32 instances, u32 draws, u32 looks, u32 bucket_counts);
+  /// The state of a view, or that of pictures without one.
+  ViewState &state_of(View view);
+  void forget(const ViewState &state);
+  void build_pyramid(Frame &frame, const ViewState &state, Texture depth);
+  Result<void> remember_size(ViewState &state, u32 next_width, u32 next_height);
   void effect(
     Frame &frame,
     std::string name,
@@ -371,17 +520,22 @@ struct Renderer::Impl {
     std::vector<Use> uses,
     EffectConstants constants,
     u64 frame_data);
-  Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
+  Result<Texture> bloom(Frame &frame, const ViewState &state, Texture light, u64 frame_data);
   Result<void> prepare(Frame &frame, EnvironmentObject &environment);
+  /// Draw the sky of the program into its cube, and find out how much light comes from everywhere.
+  Result<void> light_sky(Frame &frame, const SkyObject &sky, u64 frame_data);
+  /// Fill all levels of a cube from one with a sharp first level.
+  void blur_cube(Frame &frame, Texture sharp, Texture cube);
   /// Get the textures for clouds ready, for pictures of this size.
-  Result<void> prepare_clouds(Frame &frame, u32 picture_width, u32 picture_height);
+  Result<void> prepare_clouds(Frame &frame, ViewState &state, u32 picture_width, u32 picture_height);
   /// Returns what lays them over the picture.
   CloudConstants draw_clouds(
     Frame &frame,
+    ViewState &state,
     const Scene &scene,
     Texture depth,
     bool continues,
-    Texture sky,
+    std::span<const Use> sky,
     std::optional<Vec2> shadow_center,
     bool volume,
     u64 frame_data);
@@ -396,6 +550,7 @@ struct Renderer::Impl {
   void build_rays(Frame &frame, std::span<const RayInstance> instances);
   void bounce(
     Frame &frame,
+    const ViewState &state,
     Texture depth,
     const std::array<Texture, 2> &rooms,
     Texture past,
@@ -408,12 +563,23 @@ struct Renderer::Impl {
   void read_counts();
   void read_detail();
   MaterialObject make_material(const MaterialDesc &desc) const;
+  /// Draw what one list holds of surface shader number shader with its pipelines.
   void draw_instances(
     RenderPass &pass,
-    const std::array<Pipeline, 2> &pipelines,
+    std::span<const Pipeline> pipelines,
+    u32 shader,
     u32 view,
     u32 list,
     const Buckets &buckets,
+    u64 frame_data);
+  /// The same for what a list shows of instance sets. There is a pipeline for each kind of bucket, or none.
+  void draw_sets(
+    RenderPass &pass,
+    const std::array<Pipeline, 3> &pipelines,
+    u32 shader,
+    u32 view,
+    u32 list,
+    const SetBuckets &buckets,
     u64 frame_data);
 };
 
@@ -430,32 +596,28 @@ Renderer::Impl::~Impl()
       jobs,
       dispatches,
       counts,
+      draw_counts,
+      found,
+      sorted,
+      set_arguments,
+      set_places,
+      set_counts,
+      set_dispatches,
+      set_hidden,
+      extras,
       clusters,
       histogram,
-      exposure,
       detail_buffer,
       hidden}) {
     device.destroy(buffer);
   }
   device.destroy(shadow_map);
   device.destroy(light_shadow_map);
-  device.destroy(pyramid);
-  device.destroy(history[0]);
-  device.destroy(history[1]);
-  for (auto texture :
-    {bounced[0],
-      bounced[1],
-      guides[0],
-      guides[1],
-      recent[0],
-      recent[1],
-      clouds[0],
-      clouds[1],
-      cloud_noise,
-      cloud_guides[0],
-      cloud_guides[1],
-      cloud_volume,
-      cloud_shadow}) {
+  forget(main_view);
+  views.each([&](View, const ViewState &state) {
+    forget(state);
+  });
+  for (auto texture : {cloud_noise, cloud_volume, cloud_shadow}) {
     device.destroy(texture);
   }
   device.destroy(ray_scene);
@@ -473,10 +635,19 @@ Renderer::Impl::~Impl()
     device.destroy(environment.picture);
     device.destroy(environment.cube);
   });
+  skies.each([&](SkyShader, const SkyObject &sky) {
+    device.destroy(sky.picture);
+    device.destroy(sky.cube);
+    device.destroy(sky.light);
+    device.destroy(sky.waves);
+  });
   auto &p = pipelines;
   for (auto pipeline :
     {p.cull,
       p.meshlets,
+      p.find,
+      p.arrange,
+      p.sort,
       p.pyramid,
       p.occlusion,
       p.smooth,
@@ -488,8 +659,6 @@ Renderer::Impl::~Impl()
       p.clusters,
       p.sky,
       p.tone_map,
-      p.blended,
-      p.blended_two_sided,
       p.particles,
       p.emitters,
       p.cloud_noise,
@@ -499,6 +668,8 @@ Renderer::Impl::~Impl()
       p.cloud_cover,
       p.surface_skin[0],
       p.surface_skin[1],
+      p.traced_skin[0],
+      p.traced_skin[1],
       p.scatter,
       p.pose,
       p.bounce,
@@ -506,13 +677,228 @@ Renderer::Impl::~Impl()
       p.spread,
       p.unroll,
       p.halve,
-      p.blur}) {
+      p.blur,
+      p.waves}) {
     device.destroy(pipeline);
   }
-  for (auto &pair : {p.depth, p.shadow, p.surface}) {
-    device.destroy(pair[0]);
-    device.destroy(pair[1]);
+  sets.each([&](InstanceSet, const InstanceSetObject &set) {
+    if (set.own) {
+      device.destroy(set.buffer);
+    }
+  });
+  forget(p.standard);
+  surface_shaders.each([&](SurfaceShader, const SurfaceObject &shader) {
+    forget(shader.pipelines);
+    forget(shader.next);
+  });
+}
+
+ViewState &Renderer::Impl::state_of(View view)
+{
+  if (!view) {
+    return main_view;
   }
+  auto *state = views.find(view);
+  require(state, "This view was destroyed or never existed");
+  return *state;
+}
+
+void Renderer::Impl::forget(const ViewState &state)
+{
+  for (auto *pair :
+    {&state.history, &state.clouds, &state.cloud_guides, &state.bounced, &state.guides, &state.recent}) {
+    device.destroy((*pair)[0]);
+    device.destroy((*pair)[1]);
+  }
+  device.destroy(state.pyramid);
+  device.destroy(state.exposure);
+}
+
+void Renderer::Impl::forget(const SurfacePipelines &old)
+{
+  for (auto pipeline : old.all()) {
+    device.destroy(pipeline);
+  }
+}
+
+Result<SurfacePipelines> Renderer::Impl::make_surface(const SurfaceCode &code, const std::string &name)
+{
+  SurfacePipelines out;
+  Result<void> result;
+  auto keep = [&](const Result<Pipeline> &made) {
+    if (!made) {
+      result = fail(made.error());
+    }
+    return made.value_or(Pipeline{});
+  };
+  for (u32 both : {0u, 1u}) {
+    GraphicsPipelineDesc depth{
+      .vertex = code.vertex,
+      .inputs = {{.semantic = "INSTANCE", .format = Format::rgba32_uint, .per_instance = true}},
+      .depth = depth_format,
+      .cull = both ? Cull::none : Cull::back,
+    };
+    auto surface = depth;
+    if (both) {
+      depth.pixel = code.cutout;
+    }
+    depth.name = name + ": depth";
+    out.depth[both] = keep(device.create_pipeline(depth));
+    if (!both) {
+      auto holes = depth;
+      holes.pixel = code.cutout;
+      out.depth[2] = keep(device.create_pipeline(holes));
+    }
+    depth.depth_clip = false;
+    depth.name = name + ": shadow";
+    out.shadow[both] = keep(device.create_pipeline(depth));
+    surface.pixel = code.pixel;
+    surface.colors = {{light_format}, {motion_format}};
+    surface.depth_write = false;
+    // Whatever shows was already found, including the holes of cutouts.
+    surface.depth_compare = Compare::equal;
+    surface.name = name;
+    out.surface[both] = keep(device.create_pipeline(surface));
+    surface.colors = {{light_format, Blend::alpha}, {.format = motion_format, .write_mask = 0}};
+    surface.depth_compare = Compare::greater_equal;
+    surface.name = name + ": blended";
+    out.blended[both] = keep(device.create_pipeline(surface));
+  }
+  if (result) {
+    result = add_rays(out, code, name);
+  }
+  if (!result) {
+    forget(out);
+    return fail(result.error());
+  }
+  return out;
+}
+
+Result<void> Renderer::Impl::add_rays(SurfacePipelines &surface, const SurfaceCode &code, const std::string &name)
+{
+  bool wanted = options.ray_traced_reflections && uses_rays() && code.traced;
+  if (!wanted || surface.traced_surface[0]) {
+    return {};
+  }
+  Result<void> result;
+  auto keep = [&](const Result<Pipeline> &made) {
+    if (!made) {
+      result = fail(made.error());
+    }
+    return made.value_or(Pipeline{});
+  };
+  std::array<Pipeline, 2> solid;
+  std::array<Pipeline, 2> blended;
+  for (u32 both : {0u, 1u}) {
+    GraphicsPipelineDesc desc{
+      .vertex = code.vertex,
+      .pixel = code.traced,
+      .inputs = {{.semantic = "INSTANCE", .format = Format::rgba32_uint, .per_instance = true}},
+      .colors = {{light_format}, {motion_format}},
+      .depth = depth_format,
+      .depth_compare = Compare::equal,
+      .depth_write = false,
+      .cull = both ? Cull::none : Cull::back,
+      .name = name + ": rays",
+    };
+    solid[both] = keep(device.create_pipeline(desc));
+    desc.colors = {{light_format, Blend::alpha}, {.format = motion_format, .write_mask = 0}};
+    desc.depth_compare = Compare::greater_equal;
+    desc.name = name + ": blended, rays";
+    blended[both] = keep(device.create_pipeline(desc));
+  }
+  if (!result) {
+    for (auto pipeline : {solid[0], solid[1], blended[0], blended[1]}) {
+      device.destroy(pipeline);
+    }
+    return result;
+  }
+  surface.traced_surface = solid;
+  surface.traced_blended = blended;
+  return result;
+}
+
+Result<void> Renderer::Impl::add_rays()
+{
+  Result<void> result;
+  auto make = [&](Pipeline &pipeline, auto &&desc) {
+    if (!pipeline && result) {
+      auto made = device.create_pipeline(desc);
+      pipeline = made.value_or(Pipeline{});
+      if (!made) {
+        result = fail(made.error());
+      }
+    }
+  };
+  if (traces()) {
+    make(pipelines.bounce, ComputePipelineDesc{embedded(BounceCS), "Bounce"});
+    make(pipelines.gather, ComputePipelineDesc{embedded(GatherCS), "Gather"});
+    make(pipelines.spread, ComputePipelineDesc{embedded(SpreadCS), "Spread"});
+  }
+  if (uses_rays()) {
+    make(pipelines.pose, ComputePipelineDesc{embedded(PoseCS), "Pose"});
+  }
+  for (u32 both : {0u, 1u}) {
+    GraphicsPipelineDesc skin{
+      .vertex = embedded(SurfaceVS),
+      .pixel = embedded(SurfacePSSkin),
+      .inputs = {{.semantic = "INSTANCE", .format = Format::rgba32_uint, .per_instance = true}},
+      .colors = {{light_format}, {motion_format}, {light_format}, {skin_format}},
+      .depth = depth_format,
+      .depth_compare = Compare::equal,
+      .depth_write = false,
+      .cull = both ? Cull::none : Cull::back,
+      .name = "Surface with skin",
+    };
+    make(pipelines.surface_skin[both], skin);
+    if (options.ray_traced_reflections && uses_rays()) {
+      skin.pixel = embedded(SurfacePSTracedSkin);
+      make(pipelines.traced_skin[both], skin);
+    }
+  }
+  if (!result) {
+    return result;
+  }
+  result = add_rays(
+    pipelines.standard,
+    {.vertex = embedded(SurfaceVS), .traced = embedded(SurfacePSTraced)},
+    "Surface");
+  std::scoped_lock lock(mutex);
+  surface_shaders.each([&](SurfaceShader, SurfaceObject &shader) {
+    if (result && shader.pipelines.depth[0]) {
+      result = add_rays(shader.pipelines, shader.code, shader.name);
+    }
+    if (result && shader.next.depth[0]) {
+      result = add_rays(shader.next, shader.next_code, shader.name);
+    }
+  });
+  return result;
+}
+
+void Renderer::Impl::settle(SurfaceObject &shader)
+{
+  if (shader.status != PipelineStatus::compiling) {
+    return;
+  }
+  auto worst = PipelineStatus::ready;
+  for (auto pipeline : shader.next.all()) {
+    auto status = device.status(pipeline);
+    if (status == PipelineStatus::compiling) {
+      return;
+    }
+    worst = status == PipelineStatus::failed ? status : worst;
+  }
+  shader.status = worst;
+  if (worst == PipelineStatus::failed) {
+    log(LogLevel::error, std::format("{} failed to compile for this card. What was there before stays", shader.name));
+    forget(shader.next);
+  } else {
+    forget(shader.pipelines);
+    shader.pipelines = shader.next;
+    shader.reach = shader.next_reach;
+    shader.code = shader.next_code;
+  }
+  shader.next = {};
 }
 
 Result<void> Renderer::Impl::make_pipelines()
@@ -526,16 +912,15 @@ Result<void> Renderer::Impl::make_pipelines()
   };
   pipelines.cull = keep(device.create_pipeline(ComputePipelineDesc{embedded(CullCS), "Cull"}));
   pipelines.meshlets = keep(device.create_pipeline(ComputePipelineDesc{embedded(MeshletsCS), "Meshlets"}));
+  pipelines.find = keep(device.create_pipeline(ComputePipelineDesc{embedded(FindCS), "Find in sets"}));
+  pipelines.arrange = keep(device.create_pipeline(ComputePipelineDesc{embedded(ArrangeCS), "Arrange sets"}));
+  pipelines.sort = keep(device.create_pipeline(ComputePipelineDesc{embedded(SortCS), "Sort sets"}));
   pipelines.pyramid = keep(device.create_pipeline(ComputePipelineDesc{embedded(PyramidCS), "Depth pyramid"}));
   pipelines.clusters = keep(device.create_pipeline(ComputePipelineDesc{embedded(ClustersCS), "Light clusters"}));
-  if (traces()) {
-    pipelines.bounce = keep(device.create_pipeline(ComputePipelineDesc{embedded(BounceCS), "Bounce"}));
-    pipelines.gather = keep(device.create_pipeline(ComputePipelineDesc{embedded(GatherCS), "Gather"}));
-    pipelines.spread = keep(device.create_pipeline(ComputePipelineDesc{embedded(SpreadCS), "Spread"}));
-  }
   pipelines.unroll = keep(device.create_pipeline(ComputePipelineDesc{embedded(UnrollCS), "Unroll environment"}));
   pipelines.halve = keep(device.create_pipeline(ComputePipelineDesc{embedded(HalveCS), "Halve environment"}));
   pipelines.blur = keep(device.create_pipeline(ComputePipelineDesc{embedded(BlurCS), "Blur environment"}));
+  pipelines.waves = keep(device.create_pipeline(ComputePipelineDesc{embedded(WavesCS), "Light of the sky"}));
   pipelines.occlusion = keep(device.create_pipeline(ComputePipelineDesc{embedded(OcclusionCS), "Occlusion"}));
   pipelines.smooth = keep(device.create_pipeline(ComputePipelineDesc{embedded(SmoothCS), "Smooth"}));
   pipelines.antialias = keep(device.create_pipeline(ComputePipelineDesc{embedded(AntialiasCS), "Antialias"}));
@@ -586,43 +971,20 @@ Result<void> Renderer::Impl::make_pipelines()
   pipelines.clouds = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudsCS), "Clouds"}));
   pipelines.cloud_shadow = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudShadowCS), "Cloud shadows"}));
   pipelines.cloud_volume = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudVolumeCS), "Cloud volume"}));
-  if (uses_rays()) {
-    pipelines.pose = keep(device.create_pipeline(ComputePipelineDesc{embedded(PoseCS), "Pose"}));
-  }
-  for (u32 both : {0u, 1u}) {
-    GraphicsPipelineDesc depth{
+  auto standard = make_surface(
+    {
       .vertex = embedded(SurfaceVS),
-      .inputs = {{.semantic = "INSTANCE", .format = Format::r32_uint, .per_instance = true}},
-      .depth = depth_format,
-    };
-    depth.cull = both ? Cull::none : Cull::back;
-    auto surface = depth;
-    if (both) {
-      depth.pixel = embedded(CutoutPS);
-    }
-    depth.name = "Depth";
-    pipelines.depth[both] = keep(device.create_pipeline(depth));
-    auto shadow = depth;
-    shadow.depth_clip = false;
-    shadow.name = "Shadow";
-    pipelines.shadow[both] = keep(device.create_pipeline(shadow));
-    bool traced = options.ray_traced_reflections && uses_rays();
-    surface.pixel = traced ? embedded(SurfacePSTraced) : embedded(SurfacePS);
-    surface.colors = {{light_format}, {motion_format}};
-    surface.depth_write = false;
-    // Whatever shows was already found, including the holes of cutouts.
-    surface.depth_compare = Compare::equal;
-    surface.name = "Surface";
-    pipelines.surface[both] = keep(device.create_pipeline(surface));
-    auto skin = surface;
-    skin.pixel = traced ? embedded(SurfacePSTracedSkin) : embedded(SurfacePSSkin);
-    skin.colors = {{light_format}, {motion_format}, {light_format}, {skin_format}};
-    skin.name = "Surface with skin";
-    pipelines.surface_skin[both] = keep(device.create_pipeline(skin));
-    surface.colors = {{light_format, Blend::alpha}, {.format = motion_format, .write_mask = 0}};
-    surface.depth_compare = Compare::greater_equal;
-    surface.name = "Blended surface";
-    (both ? pipelines.blended_two_sided : pipelines.blended) = keep(device.create_pipeline(surface));
+      .cutout = embedded(CutoutPS),
+      .pixel = embedded(SurfacePS),
+      .traced = embedded(SurfacePSTraced),
+    },
+    "Surface");
+  if (!standard) {
+    return fail(standard.error());
+  }
+  pipelines.standard = *standard;
+  if (result) {
+    result = add_rays();
   }
   return result;
 }
@@ -658,30 +1020,46 @@ Result<void> Renderer::Impl::open()
       .name = "Meshlets",
     }));
   }
-  dispatches = keep(device.create_buffer({
-    .size = u64{view_limit()} * sizeof(DispatchArguments),
-    .stride = sizeof(DispatchArguments),
-    .storage = true,
-    .name = "Meshlet dispatches",
-  }));
-  counts = keep(device.create_buffer({
-    .size = u64{view_limit()} * sizeof(DrawCounts),
-    .stride = sizeof(DrawCounts),
-    .storage = true,
-    .name = "Draw counts",
-  }));
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
+  extras = keep(device.create_buffer({.size = std::max(options.extra_limit / 4, 1u) * 4, .name = "Extra vertex data"}));
   clusters = keep(device.create_buffer(
     {.size = cluster_count * cluster_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
   std::vector<u32> zero(128);
   histogram = keep(device.create_buffer({.size = 512, .stride = 4, .storage = true, .name = "Histogram"}));
-  exposure = keep(device.create_buffer({.size = 4, .stride = 4, .storage = true, .name = "Exposure"}));
   if (histogram) {
     if (auto cleared = device.upload(histogram, std::as_bytes(std::span(zero))); !cleared) {
       return cleared;
     }
   }
-  shadow_map = keep(device.create_texture({
+  if (result) {
+    result = make_maps();
+  }
+  return result;
+}
+
+Result<void> Renderer::Impl::make_maps()
+{
+  Result<void> result;
+  auto keep = [&]<class T>(const Result<T> &made) {
+    if (!made) {
+      result = fail(made.error());
+    }
+    return made.value_or(T{});
+  };
+  auto buffer = [&](u32 stride, const char *name) {
+    return keep(
+      device.create_buffer({.size = u64{view_limit()} * stride, .stride = stride, .storage = true, .name = name}));
+  };
+  std::array<Buffer *, 4> old_buffers{&dispatches, &set_dispatches, &set_counts, &counts};
+  std::array<Buffer, 4> buffers{
+    buffer(sizeof(DispatchArguments), "Meshlet dispatches"),
+    buffer(sizeof(DispatchArguments), "Dispatches of sets"),
+    buffer(sizeof(u32), "Counts of sets"),
+    buffer(sizeof(DrawCounts), "Draw counts"),
+  };
+  std::array<Texture *, 2> old_maps{&shadow_map, &light_shadow_map};
+  std::array<Texture, 2> maps;
+  maps[0] = keep(device.create_texture({
     .format = depth_format,
     .width = options.shadow_size,
     .height = options.shadow_size,
@@ -689,13 +1067,26 @@ Result<void> Renderer::Impl::open()
     .name = "Sun shadows",
   }));
   if (options.light_shadows) {
-    light_shadow_map = keep(device.create_texture({
+    maps[1] = keep(device.create_texture({
       .format = depth_format,
       .width = options.light_shadow_size,
       .height = options.light_shadow_size,
       .layers = options.light_shadows,
       .name = "Light shadows",
     }));
+  }
+  // Either all of them change or none.
+  for (std::size_t i = 0; i < buffers.size(); ++i) {
+    device.destroy(result ? *old_buffers[i] : buffers[i]);
+    if (result) {
+      *old_buffers[i] = buffers[i];
+    }
+  }
+  for (std::size_t i = 0; i < maps.size(); ++i) {
+    device.destroy(result ? *old_maps[i] : maps[i]);
+    if (result) {
+      *old_maps[i] = maps[i];
+    }
   }
   return result;
 }
@@ -726,9 +1117,11 @@ Result<void> Renderer::Impl::reserve_numbers(u32 instances)
   if (numbers && instances <= number_limit) {
     return {};
   }
-  std::vector<u32> all_numbers(std::max({instances, number_limit * 2, 1024u}));
-  std::iota(all_numbers.begin(), all_numbers.end(), 0u);
-  auto made = device.create_buffer(std::span<const u32>(all_numbers), "Instance numbers");
+  std::vector<Which> all_numbers(std::max({instances, number_limit * 2, 1024u}));
+  for (u32 i = 0; i < all_numbers.size(); ++i) {
+    all_numbers[i].instance = i;
+  }
+  auto made = device.create_buffer(std::span<const Which>(all_numbers), "Instance numbers");
   if (!made) {
     return fail(made.error());
   }
@@ -738,8 +1131,46 @@ Result<void> Renderer::Impl::reserve_numbers(u32 instances)
   return {};
 }
 
-Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 draws, u32 looks)
+Result<void> Renderer::Impl::reserve_sets(u32 things, u32 draws, u32 groups)
 {
+  Result<void> result;
+  auto grow = [&](std::initializer_list<Buffer *> buffers, u32 &limit, u32 wanted, u32 stride, const char *name) {
+    if (wanted <= limit) {
+      return;
+    }
+    auto next = std::max({wanted, limit + limit / 2, 1024u});
+    for (auto *buffer : buffers) {
+      auto made = device.create_buffer({.size = u64{next} * stride, .stride = stride, .storage = true, .name = name});
+      if (!made) {
+        result = fail(made.error());
+        return;
+      }
+      device.destroy(*buffer);
+      *buffer = *made;
+    }
+    limit = next;
+  };
+  grow({&found, &sorted}, found_limit, things, sizeof(Which), "Found in sets");
+  auto last_draws = set_draw_limit;
+  grow({&set_arguments}, set_draw_limit, draws, sizeof(BatchedArguments), "Draws of sets");
+  set_draw_limit = last_draws;
+  grow({&set_places}, set_draw_limit, draws, sizeof(u32), "Places of sets");
+  grow({&set_hidden}, set_hidden_limit, groups, sizeof(u32) * 2, "Hidden in sets");
+  return result;
+}
+
+Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 draws, u32 looks, u32 bucket_counts)
+{
+  if (bucket_counts > draw_count_limit) {
+    auto limit = std::max(bucket_counts, draw_count_limit * 2);
+    auto made = device.create_buffer({.size = u64{limit} * 4, .stride = 4, .storage = true, .name = "Bucket counts"});
+    if (!made) {
+      return fail(made.error());
+    }
+    device.destroy(draw_counts);
+    draw_counts = *made;
+    draw_count_limit = limit;
+  }
   if (instances > hidden_limit) {
     auto limit = std::max({instances, hidden_limit * 2, 1024u});
     auto made = device.create_buffer({.size = u64{limit} * 4, .stride = 4, .storage = true, .name = "Hidden"});
@@ -784,18 +1215,26 @@ Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 draws, u32 loo
   return {};
 }
 
-Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
+Result<void> Renderer::Impl::remember_size(ViewState &state, u32 next_width, u32 next_height)
 {
-  if (next_width == width && next_height == height) {
+  bool complete = !traces() || state.bounced[0];
+  if (next_width == state.width && next_height == state.height && complete) {
     return {};
   }
-  width = 0;
-  height = 0;
-  has_history = false;
+  state.width = 0;
+  state.height = 0;
+  state.has_history = false;
+  if (!state.exposure) {
+    auto made = device.create_buffer({.size = 4, .stride = 4, .storage = true, .name = "Exposure"});
+    if (!made) {
+      return fail(made.error());
+    }
+    state.exposure = *made;
+  }
   auto half = [](u32 size) {
     return std::bit_floor(std::max(size, 2u) - 1);
   };
-  pyramid_desc = {
+  state.pyramid_desc = {
     .format = Format::r32_float,
     .width = half(next_width),
     .height = half(next_height),
@@ -803,15 +1242,15 @@ Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
     .storage = true,
     .name = "Depth pyramid",
   };
-  device.destroy(pyramid);
-  pyramid = {};
-  auto blocks = device.create_texture(pyramid_desc);
+  device.destroy(state.pyramid);
+  state.pyramid = {};
+  auto blocks = device.create_texture(state.pyramid_desc);
   if (!blocks) {
     return fail(blocks.error());
   }
-  pyramid = *blocks;
-  pyramid_desc = device.description(pyramid);
-  for (auto &texture : history) {
+  state.pyramid = *blocks;
+  state.pyramid_desc = device.description(state.pyramid);
+  for (auto &texture : state.history) {
     device.destroy(texture);
     texture = {};
     auto made = device.create_texture({
@@ -826,7 +1265,7 @@ Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
     }
     texture = *made;
   }
-  for (auto *pair : {&bounced, &guides, &recent}) {
+  for (auto *pair : {&state.bounced, &state.guides, &state.recent}) {
     for (auto &texture : *pair) {
       if (!traces()) {
         break;
@@ -846,12 +1285,12 @@ Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
       texture = *made;
     }
   }
-  width = next_width;
-  height = next_height;
+  state.width = next_width;
+  state.height = next_height;
   return {};
 }
 
-void Renderer::Impl::build_pyramid(Frame &frame, Texture depth)
+void Renderer::Impl::build_pyramid(Frame &frame, const ViewState &state, Texture depth)
 {
   struct {
     u32 source;
@@ -862,17 +1301,17 @@ void Renderer::Impl::build_pyramid(Frame &frame, Texture depth)
 
   auto drawn = device.description(depth);
   constants.size = {drawn.width, drawn.height};
-  for (u32 i = 0; i < pyramid_desc.mips; ++i) {
+  for (u32 i = 0; i < state.pyramid_desc.mips; ++i) {
     TextureRange from{.mip = i ? i - 1 : 0, .mips = 1};
-    auto source = i ? pyramid : depth;
+    auto source = i ? state.pyramid : depth;
     auto pass = frame.compute({
       .name = "Depth pyramid",
-      .uses = {{source, Access::sampled, from}, {pyramid, Access::storage, {.mip = i, .mips = 1}}},
+      .uses = {{source, Access::sampled, from}, {state.pyramid, Access::storage, {.mip = i, .mips = 1}}},
     });
     constants.source = device.sampled(source, from);
-    constants.target = device.storage(pyramid, i);
+    constants.target = device.storage(state.pyramid, i);
     constants.source_size = constants.size;
-    constants.size = {std::max(1u, pyramid_desc.width >> i), std::max(1u, pyramid_desc.height >> i)};
+    constants.size = {std::max(1u, state.pyramid_desc.width >> i), std::max(1u, state.pyramid_desc.height >> i)};
     pass.bind(pipelines.pyramid);
     pass.constants(constants);
     pass.dispatch((constants.size[0] + 7) / 8, (constants.size[1] + 7) / 8);
@@ -897,7 +1336,7 @@ void Renderer::Impl::effect(
   pass.dispatch(groups(constants.size.x), groups(constants.size.y));
 }
 
-Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32 picture_height)
+Result<void> Renderer::Impl::prepare_clouds(Frame &frame, ViewState &state, u32 picture_width, u32 picture_height)
 {
   if (!cloud_noise) {
     constexpr u32 size = 64;
@@ -949,7 +1388,7 @@ Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32
   }
   auto half_width = (picture_width + 1) / 2;
   auto half_height = (picture_height + 1) / 2;
-  Texture *kept[] = {&clouds[0], &clouds[1], &cloud_guides[0], &cloud_guides[1]};
+  Texture *kept[] = {&state.clouds[0], &state.clouds[1], &state.cloud_guides[0], &state.cloud_guides[1]};
   for (auto *texture : kept) {
     bool fits = *texture && device.description(*texture).width == half_width &&
       device.description(*texture).height == half_height;
@@ -958,8 +1397,8 @@ Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32
     }
     device.destroy(*texture);
     *texture = {};
-    clouds_step = 0;
-    bool guide = texture == &cloud_guides[0] || texture == &cloud_guides[1];
+    state.clouds_step = 0;
+    bool guide = texture == &state.cloud_guides[0] || texture == &state.cloud_guides[1];
     auto made = device.create_texture({
       .format = guide ? Format::rg16_float : Format::rgba16_float,
       .width = half_width,
@@ -977,23 +1416,24 @@ Result<void> Renderer::Impl::prepare_clouds(Frame &frame, u32 picture_width, u32
 
 CloudConstants Renderer::Impl::draw_clouds(
   Frame &frame,
+  ViewState &state,
   const Scene &scene,
   Texture depth,
   bool continues,
-  Texture sky,
+  std::span<const Use> sky,
   std::optional<Vec2> shadow_center,
   bool volume,
   u64 frame_data)
 {
   auto &desc = scene.clouds;
-  auto next = step % 2;
-  auto size = device.description(clouds[next]);
+  auto next = state.step % 2;
+  auto size = device.description(state.clouds[next]);
   auto top = cloud_top(desc);
   auto altitude = scene.camera.position.y;
   // Around the camera they need a closer look.
   bool among = altitude > desc.bottom && altitude < top;
   CloudConstants constants{
-    .target = device.storage(clouds[next]),
+    .target = device.storage(state.clouds[next]),
     .noise = device.sampled(cloud_noise),
     .steps = among ? 96u : 64u,
     .size = {static_cast<f32>(size.width), static_cast<f32>(size.height)},
@@ -1003,24 +1443,22 @@ CloudConstants Renderer::Impl::draw_clouds(
     .cover = std::clamp(desc.cover, 0.0f, 1.0f),
     .density = desc.density,
     .scale = std::max(desc.size, 1.0f),
-    .guide = device.storage(cloud_guides[next]),
+    .guide = device.storage(state.cloud_guides[next]),
   };
   std::vector<Use> uses{
-    {clouds[next], Access::storage},
-    {cloud_guides[next], Access::storage},
+    {state.clouds[next], Access::storage},
+    {state.cloud_guides[next], Access::storage},
     {cloud_noise, Access::sampled},
     {depth, Access::sampled},
   };
-  if (sky) {
-    uses.emplace_back(sky, Access::sampled);
+  uses.insert(uses.end(), sky.begin(), sky.end());
+  if (continues && state.clouds_step + 1 == state.step) {
+    constants.history = device.sampled(state.clouds[1 - next]);
+    constants.last_guide = device.sampled(state.cloud_guides[1 - next]);
+    uses.emplace_back(state.clouds[1 - next], Access::sampled);
+    uses.emplace_back(state.cloud_guides[1 - next], Access::sampled);
   }
-  if (continues && clouds_step + 1 == step) {
-    constants.history = device.sampled(clouds[1 - next]);
-    constants.last_guide = device.sampled(cloud_guides[1 - next]);
-    uses.emplace_back(clouds[1 - next], Access::sampled);
-    uses.emplace_back(cloud_guides[1 - next], Access::sampled);
-  }
-  clouds_step = step;
+  state.clouds_step = state.step;
   auto run = [&](const char *name, Pipeline pipeline, std::vector<Use> used, const CloudConstants &values) {
     auto pass = frame.compute({.name = name, .uses = std::move(used)});
     pass.bind(pipeline);
@@ -1034,9 +1472,7 @@ CloudConstants Renderer::Impl::draw_clouds(
     values.target = device.storage(cloud_volume);
     values.size = {static_cast<f32>(cloud_volume_width), static_cast<f32>(cloud_volume_height)};
     std::vector<Use> used{{cloud_volume, Access::storage}, {cloud_noise, Access::sampled}};
-    if (sky) {
-      used.emplace_back(sky, Access::sampled);
-    }
+    used.insert(used.end(), sky.begin(), sky.end());
     run("Cloud volume", pipelines.cloud_volume, std::move(used), values);
   }
   if (shadow_center) {
@@ -1053,8 +1489,8 @@ CloudConstants Renderer::Impl::draw_clouds(
       {{cloud_shadow, Access::storage}, {cloud_noise, Access::sampled}},
       values);
   }
-  constants.target = device.sampled(clouds[next]);
-  constants.guide = device.sampled(cloud_guides[next]);
+  constants.target = device.sampled(state.clouds[next]);
+  constants.guide = device.sampled(state.cloud_guides[next]);
   return constants;
 }
 
@@ -1175,6 +1611,7 @@ void Renderer::Impl::build_rays(Frame &frame, std::span<const RayInstance> insta
 
 void Renderer::Impl::bounce(
   Frame &frame,
+  const ViewState &state,
   Texture depth,
   const std::array<Texture, 2> &rooms,
   Texture past,
@@ -1182,13 +1619,13 @@ void Renderer::Impl::bounce(
   std::span<const Use> more,
   u64 frame_data)
 {
-  auto next = step % 2;
+  auto next = state.step % 2;
   auto last = 1 - next;
-  auto desc = device.description(bounced[0]);
+  auto desc = device.description(state.bounced[0]);
   BounceConstants constants{
     .target = device.storage(rooms[0]),
-    .guide = device.storage(guides[next]),
-    .last_guide = device.sampled(guides[last]),
+    .guide = device.storage(state.guides[next]),
+    .last_guide = device.sampled(state.guides[last]),
     .size = {static_cast<f32>(desc.width), static_cast<f32>(desc.height)},
   };
   auto run = [&](std::string name, Pipeline pipeline, std::vector<Use> uses) {
@@ -1202,38 +1639,38 @@ void Renderer::Impl::bounce(
     {device.buffer(ray_scene), Access::rays},
     {depth, Access::sampled},
     {rooms[0], Access::storage},
-    {guides[next], Access::storage},
+    {state.guides[next], Access::storage},
   };
   uses.insert(uses.end(), more.begin(), more.end());
   if (past) {
     uses.emplace_back(past, Access::sampled);
   }
   if (continues) {
-    uses.emplace_back(guides[last], Access::sampled);
+    uses.emplace_back(state.guides[last], Access::sampled);
   }
   run("Bounce light", pipelines.bounce, uses);
 
   constants.source = device.sampled(rooms[0]);
-  constants.target = device.storage(bounced[next]);
-  constants.guide = device.sampled(guides[next]);
-  constants.recent = device.storage(recent[next]);
+  constants.target = device.storage(state.bounced[next]);
+  constants.guide = device.sampled(state.guides[next]);
+  constants.recent = device.storage(state.recent[next]);
   uses = {
     {rooms[0], Access::sampled},
-    {guides[next], Access::sampled},
-    {bounced[next], Access::storage},
-    {recent[next], Access::storage},
+    {state.guides[next], Access::sampled},
+    {state.bounced[next], Access::storage},
+    {state.recent[next], Access::storage},
   };
   if (continues) {
-    constants.history = device.sampled(bounced[last]);
-    constants.last_recent = device.sampled(recent[last]);
-    uses.emplace_back(recent[last], Access::sampled);
-    uses.emplace_back(bounced[last], Access::sampled);
-    uses.emplace_back(guides[last], Access::sampled);
+    constants.history = device.sampled(state.bounced[last]);
+    constants.last_recent = device.sampled(state.recent[last]);
+    uses.emplace_back(state.recent[last], Access::sampled);
+    uses.emplace_back(state.bounced[last], Access::sampled);
+    uses.emplace_back(state.guides[last], Access::sampled);
   }
   run("Gather light", pipelines.gather, uses);
 
   // The first round reads what was gathered, and the last one ends in the second room.
-  auto from = bounced[next];
+  auto from = state.bounced[next];
   for (u32 i = 0; i < 4; ++i) {
     auto to = rooms[i % 2];
     constants.source = device.sampled(from);
@@ -1242,35 +1679,29 @@ void Renderer::Impl::bounce(
     run(
       "Spread light",
       pipelines.spread,
-      {{from, Access::sampled}, {guides[next], Access::sampled}, {to, Access::storage}});
+      {{from, Access::sampled}, {state.guides[next], Access::sampled}, {to, Access::storage}});
     from = to;
   }
 }
 
-Result<void> Renderer::Impl::prepare(Frame &frame, EnvironmentObject &environment)
+namespace {
+
+/// What the entries of environment.hlsl read.
+struct CubeConstants {
+  u32 source = no_index;
+  u32 target = no_index;
+  u32 size = 0;
+  f32 source_size = 0;
+  f32 roughness = 0;
+};
+
+} // namespace
+
+void Renderer::Impl::blur_cube(Frame &frame, Texture sharp, Texture cube)
 {
-  if (environment.ready) {
-    return {};
-  }
-  auto desc = device.description(environment.cube);
-  auto levels = desc.mips;
-  desc.mips = 0;
-  desc.name = "Sharp environment";
-  auto made = frame.temporary(desc);
-  if (!made) {
-    return fail(made.error());
-  }
-  auto sharp = *made;
-  desc = device.description(sharp);
-
-  struct {
-    u32 source;
-    u32 target;
-    u32 size;
-    f32 source_size;
-    f32 roughness;
-  } constants{.source_size = static_cast<f32>(desc.width)};
-
+  auto desc = device.description(sharp);
+  auto levels = device.description(cube).mips;
+  CubeConstants constants{.source_size = static_cast<f32>(desc.width)};
   auto run = [&](std::string name, Pipeline pipeline, Use source, Texture target, u32 level) {
     Use written{target, Access::storage, {.mip = level, .mips = 1}};
     auto pass = frame.compute({.name = std::move(name), .uses = {source, written}});
@@ -1280,8 +1711,6 @@ Result<void> Renderer::Impl::prepare(Frame &frame, EnvironmentObject &environmen
     pass.constants(constants);
     pass.dispatch((constants.size + 7) / 8, (constants.size + 7) / 8, 6);
   };
-  constants.source = device.sampled(environment.picture);
-  run("Unroll environment", pipelines.unroll, {environment.picture, Access::sampled}, sharp, 0);
   for (u32 i = 1; i < desc.mips; ++i) {
     TextureRange above{.mip = i - 1, .mips = 1};
     constants.source = device.sampled(sharp, above);
@@ -1291,21 +1720,87 @@ Result<void> Renderer::Impl::prepare(Frame &frame, EnvironmentObject &environmen
   for (u32 i = 0; i < levels; ++i) {
     constants.roughness = static_cast<f32>(i) / static_cast<f32>(levels - 1);
     // Level 0 stays sharp.
-    run("Blur environment", i ? pipelines.blur : pipelines.halve, {sharp, Access::sampled}, environment.cube, i);
+    run("Blur environment", i ? pipelines.blur : pipelines.halve, {sharp, Access::sampled}, cube, i);
   }
-  frame.release(sharp);
+}
+
+Result<void> Renderer::Impl::prepare(Frame &frame, EnvironmentObject &environment)
+{
+  if (environment.ready) {
+    return {};
+  }
+  auto desc = device.description(environment.cube);
+  desc.mips = 0;
+  desc.name = "Sharp environment";
+  auto sharp = frame.temporary(desc);
+  if (!sharp) {
+    return fail(sharp.error());
+  }
+  {
+    auto pass = frame.compute({
+      .name = "Unroll environment",
+      .uses = {{environment.picture, Access::sampled}, {*sharp, Access::storage, {.mip = 0, .mips = 1}}},
+    });
+    pass.bind(pipelines.unroll);
+    pass.constants(
+      CubeConstants{
+        .source = device.sampled(environment.picture),
+        .target = device.storage(*sharp, 0),
+        .size = desc.width,
+      });
+    pass.dispatch((desc.width + 7) / 8, (desc.width + 7) / 8, 6);
+  }
+  blur_cube(frame, *sharp, environment.cube);
+  frame.release(*sharp);
   device.destroy(environment.picture);
   environment.picture = {};
   environment.ready = true;
   return {};
 }
 
-Result<Texture> Renderer::Impl::bloom(Frame &frame, Texture light, u64 frame_data)
+Result<void> Renderer::Impl::light_sky(Frame &frame, const SkyObject &sky, u64 frame_data)
+{
+  auto desc = device.description(sky.light);
+  desc.mips = 0;
+  desc.name = "Sharp sky";
+  auto sharp = frame.temporary(desc);
+  if (!sharp) {
+    return fail(sharp.error());
+  }
+  {
+    auto pass = frame.compute({.name = "Sky", .uses = {{*sharp, Access::storage, {.mip = 0, .mips = 1}}}});
+    pass.bind(sky.cube);
+    pass.uniforms(1, frame_data);
+    pass.constants(std::array<u32, 2>{device.storage(*sharp, 0), desc.width});
+    pass.dispatch((desc.width + 7) / 8, (desc.width + 7) / 8, 6);
+  }
+  blur_cube(frame, *sharp, sky.light);
+  {
+    // The level with 8 texels along each side is enough for light that changes this slowly.
+    TextureRange level{.mip = static_cast<u32>(std::bit_width(desc.width)) - 4, .mips = 1};
+    auto pass = frame.compute({
+      .name = "Light of the sky",
+      .uses = {{*sharp, Access::sampled, level}, {sky.waves, Access::storage}},
+    });
+    pass.bind(pipelines.waves);
+    pass.constants(
+      CubeConstants{
+        .source = device.sampled(*sharp, level),
+        .target = device.storage(sky.waves),
+        .size = 8,
+      });
+    pass.dispatch(1);
+  }
+  frame.release(*sharp);
+  return {};
+}
+
+Result<Texture> Renderer::Impl::bloom(Frame &frame, const ViewState &state, Texture light, u64 frame_data)
 {
   auto level_size = [&](u32 level) {
     return Vec2{
-      static_cast<f32>(std::max(1u, width >> (level + 1))),
-      static_cast<f32>(std::max(1u, height >> (level + 1)))};
+      static_cast<f32>(std::max(1u, state.width >> (level + 1))),
+      static_cast<f32>(std::max(1u, state.height >> (level + 1)))};
   };
   std::vector<Texture> levels;
   for (u32 i = 0; i < bloom_levels; ++i) {
@@ -1351,7 +1846,7 @@ Result<Texture> Renderer::Impl::bloom(Frame &frame, Texture light, u64 frame_dat
 bool Renderer::Impl::take_room(MeshObject &mesh)
 {
   // Parts that a mesh does not have take no room. What was found goes back if anything else is missing.
-  MeshObject found;
+  MeshObject room;
   auto take = [](Ranges &ranges, u32 size, u32 &first, u32 &taken) {
     if (!size) {
       return true;
@@ -1361,20 +1856,22 @@ bool Renderer::Impl::take_room(MeshObject &mesh)
     taken = place ? size : 0;
     return place.has_value();
   };
-  bool complete = take(vertex_ranges, mesh.vertices, found.gpu.first_vertex, found.vertices) &&
-    take(index_ranges, mesh.indices, found.first_index, found.indices) &&
-    take(skin_ranges, mesh.skins, found.gpu.first_skin, found.skins) &&
-    take(morph_ranges, mesh.morph_vertices, found.gpu.first_morph, found.morph_vertices) &&
-    take(meshlet_ranges, mesh.meshlets, found.first_meshlet, found.meshlets);
+  bool complete = take(vertex_ranges, mesh.vertices, room.gpu.first_vertex, room.vertices) &&
+    take(index_ranges, mesh.indices, room.first_index, room.indices) &&
+    take(skin_ranges, mesh.skins, room.gpu.first_skin, room.skins) &&
+    take(morph_ranges, mesh.morph_vertices, room.gpu.first_morph, room.morph_vertices) &&
+    take(meshlet_ranges, mesh.meshlets, room.first_meshlet, room.meshlets) &&
+    take(extra_ranges, mesh.extras, room.first_extra, room.extras);
   if (!complete) {
-    give_back(found);
+    give_back(room);
     return false;
   }
-  mesh.gpu.first_vertex = found.gpu.first_vertex;
-  mesh.first_index = found.first_index;
-  mesh.gpu.first_skin = found.gpu.first_skin;
-  mesh.gpu.first_morph = found.gpu.first_morph;
-  mesh.first_meshlet = found.first_meshlet;
+  mesh.gpu.first_vertex = room.gpu.first_vertex;
+  mesh.first_index = room.first_index;
+  mesh.gpu.first_skin = room.gpu.first_skin;
+  mesh.gpu.first_morph = room.gpu.first_morph;
+  mesh.first_meshlet = room.first_meshlet;
+  mesh.first_extra = room.first_extra;
   return true;
 }
 
@@ -1390,6 +1887,7 @@ void Renderer::Impl::give_back(const MeshObject &mesh)
   give(skin_ranges, mesh.gpu.first_skin, mesh.skins);
   give(morph_ranges, mesh.gpu.first_morph, mesh.morph_vertices);
   give(meshlet_ranges, mesh.first_meshlet, mesh.meshlets);
+  give(extra_ranges, mesh.first_extra, mesh.extras);
 }
 
 void Renderer::Impl::collect_meshes()
@@ -1432,6 +1930,11 @@ void Renderer::Impl::read_counts()
     }
     std::vector<DrawCounts> views(bytes->size() / sizeof(DrawCounts));
     std::memcpy(views.data(), bytes->data(), views.size() * sizeof(DrawCounts));
+    auto *state = entry.view ? this->views.find(entry.view) : &main_view;
+    if (!state) {
+      return true;
+    }
+    auto &stats = state->stats;
     auto &first = views[0];
     auto &second = views[entry.last_view];
     stats = {
@@ -1441,6 +1944,9 @@ void Renderer::Impl::read_counts()
     };
     for (u32 i = 1; i < entry.last_view; ++i) {
       stats.shadow_draws += views[i].instances;
+    }
+    for (auto &view : std::span(views).first(entry.last_view + 1)) {
+      stats.lost += view.lost;
     }
     return true;
   });
@@ -1467,6 +1973,7 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
     .coat_roughness = desc.clear_coat_roughness,
     .sheen = desc.sheen,
     .sheen_roughness = desc.sheen_roughness,
+    .translucency = desc.translucency,
   };
   if (desc.surface == Surface::blended) {
     gpu.flags |= blended_flag;
@@ -1474,13 +1981,24 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
     // 71 percent of the light comes out within three times this.
     gpu.scatter = desc.scatter_color * (std::max(desc.scatter_distance, 0.0f) / 3);
   }
-  if (desc.surface == Surface::cutout) {
+  if (desc.surface == Surface::cutout || desc.surface == Surface::soft) {
     gpu.flags |= cutout_flag;
+  }
+  if (desc.surface == Surface::soft) {
+    gpu.flags |= soft_flag;
+  }
+  if (desc.hair) {
+    gpu.flags |= hair_flag;
   }
   if (desc.two_sided) {
     gpu.flags |= two_sided_flag;
   }
-  MaterialObject out{.gpu = gpu, .surface = desc.surface};
+  MaterialObject out{
+    .gpu = gpu,
+    .surface = desc.surface,
+    .shader = desc.shader,
+    .constants = {desc.constants.begin(), desc.constants.end()},
+  };
   Texture maps[] = {desc.color_map, desc.surface_map, desc.normal_map, desc.emission_map, desc.height_map};
   for (std::size_t i = 0; i < std::size(maps); ++i) {
     if (maps[i] && device.description(maps[i]).sparse) {
@@ -1492,7 +2010,8 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
 
 void Renderer::Impl::draw_instances(
   RenderPass &pass,
-  const std::array<Pipeline, 2> &kinds,
+  std::span<const Pipeline> kinds,
+  u32 shader,
   u32 view,
   u32 list,
   const Buckets &buckets,
@@ -1501,16 +2020,42 @@ void Renderer::Impl::draw_instances(
   pass.uniforms(1, frame_data);
   pass.constants(view);
   pass.indices(indices);
-  pass.vertices(0, numbers, sizeof(u32));
-  constexpr u64 stride = sizeof(BatchedArguments);
-  auto first = buckets.first * stride;
-  auto count = list * u64{sizeof(DrawCounts)};
-  if (buckets.one_sided && pass.bind(kinds[0])) {
-    pass.draw_indexed_batched(arguments, first, buckets.one_sided, counts, count);
+  pass.vertices(0, numbers, sizeof(Which));
+  auto bucket_count = buckets.places.size() - 1;
+  for (u32 both : {0u, 1u}) {
+    auto bucket = shader * 2 + both;
+    auto room = buckets.places[bucket + 1] - buckets.places[bucket];
+    if (room && pass.bind(kinds[both])) {
+      pass.draw_indexed_batched(
+        arguments,
+        u64{buckets.first + buckets.places[bucket]} * sizeof(BatchedArguments),
+        room,
+        draw_counts,
+        (u64{list} * bucket_count + bucket) * sizeof(u32));
+    }
   }
-  if (buckets.two_sided && pass.bind(kinds[1])) {
-    first += buckets.one_sided * stride;
-    pass.draw_indexed_batched(arguments, first, buckets.two_sided, counts, count + sizeof(u32));
+}
+
+void Renderer::Impl::draw_sets(
+  RenderPass &pass,
+  const std::array<Pipeline, 3> &kinds,
+  u32 shader,
+  u32 view,
+  u32 list,
+  const SetBuckets &buckets,
+  u64 frame_data)
+{
+  pass.uniforms(1, frame_data);
+  pass.constants(view);
+  pass.indices(indices);
+  pass.vertices(0, sorted, sizeof(Which));
+  for (u32 kind = 0; kind < 3; ++kind) {
+    auto first = buckets.places[shader * 3 + kind];
+    auto count = buckets.places[shader * 3 + kind + 1] - first;
+    if (count && kinds[kind] && pass.bind(kinds[kind])) {
+      auto place = u64{list} * buckets.draw_count + first;
+      pass.draw_indexed_batched(set_arguments, place * sizeof(BatchedArguments), count);
+    }
   }
 }
 
@@ -1520,6 +2065,7 @@ Result<Renderer> Renderer::create(Device &device, const RendererOptions &options
     return fail(Errc::invalid_argument);
   }
   auto impl = std::make_unique<Impl>(device, options);
+  impl->wants_rays = impl->uses_rays();
   if (auto opened = impl->open(); !opened) {
     return fail(opened.error());
   }
@@ -1534,6 +2080,31 @@ Renderer::~Renderer() = default;
 Renderer::Renderer(Renderer &&) noexcept = default;
 Renderer &Renderer::operator=(Renderer &&) noexcept = default;
 
+Result<void> Renderer::Impl::make_rays(MeshObject &mesh)
+{
+  if (mesh.rays || mesh.gpu.first_vertex == no_index) {
+    return {};
+  }
+  auto rays = device.create_ray_mesh({
+    .geometries = {{
+      .vertices = vertices,
+      .vertex_count = mesh.vertices,
+      .vertex_stride = sizeof(Vertex),
+      .vertex_offset = u64{mesh.gpu.first_vertex} * sizeof(Vertex),
+      .indices = indices,
+      .index_count = mesh.gpu.index_count[0],
+      .index_offset = u64{mesh.gpu.first_index[0]} * 4,
+    }},
+    .compactable = true,
+    .name = "Mesh for rays",
+  });
+  if (!rays) {
+    return fail(rays.error());
+  }
+  mesh.rays = *rays;
+  return {};
+}
+
 Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
 {
   auto &impl = *impl_;
@@ -1542,7 +2113,10 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   if (levels.empty()) {
     levels = {{.index_count = index_count}};
   }
-  bool valid = !desc.vertices.empty() && !desc.indices.empty() && levels.size() <= level_limit &&
+  auto vertex_count = desc.generated ? desc.generated : static_cast<u32>(desc.vertices.size());
+  bool whole = !desc.generated ||
+    (desc.vertices.empty() && desc.skin.empty() && desc.morphs.empty() && desc.radius >= 0);
+  bool valid = vertex_count && whole && !desc.indices.empty() && levels.size() <= level_limit &&
     std::ranges::all_of(
       levels,
       [&](const MeshLevel &level) {
@@ -1552,9 +2126,10 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
     std::ranges::all_of(
       desc.indices,
       [&](u32 index) {
-        return index < desc.vertices.size();
+        return index < vertex_count;
       }) &&
-    (desc.skin.empty() || desc.skin.size() == desc.vertices.size()) && desc.morphs.size() % desc.vertices.size() == 0;
+    (desc.skin.empty() || desc.skin.size() == vertex_count) && desc.morphs.size() % vertex_count == 0 &&
+    desc.extra.size() % (u64{vertex_count} * 4) == 0;
   if (!valid) {
     return fail(Errc::invalid_argument);
   }
@@ -1562,11 +2137,12 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   MeshObject mesh{.vertices = static_cast<u32>(desc.vertices.size()), .indices = index_count};
   mesh.skins = static_cast<u32>(desc.skin.size());
   mesh.morph_vertices = static_cast<u32>(desc.morphs.size());
+  mesh.extras = static_cast<u32>(desc.extra.size() / 4);
   mesh.bounds = mesh_bounds(desc);
   auto indices = desc.indices;
   std::vector<u32> sorted;
   Meshlets meshlets;
-  if (impl.options.meshlets && !desc.keep_order) {
+  if (impl.options.meshlets && !desc.keep_order && !desc.generated) {
     sorted.assign(indices.begin(), indices.end());
     meshlets = build_meshlets(desc.vertices, sorted, levels);
     indices = sorted;
@@ -1578,7 +2154,12 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
       return fail(Errc::out_of_memory);
     }
   }
-  mesh.gpu.vertex_count = mesh.vertices;
+  mesh.gpu.vertex_count = vertex_count;
+  if (desc.generated) {
+    mesh.gpu.first_vertex = no_index;
+  }
+  mesh.gpu.first_extra = mesh.first_extra * 4;
+  mesh.gpu.extra_stride = static_cast<u32>(desc.extra.size() / vertex_count);
   mesh.gpu.level_count = static_cast<u32>(levels.size());
   for (std::size_t i = 0; i < levels.size(); ++i) {
     mesh.gpu.first_index[i] = mesh.first_index + levels[i].first_index;
@@ -1604,28 +2185,14 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   fill(impl.indices, indices, mesh.first_index);
   fill(impl.skins, desc.skin, mesh.gpu.first_skin);
   fill(impl.morphs, desc.morphs, mesh.gpu.first_morph);
+  if (mesh.extras) {
+    fill(impl.extras, std::span(reinterpret_cast<const u32 *>(desc.extra.data()), mesh.extras), mesh.first_extra);
+  }
   if (mesh.meshlets) {
     fill(impl.meshlets, std::span<const GpuMeshlet>(meshlets.all), mesh.first_meshlet);
   }
-  if (filled && impl.uses_rays()) {
-    auto rays = impl.device.create_ray_mesh({
-      .geometries = {{
-        .vertices = impl.vertices,
-        .vertex_count = mesh.vertices,
-        .vertex_stride = sizeof(Vertex),
-        .vertex_offset = u64{mesh.gpu.first_vertex} * sizeof(Vertex),
-        .indices = impl.indices,
-        .index_count = mesh.gpu.index_count[0],
-        .index_offset = u64{mesh.gpu.first_index[0]} * 4,
-      }},
-      .compactable = true,
-      .name = "Mesh for rays",
-    });
-    if (rays) {
-      mesh.rays = *rays;
-    } else {
-      filled = fail(rays.error());
-    }
+  if (filled && impl.wants_rays) {
+    filled = impl.make_rays(mesh);
   }
   Mesh handle;
   if (filled) {
@@ -1699,6 +2266,311 @@ void Renderer::destroy(Environment environment)
   }
 }
 
+Result<SkyCode> SkyCode::load(std::string_view name)
+{
+  auto picture = Shader::load("SkyPS" + std::string(name));
+  auto cube = Shader::load("SkyCS" + std::string(name));
+  if (!picture || !cube) {
+    return fail(picture ? cube.error() : picture.error());
+  }
+  return SkyCode{std::move(*picture), std::move(*cube)};
+}
+
+namespace {
+
+GraphicsPipelineDesc sky_picture(const SkyShaderDesc &desc)
+{
+  return {
+    .vertex = embedded(ScreenVS),
+    .pixel = desc.code.picture,
+    .colors = {{light_format}, {motion_format}},
+    .depth = depth_format,
+    .depth_write = false,
+    .cull = Cull::none,
+    .name = desc.name,
+  };
+}
+
+} // namespace
+
+Result<SkyShader> Renderer::create_sky_shader(const SkyShaderDesc &desc)
+{
+  if (desc.size < 16 || desc.size > 4096) {
+    return fail(Errc::invalid_argument);
+  }
+  auto &device = impl_->device;
+  Result<void> result;
+  auto keep = [&]<class T>(const Result<T> &made) {
+    if (!made) {
+      result = fail(made.error());
+    }
+    return made.value_or(T{});
+  };
+  auto size = std::bit_ceil(desc.size);
+  SkyObject sky{
+    .picture = keep(device.create_pipeline(sky_picture(desc))),
+    .cube = keep(device.create_pipeline(ComputePipelineDesc{desc.code.cube, desc.name + ": light"})),
+    .light = keep(device.create_texture({
+      .kind = TextureKind::cube,
+      .format = light_format,
+      .width = size,
+      .height = size,
+      .layers = 6,
+      // The blurriest level has 8 texels along each side.
+      .mips = static_cast<u32>(std::bit_width(size)) - 3,
+      .storage = true,
+      .name = "Sky",
+    })),
+    .waves = keep(device.create_buffer({.size = 9 * 16, .stride = 16, .storage = true, .name = "Light of the sky"})),
+  };
+  auto handle = result ? impl_->skies.add(sky) : SkyShader{};
+  if (!handle) {
+    device.destroy(sky.picture);
+    device.destroy(sky.cube);
+    device.destroy(sky.light);
+    device.destroy(sky.waves);
+    return fail(result ? make_error_code(Errc::out_of_memory) : result.error());
+  }
+  return handle;
+}
+
+Result<void> Renderer::reload(SkyShader shader, const SkyShaderDesc &desc)
+{
+  auto *sky = impl_->skies.find(shader);
+  require(sky, "This sky shader was destroyed or never existed");
+  auto &device = impl_->device;
+  return device.reload(sky->cube, ComputePipelineDesc{desc.code.cube, desc.name + ": light"}).and_then([&] {
+    return device.reload(sky->picture, sky_picture(desc));
+  });
+}
+
+void Renderer::destroy(SkyShader shader)
+{
+  SkyObject sky;
+  if (impl_->skies.remove(shader, sky)) {
+    impl_->device.destroy(sky.picture);
+    impl_->device.destroy(sky.cube);
+    impl_->device.destroy(sky.light);
+    impl_->device.destroy(sky.waves);
+  }
+}
+
+Result<void> Renderer::change(const RendererOptions &options)
+{
+  auto &impl = *impl_;
+  auto old = impl.options;
+  bool same = options.target == old.target && options.vertex_limit == old.vertex_limit &&
+    options.index_limit == old.index_limit && options.skin_limit == old.skin_limit &&
+    options.morph_limit == old.morph_limit && options.extra_limit == old.extra_limit &&
+    options.meshlets == old.meshlets;
+  if (!same || !options.shadow_size || options.level_error <= 0) {
+    return fail(Errc::invalid_argument);
+  }
+  impl.options = options;
+  auto changed = impl.add_rays();
+  bool maps = options.shadow_size != old.shadow_size || options.light_shadows != old.light_shadows ||
+    options.light_shadow_size != old.light_shadow_size;
+  if (changed && maps) {
+    changed = impl.make_maps();
+  }
+  if (!changed) {
+    impl.options = old;
+    return changed;
+  }
+  impl.wants_rays = impl.uses_rays();
+  if (options.antialiasing != old.antialiasing) {
+    // Nobody kept the last pictures without it.
+    impl.main_view.has_history = false;
+    impl.views.each([](View, ViewState &state) {
+      state.has_history = false;
+    });
+  }
+  return {};
+}
+
+const RendererOptions &Renderer::options() const noexcept
+{
+  return impl_->options;
+}
+
+Result<Model> Renderer::create_model(const ModelDesc &desc)
+{
+  if (desc.parts.empty() || desc.fade < 0) {
+    return fail(Errc::invalid_argument);
+  }
+  auto handle = impl_->models.add({.parts = {desc.parts.begin(), desc.parts.end()}, .fade = desc.fade});
+  return handle ? Result<Model>(handle) : fail(Errc::out_of_memory);
+}
+
+Result<InstanceSet> Renderer::create_instance_set(const InstanceSetDesc &desc)
+{
+  auto &device = impl_->device;
+  InstanceSetObject set{.buffer = desc.buffer, .count_buffer = desc.count, .count_place = desc.count_place};
+  if (desc.buffer) {
+    auto description = device.description(desc.buffer);
+    if (description.stride != sizeof(SetInstance) || !desc.instances.empty() || desc.capacity) {
+      return fail(Errc::invalid_argument);
+    }
+    set.capacity = static_cast<u32>(description.size / sizeof(SetInstance));
+    set.count = set.capacity;
+    if (desc.count) {
+      auto counts = device.description(desc.count);
+      if (counts.stride != sizeof(u32) || counts.size / sizeof(u32) <= desc.count_place) {
+        return fail(Errc::invalid_argument);
+      }
+    }
+  } else {
+    set.count = static_cast<u32>(desc.instances.size());
+    set.capacity = desc.capacity ? desc.capacity : set.count;
+    if (!set.capacity || set.count > set.capacity || desc.count) {
+      return fail(Errc::invalid_argument);
+    }
+    auto made = device.create_buffer(
+      {.size = u64{set.capacity} * sizeof(SetInstance), .stride = sizeof(SetInstance), .name = desc.name});
+    if (!made) {
+      return fail(made.error());
+    }
+    set.buffer = *made;
+    set.own = true;
+    if (set.count) {
+      if (auto filled = device.upload(set.buffer, std::as_bytes(desc.instances)); !filled) {
+        device.destroy(set.buffer);
+        return fail(filled.error());
+      }
+    }
+  }
+  auto buffer = set.buffer;
+  auto own = set.own;
+  auto handle = impl_->sets.add(std::move(set));
+  if (!handle) {
+    if (own) {
+      device.destroy(buffer);
+    }
+    return fail(Errc::out_of_memory);
+  }
+  return handle;
+}
+
+void Renderer::update(InstanceSet set, u32 first, std::span<const SetInstance> instances)
+{
+  std::scoped_lock lock(impl_->mutex);
+  auto *object = impl_->sets.find(set);
+  require(object, "This instance set was destroyed or never existed");
+  require(object->own, "The program itself writes to its own buffer of an instance set");
+  bool fits = first <= object->capacity && instances.size() <= object->capacity - first;
+  require(fits, "More than the capacity of this instance set");
+  if (!instances.empty()) {
+    object->changes.push_back({first, {instances.begin(), instances.end()}});
+    object->count = std::max(object->count, first + static_cast<u32>(instances.size()));
+  }
+}
+
+void Renderer::resize(InstanceSet set, u32 count)
+{
+  std::scoped_lock lock(impl_->mutex);
+  auto *object = impl_->sets.find(set);
+  require(object, "This instance set was destroyed or never existed");
+  require(count <= object->capacity, "More than the capacity of this instance set");
+  object->count = count;
+}
+
+void Renderer::destroy(Model model)
+{
+  std::scoped_lock lock(impl_->mutex);
+  ModelObject object;
+  impl_->models.remove(model, object);
+}
+
+void Renderer::destroy(InstanceSet set)
+{
+  std::scoped_lock lock(impl_->mutex);
+  InstanceSetObject object;
+  if (impl_->sets.remove(set, object) && object.own) {
+    impl_->device.destroy(object.buffer);
+  }
+}
+
+Result<SurfaceCode> SurfaceCode::load(std::string_view name)
+{
+  SurfaceCode out;
+  auto text = std::string(name);
+
+  struct Entry {
+    Shader &shader;
+    std::string file;
+  };
+
+  for (auto &entry : {
+         Entry{out.vertex, "SurfaceVS" + text},
+         Entry{out.cutout, "CutoutPS" + text},
+         Entry{out.pixel, "SurfacePS" + text},
+         Entry{out.traced, "SurfacePS" + text + "Traced"},
+       }) {
+    auto loaded = Shader::load(entry.file);
+    if (!loaded) {
+      return fail(loaded.error());
+    }
+    entry.shader = std::move(*loaded);
+  }
+  return out;
+}
+
+Result<SurfaceShader> Renderer::create_surface_shader(const SurfaceShaderDesc &desc)
+{
+  auto made = impl_->make_surface(desc.code, desc.name);
+  if (!made) {
+    return fail(made.error());
+  }
+  SurfaceObject object{.next = *made, .next_reach = desc.reach, .name = desc.name, .next_code = desc.code};
+  impl_->settle(object);
+  if (object.status == PipelineStatus::failed) {
+    return fail(Errc::invalid_argument);
+  }
+  auto handle = impl_->surface_shaders.add(object);
+  if (!handle) {
+    impl_->forget(object.pipelines);
+    impl_->forget(object.next);
+    return fail(Errc::out_of_memory);
+  }
+  return handle;
+}
+
+Result<void> Renderer::reload(SurfaceShader shader, const SurfaceShaderDesc &desc)
+{
+  auto made = impl_->make_surface(desc.code, desc.name);
+  if (!made) {
+    return fail(made.error());
+  }
+  std::scoped_lock lock(impl_->mutex);
+  auto *object = impl_->surface_shaders.find(shader);
+  require(object, "This surface shader was destroyed or never existed");
+  impl_->forget(object->next);
+  object->next = *made;
+  object->next_reach = desc.reach;
+  object->next_code = desc.code;
+  object->name = desc.name;
+  object->status = PipelineStatus::compiling;
+  return {};
+}
+
+PipelineStatus Renderer::status(SurfaceShader shader)
+{
+  std::scoped_lock lock(impl_->mutex);
+  auto *object = impl_->surface_shaders.find(shader);
+  require(object, "This surface shader was destroyed or never existed");
+  return object->status;
+}
+
+void Renderer::destroy(SurfaceShader shader)
+{
+  std::scoped_lock lock(impl_->mutex);
+  SurfaceObject object;
+  if (impl_->surface_shaders.remove(shader, object)) {
+    impl_->forget(object.pipelines);
+    impl_->forget(object.next);
+  }
+}
+
 void Renderer::destroy(Mesh mesh)
 {
   MeshObject object;
@@ -1750,19 +2622,35 @@ u64 Renderer::memory(Mesh mesh) const
   auto rays = object->rays ? impl_->device.memory(object->rays) : 0;
   return u64{object->vertices} * sizeof(Vertex) + u64{object->indices} * sizeof(u32) +
     u64{object->skins} * sizeof(SkinVertex) + u64{object->morph_vertices} * sizeof(MorphVertex) +
-    u64{object->meshlets} * sizeof(GpuMeshlet) + rays;
+    u64{object->meshlets} * sizeof(GpuMeshlet) + u64{object->extras} * 4 + rays;
 }
 
-RenderStats Renderer::stats()
+Result<View> Renderer::create_view(const ViewDesc &desc)
+{
+  auto view = impl_->views.add({.transparent = desc.transparent});
+  return view ? Result<View>(view) : fail(Errc::out_of_memory);
+}
+
+void Renderer::destroy(View view)
+{
+  std::scoped_lock lock(impl_->mutex);
+  ViewState state;
+  if (impl_->views.remove(view, state)) {
+    impl_->forget(state);
+  }
+}
+
+RenderStats Renderer::stats(View view)
 {
   std::scoped_lock lock(impl_->mutex);
   impl_->read_counts();
-  return impl_->stats;
+  return impl_->state_of(view).stats;
 }
 
-Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
+Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, View view_handle)
 {
   auto &impl = *impl_;
+  auto &state = impl.state_of(view_handle);
   auto &device = impl.device;
   require(scene.lights.size() <= light_limit, "A scene has more than 1024 lights");
   require(scene.decals.size() <= decal_limit, "A scene has more than 256 decals");
@@ -1780,6 +2668,22 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   std::vector<GpuMesh> meshes;
   std::vector<GpuMaterial> materials;
   std::vector<Surface> surfaces;
+  /// The pipelines of each surface shader. That of Dazzle comes first.
+  std::vector<SurfacePipelines> shaders{impl.pipelines.standard};
+  // Until all pipelines with rays are ready, those without them do.
+  auto are_ready = [&](std::initializer_list<Pipeline> pipelines) {
+    return std::ranges::all_of(pipelines, [&](Pipeline pipeline) {
+      return pipeline && device.status(pipeline) == PipelineStatus::ready;
+    });
+  };
+  auto with_rays = [&](const SurfacePipelines &shader) {
+    auto &solid = shader.traced_surface;
+    auto &blended = shader.traced_blended;
+    return are_ready({solid[0], solid[1], blended[0], blended[1]});
+  };
+  bool ray_mirrors = impl.options.ray_traced_reflections && impl.uses_rays() && with_rays(shaders[0]) &&
+    are_ready({impl.pipelines.traced_skin[0], impl.pipelines.traced_skin[1]});
+  std::vector<std::byte> material_constants;
   std::vector<Mesh> unbuilt;
   {
     std::scoped_lock lock(impl.mutex);
@@ -1789,12 +2693,30 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.read_counts();
     impl.read_detail();
   }
-  impl.meshes.each([&](Mesh handle, const MeshObject &mesh) {
+  Result<void> rays_made;
+  impl.meshes.each([&](Mesh handle, MeshObject &mesh) {
     meshes.resize(handle.index + 1);
     meshes[handle.index] = mesh.gpu;
+    if (impl.uses_rays() && !mesh.rays && mesh.gpu.first_vertex != no_index && rays_made) {
+      rays_made = impl.make_rays(mesh);
+      unbuilt.push_back(handle);
+    }
   });
+  if (!rays_made) {
+    return rays_made;
+  }
   {
     std::scoped_lock lock(impl.mutex);
+    /// The place of each surface shader among those above, and how far it moves vertices.
+    std::vector<std::pair<u32, f32>> shader_places;
+    impl.surface_shaders.each([&](SurfaceShader handle, SurfaceObject &shader) {
+      impl.settle(shader);
+      shader_places.resize(handle.index + 1);
+      if (shader.pipelines.depth[0]) {
+        shader_places[handle.index] = {static_cast<u32>(shaders.size()), shader.reach};
+        shaders.push_back(shader.pipelines);
+      }
+    });
     impl.materials.each([&](Material handle, const MaterialObject &material) {
       materials.resize(handle.index + 1);
       surfaces.resize(handle.index + 1);
@@ -1807,7 +2729,27 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
         }
       }
       surfaces[handle.index] = material.surface;
+      u32 shader = 0;
+      if (material.shader) {
+        require(impl.surface_shaders.find(material.shader), "A material names a surface shader that was destroyed");
+        std::tie(shader, gpu.reach) = shader_places[material.shader.index];
+      }
+      gpu.bucket = shader * 2 + ((gpu.flags & (cutout_flag | two_sided_flag)) != 0);
+      if (!material.constants.empty()) {
+        gpu.constants = static_cast<u32>(material_constants.size());
+        material_constants.insert(material_constants.end(), material.constants.begin(), material.constants.end());
+        material_constants.resize((material_constants.size() + 15) / 16 * 16);
+      }
     });
+  }
+
+  if (ray_mirrors) {
+    for (auto &shader : shaders) {
+      if (with_rays(shader)) {
+        shader.surface = shader.traced_surface;
+        shader.blended = shader.traced_blended;
+      }
+    }
   }
 
   // Blended instances come last, from far to near. The GPU picks among the others.
@@ -1827,9 +2769,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   /// What shaders read when a ray hits something.
   std::vector<Use> ray_uses;
   instances.reserve(scene.instances.size());
-  u32 two_sided = 0;
-  /// Jobs for all meshlets of what shows one side, and of what shows both.
-  std::array<u64, 2> looks{};
+  auto bucket_count = static_cast<u32>(shaders.size()) * 2;
+  /// For each bucket the instances in it, and the jobs for all of their meshlets.
+  std::vector<u32> bucket_instances(bucket_count);
+  std::vector<u64> bucket_looks(bucket_count);
   bool skin = false;
   /// Let rays hit an instance, which is about to join the others.
   auto add_ray = [&](GpuInstance &out, const Instance &instance) -> Result<void> {
@@ -1882,6 +2825,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .morph_weights = no_index,
       .morph_count = static_cast<u32>(std::min(mesh->bounds.morphs.size(), instance.morph_weights.size())),
       .posed = no_index,
+      .values = instance.values,
     };
     if (posed) {
       out.joints = static_cast<u32>(joints.size());
@@ -1905,15 +2849,134 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (auto added = add_ray(out, instance); !added) {
       return added;
     }
-    skin = skin || materials[out.material].scatter != Vec3{};
-    bool both = materials[out.material].flags != 0;
-    two_sided += both;
+    auto bucket = materials[out.material].bucket;
+    skin = skin || (bucket < 2 && materials[out.material].scatter != Vec3{});
+    ++bucket_instances[bucket];
     if (!posed && !out.morph_count) {
-      looks[both] += mesh->jobs;
+      bucket_looks[bucket] += mesh->jobs;
     }
     instances.push_back(out);
   }
   auto count = static_cast<u32>(instances.size());
+
+  // What instance sets show. None of this looks at single things.
+  std::vector<GpuSet> sets;
+  std::vector<GpuModel> models;
+  std::vector<GpuPart> parts;
+  std::vector<GpuSetDraw> set_draws;
+  SetBuckets set_buckets{.places = std::vector<u32>(shaders.size() * 3 + 1)};
+  std::vector<Use> set_uses;
+  std::vector<std::pair<Buffer, InstanceSetObject::Change>> set_changes;
+  u32 group_count = 0;
+  u32 set_limit = 0;
+  if (!scene.sets.empty()) {
+    u64 things = 0;
+    {
+      std::scoped_lock lock(impl.mutex);
+      for (auto handle : scene.sets) {
+        auto *set = impl.sets.find(handle);
+        require(set, "A scene names an instance set that was destroyed or never existed");
+        for (auto &change : set->changes) {
+          set_changes.emplace_back(set->buffer, std::move(change));
+        }
+        set->changes.clear();
+        if (!set->count) {
+          continue;
+        }
+        sets.push_back({
+          .instances = device.sampled(set->buffer),
+          .counts = set->count_buffer ? device.sampled(set->count_buffer) : no_index,
+          .count_place = set->count_place,
+          .limit = set->count,
+          .first_group = group_count,
+        });
+        set_uses.emplace_back(set->buffer, Access::sampled);
+        if (set->count_buffer) {
+          set_uses.emplace_back(set->count_buffer, Access::sampled);
+        }
+        group_count += (set->count + set_group - 1) / set_group;
+        things += set->count;
+      }
+    }
+
+    struct Draw {
+      u32 bucket = 0;
+      u32 part = 0;
+      bool fading = false;
+      GpuSetDraw gpu;
+    };
+
+    std::vector<Draw> all_draws;
+    u32 most_parts = 0;
+    // A level may stray by more the farther away it is.
+    auto level_scale = camera_view(scene.camera, aspect).projection.y * static_cast<f32>(height) / 2 /
+      impl.options.level_error;
+    impl.models.each([&](Model handle, const ModelObject &model) {
+      models.resize(handle.index + 1);
+      auto &gpu = models[handle.index];
+      gpu.first_part = static_cast<u32>(parts.size());
+      for (auto &part : model.parts) {
+        auto *mesh = impl.meshes.find(part.mesh);
+        bool exists = mesh && impl.materials.find(part.material) && part.mesh.index < meshes.size() &&
+          part.material.index < materials.size();
+        require(exists, "A model names a mesh or material that was destroyed");
+        auto &material = materials[part.material.index];
+        require(!(material.flags & blended_flag), "A model has a blended material");
+        auto &ball = mesh->bounds.whole;
+        gpu.radius = std::max(gpu.radius, length(ball.center) + ball.radius);
+        auto shader = material.bucket / 2;
+        bool holes = material.bucket % 2;
+        skin = skin || (!shader && material.scatter != Vec3{});
+        for (u32 level = 0; level < mesh->gpu.level_count; ++level) {
+          auto edge = [&](u32 number) {
+            return mesh->gpu.error[number] * level_scale + ball.radius;
+          };
+          constexpr f32 never = 1e9f;
+          GpuPart out{
+            .mesh = part.mesh.index,
+            .material = part.material.index,
+            .near_distance = level ? edge(level) : 0,
+            .far_distance = level + 1 < mesh->gpu.level_count ? edge(level + 1) : never,
+            .fade = model.fade,
+            .shadows = part.shadows,
+          };
+          out.near_distance = std::max(out.near_distance, part.near_distance);
+          out.far_distance = std::min(out.far_distance, part.far_distance > 0 ? part.far_distance : never);
+          if (out.near_distance >= out.far_distance) {
+            continue;
+          }
+          GpuSetDraw triangles{mesh->gpu.first_index[level], mesh->gpu.index_count[level]};
+          auto place = static_cast<u32>(parts.size());
+          all_draws.push_back({shader * 3 + holes, place, false, triangles});
+          if (!holes) {
+            all_draws.push_back({shader * 3 + 2, place, true, triangles});
+          }
+          parts.push_back(out);
+        }
+      }
+      gpu.part_count = static_cast<u32>(parts.size()) - gpu.first_part;
+      most_parts = std::max(most_parts, gpu.part_count);
+    });
+    std::ranges::stable_sort(all_draws, {}, &Draw::bucket);
+    for (auto &draw : all_draws) {
+      auto place = static_cast<u32>(set_draws.size());
+      auto &part = parts[draw.part];
+      (draw.fading ? part.fading_draw : part.draw) = place;
+      if (draw.bucket % 3 == 1) {
+        part.fading_draw = place;
+      }
+      set_draws.push_back(draw.gpu);
+      ++set_buckets.places[draw.bucket + 1];
+    }
+    std::partial_sum(set_buckets.places.begin(), set_buckets.places.end(), set_buckets.places.begin());
+    set_buckets.draw_count = static_cast<u32>(set_draws.size());
+    set_limit = static_cast<u32>(std::min<u64>(impl.options.set_limit, things * most_parts));
+    if (!set_limit) {
+      group_count = 0;
+    }
+  }
+  /// Whether anything can hide things or cast shadows.
+  bool solid = count || group_count;
   std::ranges::stable_sort(blended, std::ranges::greater{}, [](const auto &entry) {
     return entry.distance;
   });
@@ -1931,7 +2994,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     bool spot = light.outer_angle > 0;
     auto outer = std::cos(light.outer_angle);
     auto first_view = static_cast<u32>(light_views.size());
-    bool shadowed = light.shadows && count && first_view + (spot ? 1 : 6) <= impl.options.light_shadows;
+    bool shadowed = light.shadows && solid && first_view + (spot ? 1 : 6) <= impl.options.light_shadows;
     if (shadowed) {
       add_light_views(light, impl.options.light_shadow_size, light_views);
       light_eyes.resize(light_views.size(), {light.position.x, light.position.y, light.position.z, 1});
@@ -2037,49 +3100,67 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   });
   auto last_view = sun_views + static_cast<u32>(light_views.size());
   // The second look takes up what is left of each job of the first one, and may add as many of its own.
-  auto job_limit = static_cast<u32>(std::min<u64>(looks[0] + looks[1], impl.options.meshlet_limit / meshlet_group));
-  auto view_draws = [&](u32 whole, u64 needed, u32 room) {
-    return whole + static_cast<u32>(std::min<u64>(needed, room)) * job_draws;
+  auto all_looks = std::accumulate(bucket_looks.begin(), bucket_looks.end(), u64{0});
+  auto job_limit = static_cast<u32>(std::min<u64>(all_looks, impl.options.meshlet_limit / meshlet_group));
+  /// Where each bucket begins in a view that takes up so many jobs.
+  auto places_for = [&](u32 room) {
+    std::vector<u32> places{0};
+    for (u32 i = 0; i < bucket_count; ++i) {
+      auto divided = static_cast<u32>(std::min<u64>(bucket_looks[i], room)) * job_draws;
+      places.push_back(places.back() + bucket_instances[i] + divided);
+    }
+    return places;
   };
-  auto one_view = view_draws(count - two_sided, looks[0], job_limit) + view_draws(two_sided, looks[1], job_limit);
+  auto places = places_for(job_limit);
+  auto last_places = places_for(job_limit * 2);
   auto buckets = [&](u32 view) {
-    auto room = view == last_view ? job_limit * 2 : job_limit;
-    return Buckets{
-      view * one_view,
-      view_draws(count - two_sided, looks[0], room),
-      view_draws(two_sided, looks[1], room),
-    };
+    return Buckets{view * places.back(), view == last_view ? last_places : places};
   };
-  auto final_bucket = buckets(last_view);
-  auto draw_limit = final_bucket.first + final_bucket.one_sided + final_bucket.two_sided;
+  auto draw_limit = last_view * places.back() + last_places.back();
   if (auto reserved = impl.reserve_numbers(static_cast<u32>(instances.size())); !reserved) {
     return reserved;
   }
-  if (auto reserved = impl.reserve_arguments(count, draw_limit, job_limit * (last_view + 1)); !reserved) {
+  if (auto reserved = impl.reserve_arguments(
+        std::max(count, 1u),
+        std::max(draw_limit, 1u),
+        job_limit * (last_view + 1),
+        (last_view + 1) * bucket_count);
+    !reserved) {
     return reserved;
   }
 
-  if (auto remembered = impl.remember_size(description.width, description.height); !remembered) {
+  if (group_count) {
+    auto reserved = impl.reserve_sets(
+      set_limit * (last_view + 1),
+      set_buckets.draw_count * (last_view + 1),
+      group_count);
+    if (!reserved) {
+      return reserved;
+    }
+  }
+  if (auto remembered = impl.remember_size(state, description.width, description.height); !remembered) {
     return remembered;
   }
   auto camera = camera_view(scene.camera, aspect);
-  bool continues = impl.has_history && !scene.cut;
+  bool continues = state.has_history && !scene.cut;
   auto target_size = Vec2{static_cast<f32>(width), static_cast<f32>(height)};
   auto output_size = Vec2{static_cast<f32>(description.width), static_cast<f32>(description.height)};
-  ++impl.step;
+  ++state.step;
   Vec2 jitter;
   if (impl.options.antialiasing) {
     // Every finished pixel needs about eight samples, and a smaller picture has fewer of them.
     auto pixels = output_size.x * output_size.y / (target_size.x * target_size.y);
-    auto place = impl.step % static_cast<u32>(std::ceil(8 * pixels)) + 1;
+    auto place = state.step % static_cast<u32>(std::ceil(8 * pixels)) + 1;
     jitter = {(halton(place, 2) * 2 - 1) / target_size.x, (halton(place, 3) * 2 - 1) / target_size.y};
   }
-  bool traces = impl.traces() && count;
+  auto &light_pipelines = impl.pipelines;
+  bool traces = impl.traces() && count &&
+    are_ready({light_pipelines.bounce, light_pipelines.gather, light_pipelines.spread});
   bool uses_rays = impl.uses_rays() && !rays.empty();
   std::array<Texture, 2> rooms;
   for (auto &room : rooms) {
     if (traces) {
-      auto made = frame.temporary(impl.device.description(impl.bounced[0]));
+      auto made = frame.temporary(impl.device.description(state.bounced[0]));
       if (!made) {
         return fail(made.error());
       }
@@ -2110,21 +3191,40 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     return fail(depth.error());
   }
   EnvironmentObject *environment = nullptr;
-  if (scene.sky.environment) {
+  SkyObject *own_sky = nullptr;
+  if (scene.sky.shader) {
+    own_sky = impl.skies.find(scene.sky.shader);
+    require(own_sky, "A sky names a shader that was destroyed or never existed");
+    if (!are_ready({own_sky->picture, own_sky->cube})) {
+      own_sky = nullptr;
+    }
+  }
+  if (scene.sky.environment && !own_sky) {
     environment = impl.environments.find(scene.sky.environment);
     require(environment, "A sky names an environment that was destroyed or never existed");
     if (auto prepared = impl.prepare(frame, *environment); !prepared) {
       return prepared;
     }
   }
-  bool cloudy = scene.clouds.cover > 0;
+  // Nothing stands behind things on a transparent background.
+  bool cloudy = scene.clouds.cover > 0 && !state.transparent;
+  /// The cube with the light of the sky, if it does not come from three colours, and what reads it.
+  auto sky_cube = own_sky ? own_sky->light : environment ? environment->cube : Texture{};
+  std::vector<Use> sky_uses;
+  if (sky_cube) {
+    sky_uses.emplace_back(sky_cube, Access::sampled);
+  }
+  if (own_sky) {
+    sky_uses.emplace_back(own_sky->waves, Access::sampled);
+  }
+  ray_uses.insert(ray_uses.end(), sky_uses.begin(), sky_uses.end());
   bool cloud_volume = cloudy && (!blended.empty() || !particles.empty() || !emitters.empty());
   if (cloudy) {
-    if (auto prepared = impl.prepare_clouds(frame, description.width, description.height); !prepared) {
+    if (auto prepared = impl.prepare_clouds(frame, state, description.width, description.height); !prepared) {
       return prepared;
     }
   }
-  auto past = impl.history[impl.step % 2];
+  auto past = state.history[state.step % 2];
   // Whether the last picture is there to look things up in.
   bool looks_back = continues && impl.options.antialiasing;
   bool reflects = looks_back && impl.options.screen_reflections;
@@ -2148,7 +3248,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     ray_uses.emplace_back(impl.cloud_shadow, Access::sampled);
   }
   auto cascades = sun_cascades(scene.camera, aspect, scene.sun, impl.options.shadow_size);
-  bool shadows = scene.sun.shadows && count;
+  bool shadows = scene.sun.shadows && solid;
   auto listed = [&]<class T>(const std::vector<T> &elements) {
     return elements.empty() ? no_index : frame.structured(std::span<const T>(elements));
   };
@@ -2156,6 +3256,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   for (auto &view : light_views) {
     light_matrices.push_back(view.view_projection);
   }
+  auto places_index = listed(places);
+  auto last_places_index = listed(last_places);
+  bool knows_last = continues && state.last_constants.size() == scene.constants.size();
+  auto program = frame.raw(scene.constants);
+  auto last_program = knows_last ? frame.raw(state.last_constants) : program;
+  state.last_constants.assign(scene.constants.begin(), scene.constants.end());
   auto material_count = static_cast<u32>(materials.size());
   bool measures = impl.options.measure_detail && material_count;
   if (measures) {
@@ -2165,6 +3271,22 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     auto pass = frame.copy({.name = "Reset detail", .uses = {{impl.detail_buffer, Access::copy_destination}}});
     std::vector<u32> nothing(material_count);
     pass.write(impl.detail_buffer, std::as_bytes(std::span(nothing)));
+  }
+  auto passes_at = [&](Stage stage) {
+    return std::ranges::any_of(scene.passes, [&](const ScenePass &pass) {
+      return pass.stage == stage && pass.record;
+    });
+  };
+  bool copies = passes_at(Stage::after_surfaces) || (scene.refraction && !blended.empty());
+  Result<Texture> solid_light = Texture{};
+  Result<Texture> solid_depth = Texture{};
+  if (copies) {
+    solid_light = frame.temporary(
+      {.format = light_format, .width = width, .height = height, .target = true, .name = "Solid light"});
+    solid_depth = frame.temporary({.format = depth_format, .width = width, .height = height, .name = "Solid depth"});
+    if (!solid_light || !solid_depth) {
+      return fail(solid_light ? solid_depth.error() : solid_light.error());
+    }
   }
   FrameData data{
     .view_projection = camera.view_projection,
@@ -2191,11 +3313,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .cluster_near = 0.5f,
     .cluster_far = 500,
     .near_distance = scene.camera.near_distance,
-    .last_view_projection = continues ? impl.last_view_projection : camera.view_projection,
+    .last_view_projection = continues ? state.last_view_projection : camera.view_projection,
     .jitter = jitter,
-    .step = impl.step,
+    .step = state.step,
     .occlusion = *occlusion ? device.sampled(*occlusion) : no_index,
-    .auto_exposure = impl.options.automatic_exposure ? device.sampled(impl.exposure) : no_index,
+    .auto_exposure = impl.options.automatic_exposure ? device.sampled(state.exposure) : no_index,
     .bloom = impl.options.bloom,
     .light_views = listed(light_matrices),
     .light_shadow_map = light_views.empty() ? no_index : device.sampled(impl.light_shadow_map),
@@ -2214,17 +3336,18 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .decal_count = static_cast<u32>(decals.size()),
     .mip_bias = std::log2(target_size.y / output_size.y),
     .output_size = output_size,
-    .environment = environment ? device.sampled(environment->cube) : no_index,
-    .environment_levels = environment ? static_cast<f32>(device.description(environment->cube).mips) : 0,
-    .environment_turn = {std::cos(scene.sky.environment_turn), std::sin(scene.sky.environment_turn)},
-    .environment_strength = scene.sky.environment_strength,
+    .environment = sky_cube ? device.sampled(sky_cube) : no_index,
+    .environment_levels = sky_cube ? static_cast<f32>(device.description(sky_cube).mips) : 0,
+    .environment_turn = own_sky ? Vec2{1, 0}
+                                : Vec2{std::cos(scene.sky.environment_turn), std::sin(scene.sky.environment_turn)},
+    .environment_strength = own_sky ? 1 : scene.sky.environment_strength,
     .last_light = looks_back ? device.sampled(past) : no_index,
     .scene_depth = device.sampled(*depth),
     .bounced = traces ? device.sampled(rooms[1]) : no_index,
-    .bounce_guide = traces ? device.sampled(impl.guides[impl.step % 2]) : no_index,
+    .bounce_guide = traces ? device.sampled(state.guides[state.step % 2]) : no_index,
     .indices = device.sampled(impl.indices),
     .ray_scene = uses_rays ? device.sampled(impl.ray_scene) : no_index,
-    .last_guide = traces && continues ? device.sampled(impl.guides[1 - impl.step % 2]) : no_index,
+    .last_guide = traces && continues ? device.sampled(state.guides[1 - state.step % 2]) : no_index,
     .mirrors = reflects,
     .clouds = cloud_volume ? device.sampled(impl.cloud_volume) : no_index,
     .detail = measures ? device.storage(impl.detail_buffer) : no_index,
@@ -2234,16 +3357,32 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .cloud_bottom = scene.clouds.bottom,
     .cloud_darkness = std::clamp(scene.clouds.shadows, 0.0f, 1.0f),
     .cloud_top = cloud_top(scene.clouds),
+    .program = program,
+    .last_program = last_program,
+    .program_materials = frame.raw(material_constants),
+    .extras = device.sampled(impl.extras),
+    .sets = listed(sets),
+    .parts = listed(parts),
+    .transparent = state.transparent,
+    .sky_waves = own_sky ? device.sampled(own_sky->waves) : no_index,
+    .fog_sky = std::clamp(scene.fog.sky, 0.0f, 1.0f),
+    .solid_light = copies ? device.sampled(*solid_light) : no_index,
+    .solid_depth = copies ? device.sampled(*solid_depth) : no_index,
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
-  impl.last_view_projection = camera.view_projection;
-  impl.has_history = true;
+  state.last_view_projection = camera.view_projection;
+  state.has_history = true;
   for (u32 i = 0; i < cascade_count; ++i) {
     data.cascades[i] = cascades[i].matrix;
     data.cascade_texels[i] = cascades[i].texel;
     data.cascade_ends[i] = cascades[i].end;
   }
   auto frame_data = frame.uniforms(data);
+  if (own_sky) {
+    if (auto lit = impl.light_sky(frame, *own_sky, frame_data); !lit) {
+      return lit;
+    }
+  }
   if (uses_rays) {
     impl.pose_meshes(frame, pose_jobs, frame_data);
     impl.build_rays(frame, rays);
@@ -2251,27 +3390,31 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
 
   // The jobs of one view may become draws of another.
   auto constants_for = [&](u32 view, u32 job_view, bool writes) {
-    auto places = buckets(view);
     return CullConstants{
       .count = count,
       .arguments = device.storage(impl.arguments),
       .counts = device.storage(impl.counts),
       .view = view,
-      .first_argument = places.first,
-      .first_two_sided = places.one_sided,
+      .first_argument = buckets(view).first,
+      .buckets = view == last_view ? last_places_index : places_index,
       .meshlets = job_limit ? device.sampled(impl.meshlets) : no_index,
       .jobs = job_limit ? device.storage(impl.jobs) : no_index,
       .first_job = job_view * job_limit,
       .job_limit = job_limit,
       .dispatches = writes ? device.storage(impl.dispatches) : no_index,
+      .draws = device.storage(impl.draw_counts),
+      .bucket_count = bucket_count,
     };
   };
   auto set = [&](ComputePass &pass, CullView settings) {
     settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
-    settings.pyramid_size = {static_cast<f32>(impl.pyramid_desc.width), static_cast<f32>(impl.pyramid_desc.height)};
+    settings.pyramid_size = {static_cast<f32>(state.pyramid_desc.width), static_cast<f32>(state.pyramid_desc.height)};
     pass.uniforms(2, settings);
   };
   auto cull = [&](ComputePass &pass, u32 view, const CullView &settings) {
+    if (!count) {
+      return;
+    }
     set(pass, settings);
     pass.constants(constants_for(view, view, true));
     pass.dispatch((count + 63) / 64);
@@ -2281,13 +3424,127 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     pass.constants(constants_for(view, job_view, false));
     pass.dispatch_indirect(impl.dispatches, job_view * sizeof(DispatchArguments));
   };
+  if (!set_changes.empty()) {
+    std::vector<Use> uses;
+    for (auto &[buffer, change] : set_changes) {
+      if (uses.empty() || uses.back().buffer != buffer) {
+        uses.emplace_back(buffer, Access::copy_destination);
+      }
+    }
+    auto pass = frame.copy({.name = "Change sets", .uses = uses});
+    for (auto &[buffer, change] : set_changes) {
+      pass.write(buffer, std::as_bytes(std::span(change.instances)), u64{change.first} * sizeof(SetInstance));
+    }
+  }
+  auto models_index = group_count ? listed(models) : no_index;
+  auto set_draws_index = group_count ? listed(set_draws) : no_index;
+  auto set_constants = [&](u32 view) {
+    return SetConstants{
+      .view = view,
+      .set_count = static_cast<u32>(sets.size()),
+      .models = models_index,
+      .draws = set_draws_index,
+      .draw_count = set_buckets.draw_count,
+      .limit = set_limit,
+      .found = device.storage(impl.found),
+      .sorted = device.storage(impl.sorted),
+      .places = device.storage(impl.set_places),
+      .counts = device.storage(impl.set_counts),
+      .arguments = device.storage(impl.set_arguments),
+      .dispatches = device.storage(impl.set_dispatches),
+      .totals = device.storage(impl.counts),
+    };
+  };
+  // Find what some views show of all sets, and turn it into draws.
+  auto find_in_sets = [&](u32 first_view, std::span<const CullView> looks, auto &&wanted, bool looks_at_pyramid) {
+    auto uses = set_uses;
+    for (auto buffer : {impl.found, impl.set_places, impl.set_counts, impl.set_hidden}) {
+      uses.emplace_back(buffer, Access::storage);
+    }
+    if (looks_at_pyramid) {
+      uses.emplace_back(state.pyramid, Access::sampled);
+    }
+    {
+      auto pass = frame.compute({.name = "Find in sets", .uses = uses});
+      pass.bind(impl.pipelines.find);
+      pass.uniforms(1, frame_data);
+      for (u32 i = 0; i < looks.size(); ++i) {
+        if (!wanted(first_view + i)) {
+          continue;
+        }
+        auto look = looks[i];
+        if (look.mode) {
+          look.hidden = device.storage(impl.set_hidden);
+        }
+        set(pass, look);
+        for (u32 first = 0; first < group_count; first += group_limit) {
+          auto constants = set_constants(first_view + i);
+          constants.first_group = first;
+          constants.group_count = std::min(group_count - first, group_limit);
+          pass.constants(constants);
+          pass.dispatch(constants.group_count);
+        }
+      }
+    }
+    {
+      auto pass = frame.compute({
+        .name = "Arrange sets",
+        .uses =
+          {
+            {impl.set_places, Access::storage},
+            {impl.set_counts, Access::storage},
+            {impl.set_arguments, Access::storage},
+            {impl.set_dispatches, Access::storage},
+            {impl.counts, Access::storage},
+          },
+      });
+      pass.bind(impl.pipelines.arrange);
+      pass.constants(set_constants(first_view));
+      pass.dispatch(static_cast<u32>(looks.size()));
+    }
+    auto pass = frame.compute({
+      .name = "Sort sets",
+      .uses =
+        {
+          {impl.found, Access::storage},
+          {impl.sorted, Access::storage},
+          {impl.set_places, Access::storage},
+          {impl.set_counts, Access::storage},
+          {impl.set_dispatches, Access::indirect},
+        },
+    });
+    pass.bind(impl.pipelines.sort);
+    pass.uniforms(1, frame_data);
+    for (u32 i = 0; i < looks.size(); ++i) {
+      if (wanted(first_view + i)) {
+        pass.constants(set_constants(first_view + i));
+        pass.dispatch_indirect(impl.set_dispatches, (first_view + i) * sizeof(DispatchArguments));
+      }
+    }
+  };
   auto eye = scene.camera.position;
-  if (count) {
+  if (solid) {
+    if (group_count) {
+      auto pass = frame.copy({
+        .name = "Reset sets",
+        .uses = {{impl.set_counts, Access::copy_destination}, {impl.set_places, Access::copy_destination}},
+      });
+      std::vector<u32> nothing((last_view + 1) * std::max(set_buckets.draw_count, 1u));
+      pass.write(impl.set_places, std::as_bytes(std::span(nothing)));
+      pass.write(impl.set_counts, std::as_bytes(std::span(nothing).first(last_view + 1)));
+    }
     {
       auto pass = frame.copy({
         .name = "Reset draws",
-        .uses = {{impl.counts, Access::copy_destination}, {impl.dispatches, Access::copy_destination}},
+        .uses =
+          {
+            {impl.counts, Access::copy_destination},
+            {impl.draw_counts, Access::copy_destination},
+            {impl.dispatches, Access::copy_destination},
+          },
       });
+      std::vector<u32> empty_buckets((last_view + 1) * bucket_count);
+      pass.write(impl.draw_counts, std::as_bytes(std::span(empty_buckets)));
       std::vector<DrawCounts> no_draws(impl.view_limit());
       std::vector<DispatchArguments> no_dispatches(impl.view_limit());
       pass.write(impl.counts, std::as_bytes(std::span(no_draws)));
@@ -2296,12 +3553,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     std::vector<CullView> views{{
       .planes = camera.planes,
       .mode = 1,
-      .pyramid = continues ? device.sampled(impl.pyramid) : no_index,
+      .pyramid = continues ? device.sampled(state.pyramid) : no_index,
       .hidden = device.storage(impl.hidden),
-      .pyramid_view = impl.last_camera.view,
+      .pyramid_view = state.last_camera.view,
       .eye = {eye.x, eye.y, eye.z, 1},
-      .pyramid_projection = impl.last_camera.projection,
-      .pyramid_near = impl.last_near,
+      .pyramid_projection = state.last_camera.projection,
+      .pyramid_near = state.last_near,
     }};
     for (auto &cascade : cascades) {
       views.push_back({.planes = cascade.planes, .eye = {sun.x, sun.y, sun.z, 0}});
@@ -2309,16 +3566,23 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     for (std::size_t i = 0; i < light_views.size(); ++i) {
       views.push_back({.planes = light_views[i].planes, .eye = light_eyes[i]});
     }
+    auto wanted = [&](u32 view) {
+      return shadows || view == 0 || view >= sun_views;
+    };
     auto for_each_view = [&](auto &&look) {
       for (u32 i = 0; i < views.size(); ++i) {
-        if (shadows || i == 0 || i >= sun_views) {
+        if (wanted(i)) {
           look(i, views[i]);
         }
       }
     };
-    std::vector<Use> uses{{impl.arguments, Access::storage}, {impl.counts, Access::storage}};
+    std::vector<Use> uses{
+      {impl.arguments, Access::storage},
+      {impl.counts, Access::storage},
+      {impl.draw_counts, Access::storage},
+    };
     if (continues) {
-      uses.emplace_back(impl.pyramid, Access::sampled);
+      uses.emplace_back(state.pyramid, Access::sampled);
     }
     if (job_limit) {
       uses.emplace_back(impl.jobs, Access::storage);
@@ -2343,6 +3607,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
         divide(pass, view, view, settings);
       });
     }
+    if (group_count) {
+      find_in_sets(0, views, wanted, continues);
+    }
   }
   if (!lights.empty() || !decals.empty()) {
     auto pass = frame.compute({.name = "Light clusters", .uses = {{impl.clusters, Access::storage}}});
@@ -2352,17 +3619,40 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     pass.dispatch(cluster_grid[0] / 4, cluster_grid[1] / 3, cluster_grid[2] / 4);
   }
 
-  std::vector<Use> draws{{impl.arguments, Access::indirect}, {impl.counts, Access::indirect}};
-  if (!count) {
-    draws.clear();
+  std::vector<Use> draws(scene.uses.begin(), scene.uses.end());
+  if (solid) {
+    draws.emplace_back(impl.arguments, Access::indirect);
+    draws.emplace_back(impl.draw_counts, Access::indirect);
   }
+  if (group_count) {
+    draws.insert(draws.end(), set_uses.begin(), set_uses.end());
+    draws.emplace_back(impl.sorted, Access::vertices);
+    draws.emplace_back(impl.set_arguments, Access::indirect);
+  }
+  /// Draw one list with the pipelines that each surface shader has for this.
+  auto draw_list = [&](RenderPass &pass, auto kind, u32 view, u32 list, u32 first_shader = 0) {
+    for (u32 i = first_shader; i < shaders.size(); ++i) {
+      auto &kinds = shaders[i].*kind;
+      impl.draw_instances(pass, kinds, i, view, list, buckets(list), frame_data);
+      if (group_count) {
+        // Depth knows the holes of things that fade, and shadows have none.
+        std::array<Pipeline, 3> chosen{
+          kinds[0],
+          kinds[1],
+          kinds.size() > 2 ? kinds.back()
+            : view         ? Pipeline{}
+                           : kinds[0]};
+        impl.draw_sets(pass, chosen, i, view, list, set_buckets, frame_data);
+      }
+    }
+  };
   for (u32 i = 0; shadows && i < cascade_count; ++i) {
     auto pass = frame.render({
       .name = "Sun shadows",
       .depth = {.texture = impl.shadow_map, .layer = i},
       .uses = draws,
     });
-    impl.draw_instances(pass, impl.pipelines.shadow, i + 1, i + 1, buckets(i + 1), frame_data);
+    draw_list(pass, &SurfacePipelines::shadow, i + 1, i + 1);
   }
 
   for (u32 i = 0; i < light_views.size(); ++i) {
@@ -2372,7 +3662,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .depth = {.texture = impl.light_shadow_map, .layer = i},
       .uses = draws,
     });
-    impl.draw_instances(pass, impl.pipelines.shadow, view, view, buckets(view), frame_data);
+    draw_list(pass, &SurfacePipelines::shadow, view, view);
   }
 
   auto light = frame.temporary(
@@ -2386,17 +3676,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
   {
     auto pass = frame.render({.name = "Depth", .depth = {.texture = *depth}, .uses = draws});
-    if (count) {
-      impl.draw_instances(pass, impl.pipelines.depth, 0, 0, buckets(0), frame_data);
+    if (solid) {
+      draw_list(pass, &SurfacePipelines::depth, 0, 0);
     }
   }
-  if (count) {
+  if (solid) {
     // What was hidden in the last picture may have come into view since, so this looks again.
-    impl.build_pyramid(frame, *depth);
+    impl.build_pyramid(frame, state, *depth);
     CullView again{
       .planes = camera.planes,
       .mode = 2,
-      .pyramid = device.sampled(impl.pyramid),
+      .pyramid = device.sampled(state.pyramid),
       .hidden = device.sampled(impl.hidden),
       .pyramid_view = camera.view,
       .eye = {eye.x, eye.y, eye.z, 1},
@@ -2406,7 +3696,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     std::vector<Use> uses{
       {impl.arguments, Access::storage},
       {impl.counts, Access::storage},
-      {impl.pyramid, Access::sampled},
+      {impl.draw_counts, Access::storage},
+      {state.pyramid, Access::sampled},
     };
     if (job_limit) {
       uses.emplace_back(impl.jobs, Access::storage);
@@ -2428,27 +3719,37 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       divide(pass, last_view, 0, again);
       divide(pass, last_view, last_view, again);
     }
+    if (group_count) {
+      find_in_sets(
+        last_view,
+        {&again, 1},
+        [](u32) {
+          return true;
+        },
+        true);
+    }
     auto pass = frame.render({
       .name = "Depth again",
       .depth = {.texture = *depth, .load = Load::load},
       .uses = draws,
     });
-    impl.draw_instances(pass, impl.pipelines.depth, 0, last_view, buckets(last_view), frame_data);
+    draw_list(pass, &SurfacePipelines::depth, 0, last_view);
   }
   CloudConstants cloud_cover;
   if (cloudy) {
     cloud_cover = impl.draw_clouds(
       frame,
+      state,
       scene,
       *depth,
       continues,
-      environment ? environment->cube : Texture{},
+      sky_uses,
       cloud_center,
       cloud_volume,
       frame_data);
   }
   if (traces) {
-    impl.bounce(frame, *depth, rooms, looks_back ? past : Texture{}, continues, ray_uses, frame_data);
+    impl.bounce(frame, state, *depth, rooms, looks_back ? past : Texture{}, continues, ray_uses, frame_data);
   }
   if (*occlusion) {
     impl.effect(
@@ -2483,8 +3784,23 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       return fail(inside ? skins.error() : inside.error());
     }
   }
+  auto record = [&](Stage stage, const StageInput &input) {
+    for (auto &pass : scene.passes) {
+      if (pass.stage == stage && pass.record) {
+        pass.record(pass.context, frame, input);
+      }
+    }
+  };
+  StageInput stage_input{
+    .light = *light,
+    .motion = *motion,
+    .depth = *depth,
+    .width = width,
+    .height = height,
+    .frame_data = frame_data,
+  };
   {
-    auto uses = draws;
+    std::vector<Use> uses;
     if (*occlusion) {
       uses.emplace_back(*occlusion, Access::sampled);
     }
@@ -2492,16 +3808,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
     if (cloudy) {
-      uses.emplace_back(impl.clouds[impl.step % 2], Access::sampled);
-      uses.emplace_back(impl.cloud_guides[impl.step % 2], Access::sampled);
+      uses.emplace_back(state.clouds[state.step % 2], Access::sampled);
+      uses.emplace_back(state.cloud_guides[state.step % 2], Access::sampled);
     }
     if (cloud_volume) {
       uses.emplace_back(impl.cloud_volume, Access::sampled);
     }
-    if (!particles.empty() || !emitters.empty() || reflects || cloudy || skin) {
+    bool reads_depth = !particles.empty() || !emitters.empty() || reflects || cloudy || skin || !scene.passes.empty();
+    if (reads_depth) {
       uses.emplace_back(*depth, Access::sampled);
     }
-    bool ray_mirrors = uses_rays && impl.options.ray_traced_reflections;
+    ray_mirrors = ray_mirrors && uses_rays;
     if (reflects || (ray_mirrors && looks_back)) {
       uses.emplace_back(past, Access::sampled);
     }
@@ -2512,15 +3829,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       uses.emplace_back(impl.cloud_shadow, Access::sampled);
     }
     if (ray_mirrors && traces && continues) {
-      uses.emplace_back(impl.guides[1 - impl.step % 2], Access::sampled);
+      uses.emplace_back(state.guides[1 - state.step % 2], Access::sampled);
     }
     if (traces) {
       uses.emplace_back(rooms[1], Access::sampled);
-      uses.emplace_back(impl.guides[impl.step % 2], Access::sampled);
+      uses.emplace_back(state.guides[state.step % 2], Access::sampled);
     }
-    if (environment) {
-      uses.emplace_back(environment->cube, Access::sampled);
-    }
+    uses.insert(uses.end(), sky_uses.begin(), sky_uses.end());
     if (!light_views.empty()) {
       uses.emplace_back(impl.light_shadow_map, Access::sampled);
     }
@@ -2533,51 +3848,94 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     auto begin = [&](const char *name, Load load, std::vector<ColorTarget> more = {}) {
       std::vector<ColorTarget> colors{{.texture = *light, .load = load}, {.texture = *motion, .load = load}};
       colors.insert(colors.end(), more.begin(), more.end());
+      auto everything = uses;
+      everything.insert(everything.end(), draws.begin(), draws.end());
       auto pass = frame.render({
         .name = name,
         .colors = std::move(colors),
         .depth = {.texture = *depth, .load = Load::load, .read_only = true},
-        .uses = uses,
+        .uses = std::move(everything),
       });
       pass.uniforms(1, frame_data);
       return pass;
     };
-    auto draw_solid = [&](RenderPass &pass, const std::array<Pipeline, 2> &kinds) {
-      impl.draw_instances(pass, kinds, 0, 0, buckets(0), frame_data);
-      impl.draw_instances(pass, kinds, 0, last_view, buckets(last_view), frame_data);
+    /// From a surface shader on.
+    auto draw_solid = [&](RenderPass &pass, u32 first_shader) {
+      draw_list(pass, &SurfacePipelines::surface, 0, 0, first_shader);
+      draw_list(pass, &SurfacePipelines::surface, 0, last_view, first_shader);
     };
     // The sky covers every pixel that no surface does.
     auto pass = begin("Surfaces", Load::discard);
-    if (pass.bind(impl.pipelines.sky)) {
+    if (pass.bind(own_sky ? own_sky->picture : impl.pipelines.sky)) {
       pass.draw(3);
+    }
+    if (passes_at(Stage::before_surfaces)) {
+      pass.end();
+      stage_input.uses = uses;
+      record(Stage::before_surfaces, stage_input);
+      pass = begin("Surfaces", Load::load);
     }
     if (skin) {
       // Light that gets into skin goes to pictures of its own first.
       pass.end();
       pass = begin("Surfaces with skin", Load::load, {{.texture = *inside}, {.texture = *skins}});
-      draw_solid(pass, impl.pipelines.surface_skin);
+      for (auto list : {0u, last_view}) {
+        auto &kinds = ray_mirrors ? impl.pipelines.traced_skin : impl.pipelines.surface_skin;
+        impl.draw_instances(pass, kinds, 0, 0, list, buckets(list), frame_data);
+        if (group_count) {
+          impl.draw_sets(pass, {kinds[0], kinds[1], kinds[0]}, 0, 0, list, set_buckets, frame_data);
+        }
+      }
       pass.end();
       uses.emplace_back(*inside, Access::sampled);
       uses.emplace_back(*skins, Access::sampled);
       pass = begin("Skin and blended surfaces", Load::load);
+      draw_solid(pass, 1);
       if (pass.bind(impl.pipelines.scatter)) {
         pass.constants(std::array<u32, 2>{device.sampled(*inside), device.sampled(*skins)});
         pass.draw(3);
       }
-    } else if (count) {
-      draw_solid(pass, impl.pipelines.surface);
+    } else if (solid) {
+      draw_solid(pass, 0);
     }
     if (cloudy && pass.bind(impl.pipelines.cloud_cover)) {
       pass.constants(cloud_cover);
       pass.draw(3);
     }
+    if (copies) {
+      pass.end();
+      {
+        auto copy = frame.copy({
+          .name = "Copy solid things",
+          .uses =
+            {
+              {*light, Access::copy_source},
+              {*depth, Access::copy_source},
+              {*solid_light, Access::copy_destination},
+              {*solid_depth, Access::copy_destination},
+            },
+        });
+        copy.copy(*light, {}, *solid_light, {});
+        copy.copy(*depth, {}, *solid_depth, {});
+      }
+      uses.emplace_back(*solid_light, Access::sampled);
+      uses.emplace_back(*solid_depth, Access::sampled);
+      if (passes_at(Stage::after_surfaces)) {
+        auto input = stage_input;
+        input.solid_light = *solid_light;
+        input.solid_depth = *solid_depth;
+        input.uses = uses;
+        record(Stage::after_surfaces, input);
+      }
+      pass = begin("Blended surfaces", Load::load);
+    }
     pass.constants(0u);
     pass.indices(impl.indices);
-    pass.vertices(0, impl.numbers, sizeof(u32));
+    pass.vertices(0, impl.numbers, sizeof(Which));
     for (u32 i = count; i < instances.size(); ++i) {
       auto &mesh = meshes[instances[i].mesh];
-      bool both = materials[instances[i].material].flags & two_sided_flag;
-      if (pass.bind(both ? impl.pipelines.blended_two_sided : impl.pipelines.blended)) {
+      auto &material = materials[instances[i].material];
+      if (pass.bind(shaders[material.bucket / 2].blended[(material.flags & two_sided_flag) != 0])) {
         pass.draw_indexed(mesh.index_count[0], 1, mesh.first_index[0], 0, i);
       }
     }
@@ -2596,14 +3954,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   auto finished = *light;
   Vec2 moved{jitter.x * 0.5f * target_size.x, jitter.y * -0.5f * target_size.y};
   if (impl.options.antialiasing) {
-    finished = impl.history[(impl.step + 1) % 2];
+    finished = state.history[(state.step + 1) % 2];
     std::vector<Use> uses{
       {*light, Access::sampled},
       {*motion, Access::sampled},
       {*depth, Access::sampled},
       {finished, Access::storage},
     };
-    if (auto &upscaler = impl.options.upscaler) {
+    if (auto &upscaler = impl.options.upscaler; upscaler && !view_handle) {
       auto pass = frame.compute({.name = "Upscale", .uses = uses});
       upscaler.record(
         upscaler.context,
@@ -2658,10 +4016,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       frame,
       "Exposure",
       impl.pipelines.exposure,
-      {{impl.histogram, Access::storage}, {impl.exposure, Access::storage}},
+      {{impl.histogram, Access::storage}, {state.exposure, Access::storage}},
       {
         .source = device.storage(impl.histogram),
-        .target = device.storage(impl.exposure),
+        .target = device.storage(state.exposure),
         .flag = continues,
         .size = {1, 1},
         .amount = 1 - std::exp(-std::max(scene.seconds, 0.0f) * 3),
@@ -2670,7 +4028,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
   Result<Texture> bloom = Texture{};
   if (impl.options.bloom > 0) {
-    bloom = impl.bloom(frame, finished, frame_data);
+    bloom = impl.bloom(frame, state, finished, frame_data);
     if (!bloom) {
       return fail(bloom.error());
     }
@@ -2681,7 +4039,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       uses.emplace_back(*bloom, Access::sampled);
     }
     if (impl.options.automatic_exposure) {
-      uses.emplace_back(impl.exposure, Access::sampled);
+      uses.emplace_back(state.exposure, Access::sampled);
     }
     auto pass = frame.render({
       .name = "Tone map",
@@ -2694,7 +4052,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       pass.draw(3);
     }
   }
-  if (auto &generator = impl.options.frame_generator) {
+  record(
+    Stage::after_tone_mapping,
+    {
+      .target = target,
+      .width = description.width,
+      .height = description.height,
+      .frame_data = frame_data,
+    });
+  if (auto &generator = impl.options.frame_generator; generator && !view_handle) {
     std::vector<Use> uses{{*depth, Access::sampled}, {*motion, Access::sampled}};
     auto pass = frame.compute({.name = "Frame generation", .uses = uses});
     generator.record(
@@ -2716,25 +4082,26 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
         .reset = !continues,
       });
   }
-  for (auto texture : {*bloom, *occlusion, *rough_occlusion, *motion, *inside, *skins, rooms[0], rooms[1]}) {
+  for (auto texture :
+    {*bloom, *occlusion, *rough_occlusion, *motion, *inside, *skins, *solid_light, *solid_depth, rooms[0], rooms[1]}) {
     if (texture) {
       frame.release(texture);
     }
   }
   frame.release(*light);
   frame.release(*depth);
-  if (count) {
+  if (solid) {
     auto readback = frame.read_back(impl.counts);
     std::scoped_lock lock(impl.mutex);
-    impl.counted.push_back({readback, count, last_view});
+    impl.counted.push_back({readback, count, last_view, view_handle});
   }
   if (measures) {
     auto readback = frame.read_back(impl.detail_buffer);
     std::scoped_lock lock(impl.mutex);
     impl.measured.push_back(readback);
   }
-  impl.last_camera = camera;
-  impl.last_near = scene.camera.near_distance;
+  state.last_camera = camera;
+  state.last_near = scene.camera.near_distance;
   return {};
 }
 

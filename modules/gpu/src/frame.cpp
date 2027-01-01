@@ -812,6 +812,22 @@ u32 Frame::structured_bytes(std::span<const std::byte> bytes, u32 stride)
   return index;
 }
 
+u32 Frame::raw(std::span<const std::byte> bytes)
+{
+  auto &device = state_->device;
+  if (bytes.empty()) {
+    return no_index;
+  }
+  auto size = (bytes.size() + 3) / 4 * 4;
+  auto memory = state_->allocate(size, 16);
+  std::memcpy(memory.bytes.data(), bytes.data(), bytes.size());
+  auto [resource, offset] = state_->locate(memory);
+  auto index = device.make_buffer_view(resource, offset, size, 0, false);
+  std::scoped_lock lock(state_->slot.memory_mutex);
+  state_->slot.descriptors.push_back(index);
+  return index;
+}
+
 Readback Frame::read_back(Texture texture, u32 mip, u32 layer)
 {
   auto &device = state_->device;

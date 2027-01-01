@@ -32,6 +32,8 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
   `imgui` also takes a `Window` if that module is there.
 - Draw many small things with `draw_indexed_batched()`. On an RX 9070 XT an indirect draw that sets a constant takes
   about 0.3 µs, as long as thousands of triangles.
+- Files in `modules/render/shaders/include` are for programs, and everything in them is in `namespace dazzle`.
+- In a picture with a background, alpha below 0.9 in the light tells antialiasing that a surface is soft.
 - No amplification shaders in the renderer: culling meshlets in one hung an RX 9070 XT, for a reason never found.
 - Libraries of card makers plug in through `SwapchainOptions::hooks`, `RendererOptions::upscaler` and
   `RendererOptions::frame_generator`. The gpu and render modules never name one.

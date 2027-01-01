@@ -1,4 +1,6 @@
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   uint source;
@@ -159,17 +161,22 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   float best = 0;
   float3 mean = 0;
   float3 square = 0;
+  float covers = 0;
+  float2 covered = float2(1, 0);
   float nearest = -1;
   int2 nearest_place = int2(place);
   for (int y = -1; y <= 1; ++y) {
     for (int x = -1; x <= 1; ++x) {
       int2 sample_place = clamp(int2(place) + int2(x, y), 0, last);
-      float3 raw = tame(source.Load(int3(sample_place, 0)).rgb);
+      float4 found = source.Load(int3(sample_place, 0));
+      float3 raw = tame(found.rgb);
       // How near this sample really lies to the middle of the finished pixel.
       float2 apart = (sample_place + 0.5 - shift - place) * ratio;
       float weight = exp(-2.3 * dot(apart, apart));
       now += raw * weight;
       weights += weight;
+      covers += found.a * weight;
+      covered = float2(min(covered.x, found.a), max(covered.y, found.a));
       best = max(best, weight);
       float3 color = to_ycocg(raw);
       mean += color;
@@ -181,15 +188,48 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
       }
     }
   }
+  // Soft surfaces show other pixels in each picture, and few of them where they are thin. So nine are too few to know
+  // what is here. In a picture with a background alpha marks them, and in others the mix of things and nothing does.
+  float samples = 9;
+  float tolerance = 1.25;
+  float2 range = float2(1, 0);
+  for (uint i = 0; i < 9; ++i) {
+    // Each reads four pixels, and this one begins with the pixel two to the left and two above.
+    float2 four = (floor(place) + 0.75 + 2 * (float2(i % 3, i / 3) - 1)) / frame.size;
+    float4 alphas = source.GatherAlpha(nearest_clamp, four);
+    range.x = min(range.x, min(min(alphas.x, alphas.y), min(alphas.z, alphas.w)));
+    range.y = max(range.y, max(max(alphas.x, alphas.y), max(alphas.z, alphas.w)));
+  }
+  if (range.x < 0.9 && (!frame.transparent || range.y > 0.1)) {
+    for (int far_y = -2; far_y <= 2; ++far_y) {
+      for (int far_x = -2; far_x <= 2; ++far_x) {
+        if (max(abs(far_x), abs(far_y)) < 2) {
+          continue;
+        }
+        int2 sample_place = clamp(int2(place) + int2(far_x, far_y), 0, last);
+        float4 found = source.Load(int3(sample_place, 0));
+        float3 color = to_ycocg(tame(found.rgb));
+        mean += color;
+        square += color * color;
+        covered = float2(min(covered.x, found.a), max(covered.y, found.a));
+        float depth = depths.Load(int3(sample_place, 0));
+        if (depth > nearest && found.a < 0.9) {
+          nearest = depth;
+          nearest_place = sample_place;
+        }
+      }
+    }
+    samples = 25;
+    tolerance = 1.75;
+  }
   uv -= motions.Load(int3(nearest_place, 0));
   if (!constants.flag || any(uv < 0) || any(uv > 1)) {
-    now = tame(source.Load(int3(place, 0)).rgb);
-    target[id.xy] = float4(now / max(1 - luminance(now), 1e-4), 1);
+    target[id.xy] = source.Load(int3(place, 0));
     return;
   }
   now /= max(weights, 1e-5);
-  mean /= 9;
-  float3 spread = sqrt(max(square / 9 - mean * mean, 0)) * 1.25;
+  mean /= samples;
+  float3 spread = sqrt(max(square / samples - mean * mean, 0)) * tolerance;
   float3 past = to_ycocg(tame(sample_sharp(history, uv)));
   // What the past shows must be something that is still around here, or it would leave a trail.
   float3 apart = past - mean;
@@ -198,7 +238,9 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   past = from_ycocg(far > 1 ? mean + apart / far : past);
   // Samples far from this pixel say little about it.
   float3 color = lerp(past, now, 0.1 * best);
-  target[id.xy] = float4(color / max(1 - luminance(color), 1e-4), 1);
+  float past_covers = clamp(history.SampleLevel(linear_clamp, uv, 0).a, covered.x, covered.y);
+  covers = lerp(past_covers, covers / max(weights, 1e-5), 0.1 * best);
+  target[id.xy] = float4(color / max(1 - luminance(color), 1e-4), covers);
 }
 
 // Half the size, with a wide filter that does not flicker. The first step tames single bright pixels.

@@ -55,6 +55,9 @@ MeshBounds mesh_bounds(const MeshDesc &desc)
   out.whole = ball_around(count, [&](std::size_t i) {
     return desc.vertices[i].position;
   });
+  if (desc.generated) {
+    out.whole = {desc.center, desc.radius};
+  }
   std::vector<std::vector<std::size_t>> moved;
   for (std::size_t i = 0; i < desc.skin.size(); ++i) {
     for (u32 j = 0; j < 4; ++j) {

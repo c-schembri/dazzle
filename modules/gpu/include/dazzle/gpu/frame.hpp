@@ -78,6 +78,10 @@ public:
     return structured_bytes(std::as_bytes(elements), sizeof(T));
   }
 
+  /// Copy bytes, whose number is rounded up to a multiple of 4, and return the index of a ByteAddressBuffer.
+  /// Thread-safe.
+  u32 raw(std::span<const std::byte> bytes);
+
   /// Copy one level of a texture, or part of a buffer, back to the CPU.
   Readback read_back(Texture texture, u32 mip = 0, u32 layer = 0);
   Readback read_back(Buffer buffer, u64 offset = 0, u64 size = ~0ull);

@@ -19,6 +19,11 @@ void run()
   auto window = take(dazzle::Window::create({.title = "Consumer", .visible = false}));
   auto device = take(dazzle::Device::create({.software = true}));
   auto renderer = take(dazzle::Renderer::create(device));
+  auto surface = take(renderer.create_surface_shader({.code = take(dazzle::SurfaceCode::load("Land"))}));
+  if (renderer.status(surface) == dazzle::PipelineStatus::failed) {
+    throw std::runtime_error("The surface shader did not work");
+  }
+  take(renderer.create_sky_shader({.code = take(dazzle::SkyCode::load("Plain"))}));
   auto layer = take(dazzle::ImGuiLayer::create(device, window, dazzle::Format::rgba8_srgb));
   auto target = take(
     device.create_texture({.format = dazzle::Format::rgba8_srgb, .width = 64, .height = 64, .target = true}));

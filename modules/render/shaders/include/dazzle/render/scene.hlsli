@@ -1,6 +1,9 @@
 #pragma once
-// The layouts of src/layout.hpp.
+// What the renderer knows about a scene, in register b1. The layouts are those of src/layout.hpp and may change with any
+// version of Dazzle. Programs had better use the functions here and in surface.hlsli than the members of frame.
 #include <dazzle/bindings.hlsli>
+
+namespace dazzle {
 
 static const uint cascade_count = 4;
 static const uint3 cluster_grid = uint3(16, 9, 24);
@@ -97,6 +100,25 @@ struct FrameData {
   float cloud_bottom;
   float cloud_darkness;
   float cloud_top;
+  // What the program gave as Scene::constants, now and for the last picture, and as MaterialDesc::constants, or no_index.
+  uint program;
+  uint last_program;
+  uint program_materials;
+  // What the program gave as MeshDesc::extra.
+  uint extras;
+  // Instance sets, and the parts of all models that they show, or no_index.
+  uint sets;
+  uint parts;
+  // Whether alpha says how much of each pixel things cover, and nothing shows behind them.
+  uint transparent;
+  // A buffer that takes the place of environment_waves, or no_index.
+  uint sky_waves;
+  // How much of the colour of the haze comes from the sky.
+  float fog_sky;
+  // Copies of light and depth without what is see-through, or no_index.
+  uint solid_light;
+  uint solid_depth;
+  uint unused;
   float4 environment_waves[9];
 };
 
@@ -117,9 +139,55 @@ struct Instance {
   uint morph_count;
   // A buffer with its vertices for rays, or no_index if they are those of the mesh.
   uint posed;
+  // Instance::values.
+  float4 values;
+};
+
+// One thing in an instance set, as SetInstance in C++. A compute shader of the program may write these.
+struct SetInstance {
+  row_major float3x4 transform;
+  // For surface shaders.
+  float4 values;
+  // Model::index, or no_index for nothing at all.
+  uint model;
+};
+
+struct InstanceSet {
+  // A buffer of SetInstance, and one whose number at a place says how many there are, or no_index for all.
+  uint instances;
+  uint counts;
+  uint count_place;
+  uint limit;
+  // Where its groups of 64 begin among those of all sets.
+  uint first_group;
+};
+
+// One level of one mesh of a model.
+struct Part {
+  uint mesh;
+  uint material;
+  // It shows between these distances, for a thing of scale 1, and takes this part of them to appear and to go.
+  float near;
+  float far;
+  float fade;
+  // Places in the draws of each view: whole, and while fading.
+  uint draw;
+  uint fading_draw;
+  uint shadows;
+};
+
+// What each draw reads from its vertex buffer about the thing it draws. Without a set, the first number is that of an
+// Instance.
+struct Which {
+  uint instance;
+  uint set;
+  uint part;
+  // Above zero: the part of its pixels that show. Below zero: the part that does not.
+  float fade;
 };
 
 struct Mesh {
+  // Or no_index if the program makes the vertices.
   uint first_vertex;
   uint level_count;
   uint first_index[8];
@@ -131,6 +199,9 @@ struct Mesh {
   uint first_meshlet[8];
   // None for levels that are drawn whole.
   uint meshlet_count[8];
+  // Bytes in the buffer of extra data, and for each vertex.
+  uint first_extra;
+  uint extra_stride;
 };
 
 struct SkinVertex {
@@ -151,6 +222,9 @@ struct PosedVertex {
 static const uint cutout = 1;
 static const uint two_sided = 2;
 static const uint blended = 4;
+// Alpha is the part of the pixels that show. The next one scatters light like strands of hair.
+static const uint soft = 8;
+static const uint hair = 16;
 
 struct Material {
   float4 color;
@@ -171,6 +245,14 @@ struct Material {
   float sheen_roughness;
   // How far each colour spreads under the surface. Zero means not at all.
   float3 scatter;
+  // The list of draws it belongs to: three for each surface shader, one-sided, two-sided, and one-sided while fading.
+  uint bucket;
+  // Where its MaterialDesc::constants begin, in bytes.
+  uint constants;
+  // Metres that its vertex function moves vertices at most.
+  float reach;
+  // The part of the light from behind that comes through, as a factor on its colour.
+  float3 translucency;
 };
 
 struct Light {
@@ -221,23 +303,6 @@ uint cluster_slice(float depth)
 {
   float place = log(depth / frame.cluster_near) / log(frame.cluster_far / frame.cluster_near);
   return uint(clamp(place * cluster_grid.z, 0, cluster_grid.z - 1));
-}
-
-// Light that reaches the camera from a place this far away, through the haze between them.
-float3 through_fog(float3 light, float3 direction, float distance)
-{
-  if (frame.fog_density <= 0) {
-    return light;
-  }
-  // The haze along the way, added up exactly.
-  float rise = direction.y * frame.fog_falloff;
-  float amount = frame.fog_density * exp(-max(frame.camera.y, -1e3) * frame.fog_falloff);
-  float turns = rise * distance;
-  float way = abs(turns) < 1e-3 ? distance : (1 - exp(-clamp(turns, -60, 60))) / rise;
-  float left = exp(-min(amount * way, 60));
-  float ahead = saturate(dot(direction, frame.sun_direction));
-  float3 haze = frame.fog_color + frame.sun_color * frame.fog_sun * pow(ahead, 8);
-  return lerp(haze, light, left);
 }
 
 // Between the heights that a texel of the shadows of clouds knows, and full sun above them.
@@ -324,11 +389,18 @@ float3 sky_light(float3 normal)
     return lerp(frame.ground, lerp(frame.horizon, frame.zenith, 0.5), normal.y * 0.5 + 0.5);
   }
   float3 n = turn_environment(normal);
-  float4 light = frame.environment_waves[0];
-  light += frame.environment_waves[1] * n.y + frame.environment_waves[2] * n.z + frame.environment_waves[3] * n.x;
-  light += frame.environment_waves[4] * n.x * n.y + frame.environment_waves[5] * n.y * n.z;
-  light += frame.environment_waves[6] * (3 * n.y * n.y - 1) + frame.environment_waves[7] * n.x * n.z;
-  light += frame.environment_waves[8] * (n.x * n.x - n.z * n.z);
+  float4 waves[9] = frame.environment_waves;
+  if (frame.sky_waves != no_index) {
+    StructuredBuffer<float4> made = ResourceDescriptorHeap[frame.sky_waves];
+    for (uint i = 0; i < 9; ++i) {
+      waves[i] = made[i];
+    }
+  }
+  float4 light = waves[0];
+  light += waves[1] * n.y + waves[2] * n.z + waves[3] * n.x;
+  light += waves[4] * n.x * n.y + waves[5] * n.y * n.z;
+  light += waves[6] * (3 * n.y * n.y - 1) + waves[7] * n.x * n.z;
+  light += waves[8] * (n.x * n.x - n.z * n.z);
   return max(light.rgb, 0) * frame.environment_strength;
 }
 
@@ -340,6 +412,30 @@ float3 sky_color(float3 direction)
   float up = direction.y;
   float3 above = lerp(frame.horizon, frame.zenith, sqrt(saturate(up)));
   return lerp(above, frame.ground, smoothstep(0, 0.05, -up));
+}
+
+// Light that reaches the camera from a place this far away, through the haze between them.
+float3 through_fog(float3 light, float3 direction, float distance)
+{
+  if (frame.fog_density <= 0) {
+    return light;
+  }
+  // The haze along the way, added up exactly.
+  float rise = direction.y * frame.fog_falloff;
+  float amount = frame.fog_density * exp(-max(frame.camera.y, -1e3) * frame.fog_falloff);
+  float turns = rise * distance;
+  float way = abs(turns) < 1e-3 ? distance : (1 - exp(-clamp(turns, -60, 60))) / rise;
+  float left = exp(-min(amount * way, 60));
+  float ahead = saturate(dot(direction, frame.sun_direction));
+  float3 color = frame.fog_color;
+  if (frame.fog_sky > 0) {
+    // As the sky above the horizon there, without anything small in it.
+    float3 flat = normalize(float3(direction.x, max(direction.y, 0.05), direction.z));
+    float3 sky = frame.environment == no_index ? sky_color(flat) : environment_color(flat, 0.5);
+    color = lerp(color, sky, frame.fog_sky);
+  }
+  float3 haze = color + frame.sun_color * frame.fog_sun * pow(ahead, 8);
+  return lerp(haze, light, left);
 }
 
 // Where a pixel is in front of the camera, with y up and z backwards.
@@ -369,3 +465,56 @@ float3 view_to_world(float3 position)
 {
   return mul(transpose((float3x3)frame.view), position) + frame.camera;
 }
+
+// What a draw is about, whether it comes from an instance set or not.
+Instance instance_of(Which which)
+{
+  if (which.set == no_index) {
+    StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
+    return instances[which.instance];
+  }
+  StructuredBuffer<InstanceSet> sets = ResourceDescriptorHeap[frame.sets];
+  StructuredBuffer<Part> parts = ResourceDescriptorHeap[frame.parts];
+  StructuredBuffer<SetInstance> all = ResourceDescriptorHeap[NonUniformResourceIndex(sets[which.set].instances)];
+  SetInstance source = all[which.instance];
+  Instance instance = (Instance)0;
+  instance.transform = source.transform;
+  instance.last_transform = source.transform;
+  instance.mesh = parts[which.part].mesh;
+  instance.material = parts[which.part].material;
+  instance.joints = no_index;
+  instance.last_joints = no_index;
+  instance.morph_weights = no_index;
+  instance.posed = no_index;
+  instance.values = source.values;
+  return instance;
+}
+
+// A number from 0 to 1 for each pixel, spread so evenly that few neighbours and few pictures in a row make a good
+// average.
+float pixel_noise(float2 pixel)
+{
+  // Without antialiasing nothing blends the pictures, so they had better all be the same.
+  float turn = any(frame.jitter) ? 5.588238 * (frame.step % 64) : 0;
+  return frac(52.9829189 * frac(dot(floor(pixel) + turn, float2(0.06711056, 0.00583715))));
+}
+
+// Scene::constants, as the type that the program uses for them, without the padding of constant buffers. Those of the
+// last picture are for finding out how far things moved.
+template <typename T>
+T scene_constants(bool last = false)
+{
+  ByteAddressBuffer all = ResourceDescriptorHeap[last ? frame.last_program : frame.program];
+  return all.Load<T>(0);
+}
+
+// MaterialDesc::constants of a material.
+template <typename T>
+T material_constants(uint material)
+{
+  StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
+  ByteAddressBuffer all = ResourceDescriptorHeap[frame.program_materials];
+  return all.Load<T>(materials[material].constants);
+}
+
+} // namespace dazzle

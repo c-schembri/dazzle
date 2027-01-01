@@ -77,6 +77,56 @@ struct FrameGenerator {
   }
 };
 
+/// The functions of a program for surfaces, compiled for everything that the renderer does with them. They come from
+/// one HLSL file that includes <dazzle/render/surface.hlsli>.
+struct SurfaceCode {
+  /// Entry SurfaceVS.
+  Shader vertex;
+  /// Entry CutoutPS, for depth and shadows.
+  Shader cutout;
+  /// Entry SurfacePS.
+  Shader pixel;
+  /// Entry SurfacePS with TRACED=1. Only RendererOptions::ray_traced_reflections needs it. Without it the surface
+  /// mirrors as if there were no rays.
+  Shader traced;
+
+  /// Read what dazzle_add_surface(<target> NAME <name> ...) made.
+  static Result<SurfaceCode> load(std::string_view name);
+};
+
+struct SurfaceShaderDesc {
+  SurfaceCode code;
+  /// Metres that the vertex function moves vertices at most. If this is too small, things vanish at the edge of the
+  /// picture.
+  f32 reach = 0;
+  std::string name = "Surface of the program";
+};
+
+/// The function of a program for the sky, compiled from an HLSL file that includes <dazzle/render/sky.hlsli>.
+struct SkyCode {
+  /// Entry SkyPS.
+  Shader picture;
+  /// Entry SkyCS.
+  Shader cube;
+
+  /// Read what dazzle_add_sky(<target> NAME <name> ...) made.
+  static Result<SkyCode> load(std::string_view name);
+};
+
+struct SkyShaderDesc {
+  SkyCode code;
+  /// Texels along each side of the cube that lights surfaces and shows up in mirrors, rounded up to a power of two.
+  /// Every picture makes it anew, always with the same work, so the sky may change all the time.
+  u32 size = 64;
+  std::string name = "Sky of the program";
+};
+
+struct ViewDesc {
+  /// Show no sky and no clouds behind things. Alpha then says how much of each pixel they cover, and colours are not
+  /// multiplied by it, as Blend::alpha wants them. Needs a target with alpha.
+  bool transparent = false;
+};
+
 struct RendererOptions {
   /// Of the texture that draw() draws into.
   Format target = Format::rgba8_srgb;
@@ -91,6 +141,8 @@ struct RendererOptions {
   /// Room for the vertices of meshes with a skeleton, and for those of all morph targets.
   u32 skin_limit = 1 << 18;
   u32 morph_limit = 1 << 18;
+  /// Bytes for MeshDesc::extra of all meshes.
+  u32 extra_limit = 1 << 22;
   /// Texels along the side of each of the four shadow maps of the sun.
   u32 shadow_size = 2048;
   /// Shadow maps for all other lights together, and the texels along their sides.
@@ -104,6 +156,9 @@ struct RendererOptions {
   /// Meshlets, each with up to 124 triangles, that one view or shadow map looks at. Instances beyond that are drawn
   /// whole. Memory for this grows with the scene.
   u32 meshlet_limit = 1 << 21;
+  /// Parts of things in instance sets that one view or shadow map shows. Those beyond that are missing, and RenderStats
+  /// counts them. Memory for this grows with the sets.
+  u32 set_limit = 1 << 18;
   /// Smooth edges by blending each picture with earlier ones.
   bool antialiasing = true;
   /// Does that instead, if there is one. Ignored without antialiasing.
@@ -132,21 +187,23 @@ struct RendererOptions {
 
 /// What the newest finished frame drew.
 struct RenderStats {
-  /// Solid and cutout instances in the scene.
+  /// Solid and cutout instances in the scene, without those in sets.
   u32 instances = 0;
-  /// Those that the GPU found in view of the camera, and not hidden behind others.
+  /// What the GPU found in view of the camera, and not hidden behind others: instances, and parts of things in sets.
   u32 visible = 0;
   /// Instances drawn into all shadow maps together.
   u32 shadow_draws = 0;
   /// Triangles drawn for the camera.
   u32 triangles = 0;
+  /// Parts of things in sets that found no room in some view, because of RendererOptions::set_limit.
+  u32 lost = 0;
 };
 
 /// Draws scenes of physically based materials. The GPU picks the instances and levels of detail to draw.
 ///
-/// Meshes, materials and environments may be made and destroyed on any thread. draw() belongs to the thread that made
-/// the Frame. The Device must stay where it is and outlive the Renderer, and textures must outlive the materials that
-/// name them.
+/// Meshes, materials, models, instance sets, shaders, views and environments may be made and destroyed on any thread.
+/// draw() belongs to the thread that made the Frame. The Device must stay where it is and outlive the Renderer, and
+/// textures must outlive the materials that name them.
 class Renderer {
 public:
   static Result<Renderer> create(Device &device, const RendererOptions &options = {});
@@ -162,15 +219,51 @@ public:
   void update(Material material, const MaterialDesc &desc);
   /// Copies the picture, and prepares it in the first draw() that uses it. May be called on any thread.
   Result<Environment> create_environment(const EnvironmentDesc &desc);
+  /// Take functions of the program for the surfaces of materials. With DeviceOptions::workers this returns before they
+  /// are ready, and until then those materials look as if they had none.
+  Result<SurfaceShader> create_surface_shader(const SurfaceShaderDesc &desc);
+  /// Use others from the first draw() on that finds all of them ready. If one of them fails, the old ones stay, and the
+  /// log says why.
+  Result<void> reload(SurfaceShader shader, const SurfaceShaderDesc &desc);
+  /// Of the newest functions that the shader was given. They count as compiling until a draw() has taken them over.
+  PipelineStatus status(SurfaceShader shader);
+  /// Materials that use it must go first.
+  void destroy(SurfaceShader shader);
+  Result<SkyShader> create_sky_shader(const SkyShaderDesc &desc);
+  /// Use another function once it is ready. If it fails, the old one stays. The size stays as it was.
+  Result<void> reload(SkyShader shader, const SkyShaderDesc &desc);
+  void destroy(SkyShader shader);
+  /// Fails with Errc::invalid_argument without parts. Its meshes and materials must outlive it.
+  Result<Model> create_model(const ModelDesc &desc);
+  Result<InstanceSet> create_instance_set(const InstanceSetDesc &desc);
+  /// Change or add things from some place on, in the next draw() that shows the set. They jump to their new place, so
+  /// this is not for things that move all the time. Not for a set with a buffer of the program.
+  void update(InstanceSet set, u32 first, std::span<const SetInstance> instances);
+  /// Show only so many of them from now on, up to the capacity. Those that were never given are undefined.
+  void resize(InstanceSet set, u32 count);
+  void destroy(Model model);
+  void destroy(InstanceSet set);
   void destroy(Mesh mesh);
   void destroy(Material material);
   void destroy(Environment environment);
 
-  /// Draw a scene over a whole texture, which must have been created with target. Call it once for each frame, with
-  /// targets of the same size: what it remembers of the last picture starts anew when the size changes.
-  Result<void> draw(Frame &frame, const Scene &scene, Texture target);
+  /// Other options from the next draw() on, such as the size of shadow maps, ambient occlusion, reflections and rays.
+  /// Everything made so far stays as it is. New shaders compile in the background with DeviceOptions::workers, and
+  /// until they are ready pictures look as before. Fails with Errc::invalid_argument, and changes nothing, if the
+  /// target, a limit for meshes or the use of meshlets differs. Belongs to the thread that calls draw().
+  Result<void> change(const RendererOptions &options);
+  const RendererOptions &options() const noexcept;
 
-  RenderStats stats();
+  /// For one more picture in each frame, such as a mirror, a map or a portrait.
+  Result<View> create_view(const ViewDesc &desc = {});
+  void destroy(View view);
+
+  /// Draw a scene over a whole texture, which must have been created with target. Each view may be drawn once for each
+  /// frame, and so may one picture without a view. What a view remembers of its last picture starts anew when the size
+  /// of the target changes. Only the picture without a view uses an Upscaler and a FrameGenerator.
+  Result<void> draw(Frame &frame, const Scene &scene, Texture target, View view = {});
+
+  RenderStats stats(View view = {});
   /// How many texels across a texture of this material the newest pictures could show, as TextureStreamer::want() takes
   /// it. Zero if it was not in any of them, or without RendererOptions::measure_detail.
   f32 texels(Material material);

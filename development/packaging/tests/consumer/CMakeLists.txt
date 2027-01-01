@@ -13,4 +13,6 @@ add_executable(consumer consumer.cpp)
 target_link_libraries(consumer PRIVATE dazzle::window dazzle::shaders dazzle::imgui dazzle::render dazzle::compress
   dazzle::streaming dazzle::latency dazzle::fsr)
 dazzle_add_shaders(consumer SOURCE consumer.hlsl ENTRIES DoubleCS)
+dazzle_add_surface(consumer SOURCE land.hlsl NAME Land)
+dazzle_add_sky(consumer SOURCE land.hlsl NAME Plain DEFINES SKY=1)
 dazzle_deploy(consumer WARP FSR COMPILER)

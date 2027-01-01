@@ -1,6 +1,8 @@
 #pragma once
 // Following rays through the scene, for shaders on devices with inline ray tracing.
-#include "scene.hlsli"
+#include <dazzle/render/scene.hlsli>
+
+namespace dazzle {
 
 uint scramble(uint value)
 {
@@ -281,3 +283,5 @@ float4 trace_scene(float3 from, float3 direction, bool sharp, inout uint seed)
   }
   return light;
 }
+
+} // namespace dazzle

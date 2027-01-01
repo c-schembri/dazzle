@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dazzle/gpu/resource.hpp>
 #include <dazzle/render/math.hpp>
 #include <cstddef>
 
@@ -89,6 +90,18 @@ struct FrameData {
   f32 cloud_bottom;
   f32 cloud_darkness;
   f32 cloud_top;
+  u32 program;
+  u32 last_program;
+  u32 program_materials;
+  u32 extras;
+  u32 sets;
+  u32 parts;
+  u32 transparent;
+  u32 sky_waves;
+  f32 fog_sky;
+  u32 solid_light;
+  u32 solid_depth;
+  u32 unused;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
@@ -118,21 +131,80 @@ struct CullConstants {
   u32 counts;
   u32 view;
   u32 first_argument;
-  u32 first_two_sided;
+  u32 buckets;
   u32 meshlets;
   u32 jobs;
   u32 first_job;
   u32 job_limit;
   u32 dispatches;
+  u32 draws;
+  u32 bucket_count;
 };
 
 struct DrawCounts {
-  u32 one_sided;
-  u32 two_sided;
   u32 instances;
   u32 triangles;
   u32 jobs;
-  std::array<u32, 3> unused;
+  u32 lost;
+};
+
+/// What the entries of sets.hlsl read.
+struct SetConstants {
+  u32 view;
+  u32 first_group;
+  u32 group_count;
+  u32 set_count;
+  u32 models;
+  u32 draws;
+  u32 draw_count;
+  u32 limit;
+  u32 found;
+  u32 sorted;
+  u32 places;
+  u32 counts;
+  u32 arguments;
+  u32 dispatches;
+  u32 totals;
+};
+
+struct GpuSet {
+  u32 instances;
+  u32 counts;
+  u32 count_place;
+  u32 limit;
+  u32 first_group;
+};
+
+struct GpuModel {
+  Vec3 center;
+  f32 radius = 0;
+  u32 first_part = 0;
+  u32 part_count = 0;
+};
+
+struct GpuPart {
+  u32 mesh;
+  u32 material;
+  f32 near_distance;
+  f32 far_distance;
+  f32 fade;
+  u32 draw;
+  u32 fading_draw;
+  u32 shadows;
+};
+
+/// The triangles of a level of a mesh.
+struct GpuSetDraw {
+  u32 first_index;
+  u32 index_count;
+};
+
+/// What each draw reads about the thing it draws.
+struct Which {
+  u32 instance = 0;
+  u32 set = no_index;
+  u32 part = 0;
+  f32 fade = 1;
 };
 
 /// Meshlets of an instance that the GPU looks at together.
@@ -157,6 +229,7 @@ struct GpuInstance {
   u32 morph_weights;
   u32 morph_count;
   u32 posed;
+  std::array<f32, 4> values;
 };
 
 struct GpuMesh {
@@ -170,11 +243,15 @@ struct GpuMesh {
   u32 vertex_count = 0;
   std::array<u32, level_limit> first_meshlet{};
   std::array<u32, level_limit> meshlet_count{};
+  u32 first_extra = 0;
+  u32 extra_stride = 0;
 };
 
 constexpr u32 cutout_flag = 1;
 constexpr u32 two_sided_flag = 2;
 constexpr u32 blended_flag = 4;
+constexpr u32 soft_flag = 8;
+constexpr u32 hair_flag = 16;
 
 /// What rays can choose between: what hides everything behind it, and what does not.
 constexpr u8 solid_mask = 1;
@@ -198,6 +275,10 @@ struct GpuMaterial {
   Vec3 sheen;
   f32 sheen_roughness = 0;
   Vec3 scatter;
+  u32 bucket = 0;
+  u32 constants = 0;
+  f32 reach = 0;
+  Vec3 translucency;
 };
 
 struct GpuDecal {

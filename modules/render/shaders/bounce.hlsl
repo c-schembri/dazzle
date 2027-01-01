@@ -1,4 +1,6 @@
-#include "rays.hlsli"
+#include <dazzle/render/rays.hlsli>
+
+using namespace dazzle;
 
 struct Constants {
   uint source;

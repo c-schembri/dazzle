@@ -56,5 +56,122 @@ scene, for example from a physics step, while another draws this one.
   callback makes them, so they may come from any file.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 
-[gallery.cpp](examples/gallery/gallery.cpp) is a complete program. What is still missing is in
+- `MaterialDesc::translucency` lets light from behind through thin things such as leaves. `hair` has two highlights along
+  the strand. `Surface::soft` gives both soft edges without sorting: alpha says how many of the pixels show, others in
+  each picture, and antialiasing blends them.
+- `change()` sets other options while the program runs, such as the size of shadows, occlusion, reflections and rays.
+  Meshes and materials stay. `Scene::render_scale` may change with every picture anyway.
+
+## Surfaces of your own
+
+Write one function for how a surface looks, one for where its vertices are, or both. Dazzle does the lighting, shadows
+and haze, and runs them alike for depth, all shadows and the picture.
+
+```hlsl
+#define SURFACE_VERTEX sway
+#define SURFACE_PIXEL leaf
+#include <dazzle/render/surface.hlsli>
+
+struct World { float time; float wind; };
+
+void sway(dazzle::VertexPlace place, inout dazzle::SurfaceVertex vertex)
+{
+  World world = dazzle::scene_constants<World>(place.last);
+  vertex.position.x += sin(world.time + place.instance) * world.wind * place.position.y;
+}
+
+void leaf(dazzle::SurfacePoint at, inout dazzle::Surface surface)
+{
+  surface = dazzle::standard_surface(at);
+  surface.color *= at.values.rgb;
+}
+```
+
+```cmake
+dazzle_add_surface(game NAME Leaf SOURCE leaf.hlsl)
+```
+
+```cpp
+auto shader = renderer->create_surface_shader({.code = *SurfaceCode::load("Leaf"), .reach = 0.5f});
+auto material = renderer->create_material({.color_map = leaves, .shader = *shader});
+```
+
+- The vertex function runs twice, for this picture and with `place.last` for the one before. Pass that to
+  `scene_constants()`, and things that move leave no trail.
+- `reach` is how far it moves vertices at most, in metres, so that nothing is left out too early.
+- `Scene::constants` reach both functions through `scene_constants<T>()`, `MaterialDesc::constants` through
+  `material_constants<T>()`, `MeshDesc::extra` through `mesh_extra<T>()` and `Instance::values` as `values`. Textures and
+  buffers are numbers of `ResourceDescriptorHeap`. Name those that passes write in `Scene::uses`.
+- `surface.sunlight` is for shadows that you work out yourself.
+- `reload()` takes new functions while the program runs. If they fail, the old ones stay.
+- Rays see a simple stand-in: the mesh where it is without the function, with the colours and maps of its
+  `MaterialDesc`.
+- `MeshDesc::generated` needs no vertices at all. The function makes them from `place.vertex`, `place.instance` and
+  `place.values`, as for land and water. Give the mesh a ball that holds them. Rays do not see it.
+
+## Many things
+
+An `InstanceSet` stays on the GPU. Resting things cost the processor nothing, however many there are.
+
+```cpp
+ModelPart parts[] = {{near_mesh, leaves, 0, 30}, {far_mesh, leaves, 30, 400}};
+auto fern = renderer->create_model({.parts = parts});
+things.push_back({.transform = transform(place), .values = {1, 0.5f, 0, 0}, .model = fern->index});
+auto plants = renderer->create_instance_set({.instances = things});
+scene.sets = {&*plants, 1};
+```
+
+- The GPU looks at each thing for each view, picks parts by distance, and fades from one to the next.
+- `update()` changes single things by their number, and `resize()` shows fewer or more of them.
+- Let a compute shader place things by giving the set a `buffer` of `dazzle::SetInstance`, and a `count`.
+- Rays do not see sets.
+- One view has room for `RendererOptions::set_limit` parts. `RenderStats::lost` counts those that found none.
+
+## Your own passes, water and sky
+
+- `Scene::passes` run before solid surfaces, after them, or over the finished picture. Include
+  `<dazzle/render/lighting.hlsli>` there for `light_on()`, which has all lights and shadows, and `through_fog()`.
+- After solid surfaces a pass also gets copies of the light and the depth. With `Scene::refraction` blended surfaces have
+  them too, as `light_behind()` and `depth_behind()`. That is all that water needs to bend what is below it.
+- A function for the sky includes `<dazzle/render/sky.hlsli>`. `dazzle_add_sky()` compiles it, and `Sky::shader` shows it.
+  Every picture works out anew what light it sends and what mirrors show, always in the same time, so the sun may move
+  without a hitch. `Fog::sky` gives the haze its colour.
+
+## Several views
+
+```cpp
+auto portrait = renderer->create_view({.transparent = true});
+renderer->draw(*frame, face, small_picture, *portrait);
+renderer->draw(*frame, world, *picture);
+```
+
+Each view has its own size, history and statistics. A transparent one has alpha 0 where nothing is, and colours that are
+not multiplied by alpha. It shows no clouds. Upscalers and frame generators only work for the picture without a view.
+
+## What it costs
+
+[outdoors.cpp](examples/outdoors/outdoors.cpp) has land without a mesh, 500,000 plants in the wind, up to 90,000 tufts of
+grass that a compute shader places, a lake, a character with hair and its portrait. At 2560x1440 on an RX 9070 XT, in
+milliseconds of the GPU for both views together, walking along the shore without validation:
+
+| Pass | GPU |
+| --- | --- |
+| Find in sets, arrange, sort | 0.22 |
+| Sun shadows | 0.71 |
+| Depth, both times, with its pyramid | 0.57 |
+| Ambient occlusion | 1.05 |
+| Surfaces, with skin | 1.00 |
+| Copies for the water, and the water | 0.24 |
+| Sky and its light | 0.17 |
+| Antialiasing | 0.25 |
+| Bloom and tone mapping | 0.15 |
+| From the first pass to the last | 4.9 |
+
+Both `draw()` calls take between 1 and 2 ms of the processor, no matter whether 0 or 1,000,000 plants rest there.
+Looking at them takes the GPU 0.02 to 0.55 ms. `dazzle_outdoors_example --offscreen --frames 1200 --camera walk` prints
+the whole list, also with the time of the processor for each pass.
+
+Antialiasing keeps leaves, grass and hair steady. Very fine ones look softer while they move than at rest.
+
+[gallery.cpp](examples/gallery/gallery.cpp) is a smaller program. What is still missing is in
 [the status](../../docs/status.md).

@@ -1,50 +1,32 @@
-#include "scene.hlsli"
+#include "view.hlsli"
 
 struct Constants {
   uint count;
   uint arguments;
   uint counts;
   uint view;
-  // Of this view, and of the two-sided instances within it.
+  // Of this view, and a buffer with where each bucket of draws begins after that.
   uint first_argument;
-  uint first_two_sided;
+  uint buckets;
   uint meshlets;
   // Where this view keeps its jobs, or takes them from, and how many fit.
   uint jobs;
   uint first_job;
   uint job_limit;
   uint dispatches;
+  // How many draws each bucket has, for all buckets of one view after another.
+  uint draws;
+  uint bucket_count;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
 
-struct CullView {
-  float4 planes[6];
-  // Pixels that one metre covers at a distance of one metre, over the error in pixels that is fine.
-  float level_scale;
-  // 0 looks only at the planes. 1 leaves out what was hidden in the last picture, and notes it. 2 looks at what was
-  // noted again, now that this picture has some depth.
-  uint mode;
-  uint pyramid;
-  uint hidden;
-  // The camera that the pyramid belongs to.
-  float4x4 pyramid_view;
-  // Where this view looks from, or with w = 0 the way towards its light.
-  float4 eye;
-  float2 pyramid_projection;
-  float2 pyramid_size;
-  float pyramid_near;
-};
-
-ConstantBuffer<CullView> view : register(b2);
-
 // For each view.
 struct Counts {
-  uint draws[2];
   uint instances;
   uint triangles;
   uint jobs;
-  uint3 unused;
+  uint unused;
 };
 
 // A few triangles that follow each other in the indices.
@@ -65,67 +47,14 @@ struct Job {
   uint2 mask;
 };
 
-struct DrawArguments {
-  uint index_count;
-  uint instance_count;
-  uint first_index;
-  int vertex_offset;
-  uint first_instance;
-};
-
-// Whether a ball lies behind everything in the pyramid.
-bool behind(float3 center, float radius)
-{
-  float3 c = mul(view.pyramid_view, float4(center, 1)).xyz;
-  c.z = -c.z;
-  if (c.z - radius <= view.pyramid_near) {
-    return false;
-  }
-  // The exact bounds of a ball in perspective, by Michael Mara and Morgan McGuire.
-  float2 cz = c.xy * c.z;
-  float square = c.z * c.z - radius * radius;
-  float2 root = radius * sqrt(c.xy * c.xy + square);
-  float2 low = (cz - root) / square * view.pyramid_projection;
-  float2 high = (cz + root) / square * view.pyramid_projection;
-  float2 from = float2(low.x, -high.y) * 0.5 + 0.5;
-  float2 to = float2(high.x, -low.y) * 0.5 + 0.5;
-  // Antialiasing shifts each picture by up to half a pixel.
-  float2 margin = 1 / view.pyramid_size;
-  from = saturate(from - margin);
-  to = saturate(to + margin);
-  float2 size = (to - from) * view.pyramid_size;
-  float level = ceil(log2(max(max(size.x, size.y), 1)));
-  Texture2D<float> pyramid = ResourceDescriptorHeap[view.pyramid];
-  float farthest = pyramid.SampleLevel(nearest_clamp, from, level);
-  farthest = min(farthest, pyramid.SampleLevel(nearest_clamp, float2(to.x, from.y), level));
-  farthest = min(farthest, pyramid.SampleLevel(nearest_clamp, float2(from.x, to.y), level));
-  farthest = min(farthest, pyramid.SampleLevel(nearest_clamp, to, level));
-  return view.pyramid_near / (c.z - radius) < farthest;
-}
-
-float largest_scale(Instance instance)
-{
-  float3x3 columns = transpose((float3x3)instance.transform);
-  return sqrt(max(dot(columns[0], columns[0]), max(dot(columns[1], columns[1]), dot(columns[2], columns[2]))));
-}
-
-bool outside(float3 center, float radius)
-{
-  for (uint i = 0; i < 6; ++i) {
-    if (dot(view.planes[i], float4(center, 1)) < -radius) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void draw(uint id, uint flags, uint first_index, uint index_count)
+void draw(uint id, uint bucket, uint first_index, uint index_count)
 {
   RWStructuredBuffer<Counts> counts = ResourceDescriptorHeap[constants.counts];
   RWStructuredBuffer<DrawArguments> arguments = ResourceDescriptorHeap[constants.arguments];
-  uint bucket = flags & (cutout | two_sided) ? 1 : 0;
+  RWStructuredBuffer<uint> draws = ResourceDescriptorHeap[constants.draws];
+  StructuredBuffer<uint> buckets = ResourceDescriptorHeap[constants.buckets];
   uint place;
-  InterlockedAdd(counts[constants.view].draws[bucket], 1, place);
+  InterlockedAdd(draws[constants.view * constants.bucket_count + bucket], 1, place);
   InterlockedAdd(counts[constants.view].triangles, index_count / 3);
   DrawArguments arguments_now;
   arguments_now.index_count = index_count;
@@ -134,7 +63,7 @@ void draw(uint id, uint flags, uint first_index, uint index_count)
   arguments_now.vertex_offset = 0;
   // The instance that this draw reads from the numbers is the one it belongs to.
   arguments_now.first_instance = id;
-  arguments[constants.first_argument + (bucket ? constants.first_two_sided : 0) + place] = arguments_now;
+  arguments[constants.first_argument + buckets[bucket] + place] = arguments_now;
 }
 
 // Leave the meshlets of an instance to MeshletsCS. False if there is no room.
@@ -179,8 +108,8 @@ void CullCS(uint id : SV_DispatchThreadID)
   Instance instance = instances[id];
   Mesh mesh = meshes[instance.mesh];
   float3 center = mul(instance.transform, float4(instance.center, 1));
-  float scale = largest_scale(instance);
-  float radius = instance.radius * scale;
+  float scale = largest_scale(instance.transform);
+  float radius = instance.radius * scale + materials[instance.material].reach;
   if (view.mode == 2) {
     StructuredBuffer<uint> noted = ResourceDescriptorHeap[view.hidden];
     if (!noted[id]) {
@@ -219,7 +148,7 @@ void CullCS(uint id : SV_DispatchThreadID)
   if (still && mesh.meshlet_count[level] && divide(id, mesh.first_meshlet[level], mesh.meshlet_count[level])) {
     return;
   }
-  draw(id, materials[instance.material].flags, mesh.first_index[level], mesh.index_count[level]);
+  draw(id, materials[instance.material].bucket, mesh.first_index[level], mesh.index_count[level]);
 }
 
 // Whether all triangles of a meshlet show their backs to where this view looks from.
@@ -265,12 +194,13 @@ void MeshletsCS(uint index : SV_GroupIndex, uint group : SV_GroupID)
   Job job = jobs[constants.first_job + group];
   Instance instance = instances[job.instance];
   uint flags = materials[instance.material].flags;
+  float reach = materials[instance.material].reach;
   uint bit = 1u << (index & 31);
   if (job.mask[index >> 5] & bit) {
     Meshlet meshlet = meshlets[job.first + index];
     float3 center = mul(instance.transform, float4(meshlet.center, 1));
-    float radius = meshlet.radius * largest_scale(instance) * 1.001;
-    bool gone = outside(center, radius) || (!(flags & (cutout | two_sided)) && faces_away(meshlet, instance));
+    float radius = meshlet.radius * largest_scale(instance.transform) * 1.001 + reach;
+    bool gone = outside(center, radius) || (!(flags & (cutout | two_sided)) && !reach && faces_away(meshlet, instance));
     if (!gone && view.mode == 1 && view.pyramid != no_index) {
       if (behind(mul(instance.last_transform, float4(meshlet.center, 1)), radius)) {
         InterlockedOr(late[index >> 5], bit);
@@ -305,7 +235,7 @@ void MeshletsCS(uint index : SV_GroupIndex, uint group : SV_GroupID)
   for (uint i = 0; i < runs; ++i) {
     Meshlet last = meshlets[job.first + ends[i]];
     uint first_index = meshlets[job.first + starts[i]].first_index;
-    draw(job.instance, flags, first_index, last.first_index + last.index_count - first_index);
+    draw(job.instance, materials[instance.material].bucket, first_index, last.first_index + last.index_count - first_index);
     for (uint j = starts[i]; j <= ends[i]; ++j) {
       mask[j >> 5] &= ~(1u << (j & 31));
     }
