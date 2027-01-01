@@ -295,6 +295,35 @@ Result<u64> DeviceState::flush_uploads()
   return uploader.queue.last;
 }
 
+void DeviceState::discard(Texture texture)
+{
+  TextureObject object;
+  if (!textures.remove(texture, object)) {
+    return;
+  }
+  auto descriptors = std::move(object.storage);
+  descriptors.push_back(object.sampled);
+  for (auto &view : object.views) {
+    descriptors.push_back(view.index);
+  }
+  retire({.object = object.resource, .allocation = object.allocation, .descriptors = std::move(descriptors)});
+}
+
+void DeviceState::discard(Buffer buffer)
+{
+  BufferObject object;
+  if (!buffers.remove(buffer, object)) {
+    return;
+  }
+  std::vector<u32> descriptors;
+  for (auto index : {object.sampled, object.storage}) {
+    if (index != no_index) {
+      descriptors.push_back(index);
+    }
+  }
+  retire({.object = object.resource, .allocation = object.allocation, .descriptors = std::move(descriptors)});
+}
+
 } // namespace detail
 
 Result<Texture> Device::create_texture(const TextureDesc &wanted)
@@ -431,31 +460,12 @@ Result<Buffer> Device::create_buffer(const BufferDesc &wanted)
 
 void Device::destroy(Texture texture)
 {
-  detail::TextureObject object;
-  if (!state_->textures.remove(texture, object)) {
-    return;
-  }
-  auto descriptors = std::move(object.storage);
-  descriptors.push_back(object.sampled);
-  for (auto &view : object.views) {
-    descriptors.push_back(view.index);
-  }
-  state_->retire({.object = object.resource, .allocation = object.allocation, .descriptors = std::move(descriptors)});
+  state_->discard(texture);
 }
 
 void Device::destroy(Buffer buffer)
 {
-  detail::BufferObject object;
-  if (!state_->buffers.remove(buffer, object)) {
-    return;
-  }
-  std::vector<u32> descriptors;
-  for (auto index : {object.sampled, object.storage}) {
-    if (index != no_index) {
-      descriptors.push_back(index);
-    }
-  }
-  state_->retire({.object = object.resource, .allocation = object.allocation, .descriptors = std::move(descriptors)});
+  state_->discard(buffer);
 }
 
 Result<void> Device::upload(Buffer buffer, std::span<const std::byte> data, u64 offset)

@@ -30,6 +30,8 @@ constexpr u32 sampler_limit = 2048;
 constexpr u32 target_limit = 4096;
 constexpr u32 timing_limit = 1024;
 constexpr u32 constant_limit = 32;
+/// Shader tables start at a multiple of this, so that one record each keeps every table simple.
+constexpr u32 ray_record = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
 constexpr u64 upload_chunk = 16ull << 20;
 constexpr u64 upload_batch = 32ull << 20;
 
@@ -139,6 +141,30 @@ struct PipelineBuild {
 
 struct PipelineObject {
   std::shared_ptr<PipelineBuild> build;
+};
+
+struct RayMeshObject {
+  RayMeshDesc desc;
+  Buffer storage;
+  u64 build_scratch = 0;
+  u64 update_scratch = 0;
+  bool built = false;
+};
+
+struct RaySceneObject {
+  Buffer storage;
+  u32 limit = 0;
+  u64 scratch = 0;
+};
+
+struct RayPipelineObject {
+  ComPtr<ID3D12StateObject> state;
+  ComPtr<D3D12MA::Allocation> tables;
+  u32 generations = 0;
+  /// Of whole tables, each with records of ray_record bytes.
+  u64 address = 0;
+  u32 misses = 0;
+  u32 hits = 0;
 };
 
 struct CommandList {
@@ -274,6 +300,9 @@ struct DeviceState {
   Pool<TextureObject, TextureTag> textures;
   Pool<BufferObject, BufferTag> buffers;
   Pool<PipelineObject, PipelineTag> pipelines;
+  Pool<RayMeshObject, RayMeshTag> ray_meshes;
+  Pool<RaySceneObject, RaySceneTag> ray_scenes;
+  Pool<RayPipelineObject, RayPipelineTag> ray_pipelines;
   Uploader uploader;
 
   std::mutex pipeline_mutex;
@@ -335,6 +364,12 @@ struct DeviceState {
 
   Result<Texture> add_texture(TextureObject object);
   Result<UploadChunk> create_chunk(u64 size, D3D12_HEAP_TYPE type = D3D12_HEAP_TYPE_UPLOAD);
+
+  /// Memory for acceleration structures, or for what building them needs in between.
+  Result<Buffer> create_ray_buffer(u64 size, bool acceleration, std::string name);
+
+  void discard(Texture texture);
+  void discard(Buffer buffer);
 
   // Uploads.
   Result<void> start_upload();
@@ -404,6 +439,7 @@ struct PassState {
   bool ended = false;
   /// The bound pipeline works, so draws and dispatches may go ahead.
   bool ready = false;
+  RayPipelineObject *rays = nullptr;
   bool timed = false;
   u32 timing = 0;
   i64 started = 0;
@@ -457,6 +493,8 @@ struct FrameState {
   void need(TextureObject &texture, const TextureRange &range, D3D12_RESOURCE_STATES state);
   void need(BufferObject &buffer, D3D12_RESOURCE_STATES state);
   void need(const std::vector<Use> &uses, QueueKind queue);
+  /// Start over when a pass cannot be made after all.
+  void forget_uses();
   /// Work out the order and the barriers for everything that was needed, put the pass in a batch and start recording.
   PassState &place(std::string_view name, QueueKind queue, bool timed = true);
   void put_in_batch(PassState &pass, u64 wait);

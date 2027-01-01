@@ -285,6 +285,7 @@ void RenderPass::shading_rate_image(Texture image)
 bool ComputePass::bind(Pipeline pipeline)
 {
   (void)list_of(state_);
+  state_->rays = nullptr;
   return use_pipeline(*state_, pipeline, false) != nullptr;
 }
 

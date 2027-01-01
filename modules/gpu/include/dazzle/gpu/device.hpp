@@ -153,6 +153,19 @@ public:
   /// Write the pipeline cache now instead of when the Device is destroyed.
   Result<void> save_pipeline_cache();
 
+  /// Reserve memory for rays. Nothing can be hit before Frame::build().
+  Result<RayMesh> create_ray_mesh(const RayMeshDesc &desc);
+  Result<RayScene> create_ray_scene(u32 instance_limit, std::string name = {});
+  /// Compiles before it returns, so call it from a worker if that takes too long.
+  Result<RayPipeline> create_ray_pipeline(const RayPipelineDesc &desc);
+  void destroy(RayMesh mesh);
+  void destroy(RayScene scene);
+  void destroy(RayPipeline pipeline);
+  /// Index of a RaytracingAccelerationStructure in ResourceDescriptorHeap.
+  u32 sampled(RayScene scene) const;
+  /// Stands for the scene in the uses of a pass, together with Access::rays.
+  Buffer buffer(RayScene scene) const;
+
   /// Start a frame. Waits while the GPU is too far behind.
   Result<Frame> begin_frame();
   /// Hand a frame to the GPU and present what it acquired. Every pass must have ended.

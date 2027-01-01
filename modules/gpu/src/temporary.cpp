@@ -203,14 +203,7 @@ void DeviceState::trim_temporaries()
       needed[object.temporary.heap] = true;
       return false;
     }
-    TextureObject old;
-    textures.remove(cached.texture, old);
-    auto descriptors = std::move(old.storage);
-    descriptors.push_back(old.sampled);
-    for (auto &view : old.views) {
-      descriptors.push_back(view.index);
-    }
-    retire({.object = old.resource, .descriptors = std::move(descriptors)});
+    discard(cached.texture);
     return true;
   });
   for (std::size_t i = 0; i < heaps.size(); ++i) {

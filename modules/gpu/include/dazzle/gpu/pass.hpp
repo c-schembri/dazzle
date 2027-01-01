@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dazzle/gpu/rays.hpp>
 #include <dazzle/gpu/resource.hpp>
 #include <string_view>
 #include <type_traits>
@@ -208,6 +209,10 @@ public:
   void dispatch(u32 x, u32 y = 1, u32 z = 1);
   /// Run with DispatchArguments that the GPU wrote.
   void dispatch_indirect(Buffer arguments, u64 offset = 0);
+  /// Use a ray tracing pipeline for trace().
+  bool bind(RayPipeline pipeline);
+  /// Start one ray generation shader for each point of a grid. The number picks one of RayPipelineDesc::generation.
+  void trace(u32 x, u32 y = 1, u32 z = 1, u32 generation = 0);
   /// Finish writes to a buffer or texture before later dispatches of this same pass use it.
   void storage_barrier(Buffer buffer);
   void storage_barrier(Texture texture);

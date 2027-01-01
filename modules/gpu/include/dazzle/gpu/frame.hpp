@@ -46,6 +46,13 @@ public:
   /// level to make up for it.
   void generate_mips(Texture texture, bool keep_coverage = false);
 
+  /// Build meshes so that rays can hit them. Their buffers may have been written by earlier passes.
+  void build(std::span<const RayMesh> meshes, bool async = false);
+  /// Follow vertices that moved, for meshes that are updatable and were built before.
+  void update(std::span<const RayMesh> meshes, bool async = false);
+  /// Place built meshes in a scene, which replaces everything in it. Do this whenever something moved.
+  void build(RayScene scene, std::span<const RayInstance> instances, bool async = false);
+
   /// Memory for data that changes every frame, aligned for every use. Thread-safe.
   FrameMemory allocate(std::size_t size, std::size_t alignment = 256);
 
@@ -84,6 +91,7 @@ private:
   {
   }
 
+  void build_meshes(std::span<const RayMesh> meshes, bool update, bool async);
   Result<void> finish();
   u32 structured_bytes(std::span<const std::byte> bytes, u32 stride);
 

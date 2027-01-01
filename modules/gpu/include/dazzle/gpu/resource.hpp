@@ -151,6 +151,8 @@ enum class Access : u8 {
   depth_read,
   /// Coarse shading rates of a render pass.
   shading_rate,
+  /// Hit by rays. For Device::buffer() of a RayScene.
+  rays,
 };
 
 /// One thing that a pass reads or writes. Dazzle turns these into the synchronization that the GPU needs, so leaving

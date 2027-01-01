@@ -12,7 +12,8 @@ constexpr u64 frame_chunk = 4ull << 20;
 
 // States that the compute queue knows. It cannot even leave any other.
 constexpr u32 compute_states = D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-  D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+  D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+  D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
 
 D3D12_RESOURCE_STATES native_access(Access access, QueueKind queue)
 {
@@ -36,6 +37,8 @@ D3D12_RESOURCE_STATES native_access(Access access, QueueKind queue)
     return D3D12_RESOURCE_STATE_DEPTH_READ;
   case Access::shading_rate:
     return D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
+  case Access::rays:
+    return D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
   }
   return D3D12_RESOURCE_STATE_COMMON;
 }
@@ -233,6 +236,19 @@ void FrameState::need(const std::vector<Use> &uses, QueueKind queue)
       need(device.buffer(use.buffer), state);
     }
   }
+}
+
+void FrameState::forget_uses()
+{
+  for (auto *texture : used_textures) {
+    std::ranges::fill(texture->needed, no_state);
+  }
+  for (auto *buffer : used_buffers) {
+    buffer->needed = no_state;
+  }
+  used_textures.clear();
+  used_buffers.clear();
+  ++device.pass;
 }
 
 void FrameState::put_in_batch(PassState &pass, u64 wait)
