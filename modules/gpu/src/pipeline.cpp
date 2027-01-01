@@ -49,6 +49,10 @@ D3D12_RENDER_TARGET_BLEND_DESC blend_desc(const ColorOutput &output)
     desc.DestBlendAlpha = D3D12_BLEND_ZERO;
     break;
   }
+  if (output.lowers_alpha) {
+    desc.SrcBlendAlpha = D3D12_BLEND_ZERO;
+    desc.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+  }
   return desc;
 }
 
@@ -159,6 +163,7 @@ std::wstring cache_name(const PipelineBuild &build)
     hash.value(color.format);
     hash.value(color.blend);
     hash.value(color.write_mask);
+    hash.value(color.lowers_alpha);
   }
   for (auto *face : {&desc.stencil_front, &desc.stencil_back}) {
     hash.value(face->compare);

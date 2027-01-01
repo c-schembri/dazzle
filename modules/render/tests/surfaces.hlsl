@@ -17,6 +17,7 @@ struct Paint {
   float sunlight;
   float hole;
   float through;
+  float specular;
 };
 
 void place_vertex(dazzle::VertexPlace place, inout dazzle::SurfaceVertex vertex)
@@ -55,6 +56,7 @@ void paint(dazzle::SurfacePoint at, inout dazzle::Surface surface)
   surface.color = float3(0, 0.8, 0);
 #endif
   surface.sunlight = paint.sunlight;
+  surface.specular = paint.specular;
   surface.translucency = surface.color * paint.through;
   // A round hole in the middle of every side.
   surface.opacity = length(at.uv - 0.5) < paint.hole ? 0 : 1;

@@ -61,7 +61,7 @@ struct FrameData {
   uint morphs;
   uint joints;
   uint morph_weights;
-  // A ColorSpace: 0 for SDR, 1 for HDR10 and 2 for linear HDR.
+  // A ColorSpace: 0 for SDR, 1 for HDR10 and 2 for linear HDR. 3 leaves light as it is.
   uint hdr;
   float paper_nits;
   float maximum_nits;

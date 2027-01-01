@@ -12,6 +12,8 @@ struct Constants {
   uint flag;
   float2 size;
   float amount;
+  uint past_moves;
+  uint next_moves;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
@@ -222,7 +224,10 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
     samples = 25;
     tolerance = 1.75;
   }
-  uv -= motions.Load(int3(nearest_place, 0));
+  float2 motion = motions.Load(int3(nearest_place, 0));
+  RWTexture2D<float2> next_moves = ResourceDescriptorHeap[constants.next_moves];
+  next_moves[id.xy] = motion;
+  uv -= motion;
   if (!constants.flag || any(uv < 0) || any(uv > 1)) {
     target[id.xy] = source.Load(int3(place, 0));
     return;
@@ -236,10 +241,20 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   float3 units = abs(apart / max(spread, 1e-5));
   float far = max(units.x, max(units.y, units.z));
   past = from_ycocg(far > 1 ? mean + apart / far : past);
+  // Where something else went by in the last picture, the past knows nothing of what is here now. Few pixels of a
+  // swaying meadow move together, so small differences do not count.
+  Texture2D<float2> past_moves = ResourceDescriptorHeap[constants.past_moves];
+  float2 differs = (past_moves.SampleLevel(nearest_clamp, uv, 0) - motion) * constants.size;
+  float fresh = saturate(0.2 * length(differs) - 0.6);
+  // And small quick things show only briefly. Soft surfaces have an alpha of a half.
+  if (!frame.transparent) {
+    fresh = max(fresh, saturate(1 - 2 * min(covered.x, history.SampleLevel(linear_clamp, uv, 0).a)));
+  }
   // Samples far from this pixel say little about it.
-  float3 color = lerp(past, now, 0.1 * best);
+  float strength = lerp(0.1, 0.9, fresh) * best;
+  float3 color = lerp(past, now, strength);
   float past_covers = clamp(history.SampleLevel(linear_clamp, uv, 0).a, covered.x, covered.y);
-  covers = lerp(past_covers, covers / max(weights, 1e-5), 0.1 * best);
+  covers = lerp(past_covers, covers / max(weights, 1e-5), strength);
   target[id.xy] = float4(color / max(1 - luminance(color), 1e-4), covers);
 }
 

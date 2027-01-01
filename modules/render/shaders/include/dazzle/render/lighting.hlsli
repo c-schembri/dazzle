@@ -47,8 +47,14 @@ struct Surface {
   float3 normal;
   float roughness;
   float metalness;
+  // How much it mirrors where it is not metal, compared to common materials. Less for what is full of small gaps, as
+  // leaves are.
+  float specular;
   // The part of the light from the sky that gets here.
   float occlusion;
+  // How much the corners and creases that RendererOptions::ambient_occlusion finds darken it. Less for grass, whose
+  // blades let light in from all sides.
+  float creases;
   float3 emission;
   // Colour of light that falls on the other side and comes through, as in leaves. Black for none.
   float3 translucency;
@@ -70,6 +76,8 @@ struct Shading {
   float3 normal;
   float3 view;
   float3 specular;
+  // What it mirrors at a flat angle.
+  float edge;
   float alpha;
   float n_v;
   // A clear layer on top, which follows the surface without its normal map.
@@ -145,7 +153,7 @@ Reflected reflect_light(Shading s, float3 light)
     output.gloss += s.sheen * (fibres(n_h, n_l, s.n_v, s.sheen_alpha) * n_l * below);
     below *= s.below_sheen;
   }
-  float3 fresnel = s.specular + (1 - s.specular) * pow(1 - l_h, 5);
+  float3 fresnel = s.specular + (s.edge - s.specular) * pow(1 - l_h, 5);
   output.diffuse = (1 - fresnel) * (n_l / pi * below);
   output.gloss += fresnel * (mirrors(n_h, n_l, s.n_v, s.alpha) * n_l * below);
   return output;
@@ -384,7 +392,9 @@ Surface plain_surface(SurfacePoint at)
   surface.normal = at.normal;
   surface.roughness = material.roughness;
   surface.metalness = material.metalness;
+  surface.specular = 1;
   surface.occlusion = 1;
+  surface.creases = 1;
   surface.emission = material.emission;
   surface.sunlight = 1;
   surface.coat = material.coat;
@@ -539,7 +549,8 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
   Shading s;
   s.normal = normal;
   s.view = at.view;
-  s.specular = lerp(0.04, surface.color, metalness);
+  s.specular = lerp(0.04 * surface.specular, surface.color, metalness);
+  s.edge = lerp(surface.specular, 1, metalness);
   s.alpha = roughness * roughness;
   s.n_v = max(abs(dot(normal, s.view)), 1e-4);
   float coat_roughness = clamp(surface.coat_roughness, 0.045, 1);
@@ -633,7 +644,7 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
   float3 mirrored = mirrored_light(
     at.world, normal, flat, reflect(-s.view, normal), roughness, open, around, at.pixel, at.depth);
   float2 part = mirrored_part(roughness, s.n_v);
-  light += (s.specular * part.x + part.y) * mirrored * below;
+  light += (s.specular * part.x + s.edge * part.y) * mirrored * below;
   light += s.sheen * around * (sheen_part * (1 - coat_part));
   inside += around * below;
   if (s.coat > 0) {

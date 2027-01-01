@@ -166,6 +166,51 @@ TEST_CASE("the program draws before surfaces, after them and over the picture")
   }
 }
 
+TEST_CASE("antialiasing keeps small things that show briefly if their pass asks for it")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  Studio studio(options);
+  Instance box{studio.cube, studio.white, transform({}, {}, {3, 3, 3})};
+  auto scene = from_above({&box, 1});
+  for (bool brief : {false, true}) {
+    CAPTURE(brief);
+    scene.passes = {};
+    for (u32 i = 0; i < 16; ++i) {
+      studio.draw(scene);
+    }
+    GraphicsPipelineDesc desc{
+      .vertex = TestDevice::shader("RectVS"),
+      .pixel = TestDevice::shader("RectPS"),
+      .colors = {{.format = Format::rgba16_float, .blend = Blend::premultiplied, .lowers_alpha = brief},
+        {.format = Format::rg16_float, .write_mask = 0}},
+      .depth = Format::d32_float,
+      .depth_write = false,
+      .cull = Cull::none,
+    };
+    auto pipeline = studio.device->create_pipeline(desc);
+    REQUIRE(pipeline);
+    Painter spark{pipeline.value_or(Pipeline{})};
+    // One pixel wide.
+    spark.constants = {{-0.5f, -1, -0.5f + 2.0f / side, 1}, {0, 0, 0.5f, 1}, 0.05f / 10};
+    ScenePass pass{Stage::after_surfaces, &Painter::record, &spark};
+    scene.passes = {&pass, 1};
+    auto brightest = [&] {
+      auto picture = studio.draw(scene);
+      u32 out = 0;
+      for (i32 x = -2; x <= 2; ++x) {
+        out = std::max<u32>(out, picture.at(0.25f + static_cast<f32>(x) / side, 0.5f, 2));
+      }
+      return out;
+    };
+    CHECK((brightest() > 130) == brief);
+    // Nothing of it stays.
+    scene.passes = {};
+    brightest();
+    CHECK(brightest() < 30);
+  }
+}
+
 TEST_CASE("blended surfaces see what is behind them")
 {
   Studio studio;

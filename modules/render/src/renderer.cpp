@@ -239,6 +239,8 @@ struct EffectConstants {
   u32 flag = 0;
   Vec2 size;
   f32 amount = 0;
+  u32 past_moves = no_index;
+  u32 next_moves = no_index;
 };
 
 /// What the entries of clouds.hlsl read.
@@ -357,6 +359,8 @@ struct ViewState {
 
   /// The last picture before tone mapping, and room for the next.
   std::array<Texture, 2> history;
+  /// How far each of its pixels had moved.
+  std::array<Texture, 2> moves;
   /// What clouds looked like in this picture and the last.
   std::array<Texture, 2> clouds;
   /// Where each look at them ended, and how far away they were.
@@ -706,7 +710,7 @@ ViewState &Renderer::Impl::state_of(View view)
 void Renderer::Impl::forget(const ViewState &state)
 {
   for (auto *pair :
-    {&state.history, &state.clouds, &state.cloud_guides, &state.bounced, &state.guides, &state.recent}) {
+    {&state.history, &state.moves, &state.clouds, &state.cloud_guides, &state.bounced, &state.guides, &state.recent}) {
     device.destroy((*pair)[0]);
     device.destroy((*pair)[1]);
   }
@@ -1259,6 +1263,21 @@ Result<void> Renderer::Impl::remember_size(ViewState &state, u32 next_width, u32
       .height = next_height,
       .storage = true,
       .name = "History",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    texture = *made;
+  }
+  for (auto &texture : state.moves) {
+    device.destroy(texture);
+    texture = {};
+    auto made = device.create_texture({
+      .format = motion_format,
+      .width = next_width,
+      .height = next_height,
+      .storage = true,
+      .name = "Past motion",
     });
     if (!made) {
       return fail(made.error());
@@ -2580,6 +2599,20 @@ void Renderer::destroy(Mesh mesh)
   }
 }
 
+Result<void> Renderer::reclaim()
+{
+  if (auto waited = impl_->device.wait_idle(); !waited) {
+    return waited;
+  }
+  std::scoped_lock lock(impl_->mutex);
+  for (auto &old : impl_->old_meshes) {
+    impl_->device.destroy(old.mesh.rays);
+    impl_->give_back(old.mesh);
+  }
+  impl_->old_meshes.clear();
+  return {};
+}
+
 Result<Material> Renderer::create_material(const MaterialDesc &desc)
 {
   auto handle = impl_->materials.add(impl_->make_material(desc));
@@ -3329,7 +3362,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     .morphs = device.sampled(impl.morphs),
     .joints = listed(joints),
     .morph_weights = listed(morph_weights),
-    .hdr = static_cast<u32>(impl.options.color_space),
+    .hdr = impl.options.tone_mapping ? static_cast<u32>(impl.options.color_space) : 3,
     .paper_nits = impl.options.paper_nits,
     .maximum_nits = std::max(impl.options.maximum_nits, impl.options.paper_nits),
     .decals = listed(decals),
@@ -3983,8 +4016,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
           .reset = !continues,
         });
     } else {
+      auto past_moves = state.moves[state.step % 2];
+      auto next_moves = state.moves[(state.step + 1) % 2];
+      uses.emplace_back(next_moves, Access::storage);
       if (continues) {
         uses.emplace_back(past, Access::sampled);
+        uses.emplace_back(past_moves, Access::sampled);
       }
       impl.effect(
         frame,
@@ -3999,6 +4036,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
           .history = device.sampled(past),
           .flag = continues,
           .size = output_size,
+          .past_moves = device.sampled(past_moves),
+          .next_moves = device.storage(next_moves),
         },
         frame_data);
     }

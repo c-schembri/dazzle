@@ -25,6 +25,8 @@ ImGuiLayer::Impl::~Impl()
   io.BackendPlatformName = nullptr;
   io.BackendFlags = ImGuiBackendFlags_None;
   ImGui::GetPlatformIO().ClearPlatformHandlers();
+  auto &viewport = *ImGui::GetMainViewport();
+  viewport.PlatformHandle = viewport.PlatformHandleRaw = nullptr;
   ImGui::DestroyContext(context);
   device.destroy(pipeline);
 }

@@ -86,6 +86,9 @@ float4 ToneMapPS(Corner input) : SV_Target
     StructuredBuffer<float> measured = ResourceDescriptorHeap[frame.auto_exposure];
     exposure *= measured[0];
   }
+  if (frame.hdr == 3) {
+    return float4(light * exposure, covers);
+  }
   if (frame.hdr) {
     float3 bright = compress(light * exposure, frame.maximum_nits / frame.paper_nits) * frame.paper_nits;
     if (frame.hdr == 2) {

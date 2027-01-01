@@ -342,6 +342,12 @@ TEST_CASE("meshes give their room back, and bad ones are refused")
       CHECK(renderer->draw(frame, {}, target));
     });
   }
+  auto again = renderer->create_mesh(desc);
+  CHECK(again);
+  // Or at once, for whoever can wait.
+  renderer->destroy(again.value_or(Mesh{}));
+  CHECK(renderer->create_mesh(desc).error() == Errc::out_of_memory);
+  CHECK(renderer->reclaim());
   CHECK(renderer->create_mesh(desc));
 }
 
@@ -455,6 +461,17 @@ TEST_CASE("automatic exposure finds a middle grey at any brightness")
   dark.seconds = 5;
   studio.draw(dark);
   CHECK(studio.draw(dark).at(0.5f, 0.5f, 0) > 90);
+}
+
+TEST_CASE("light stays as it is without tone mapping")
+{
+  auto options = Studio::plain;
+  options.tone_mapping = false;
+  Studio studio(options);
+  Vec3 color{0.25f, 0.25f, 0.25f};
+  Scene scene{.sun = {.intensity = 0}, .sky = {color, color, color}, .exposure = 2};
+  // 0.5 in sRGB is 188.
+  CHECK(std::abs(studio.draw(scene).at(0.5f, 0.5f, 0) - 188) <= 1);
 }
 
 TEST_CASE("what stands behind a wall is not drawn, and is there at once when the wall goes")

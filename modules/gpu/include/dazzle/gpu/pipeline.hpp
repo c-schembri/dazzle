@@ -91,6 +91,8 @@ struct ColorOutput {
   Blend blend = Blend::none;
   /// Channels to write, one bit each for red, green, blue and alpha.
   u8 write_mask = 15;
+  /// While blending, lower the alpha that is there by how much is drawn over it, instead of raising it.
+  bool lowers_alpha = false;
 };
 
 /// Everything fixed about a draw. Use vertex, or mesh with an optional amplification shader.

@@ -416,7 +416,7 @@ dazzle::Pixel SurfacePS(dazzle::Corner input, bool front : SV_IsFrontFace)
   float open = surface.occlusion;
   if (frame.occlusion != no_index) {
     Texture2D<float> occlusion = ResourceDescriptorHeap[frame.occlusion];
-    open = min(open, occlusion.Load(int3(input.position.xy, 0)));
+    open = min(open, lerp(1, occlusion.Load(int3(input.position.xy, 0)), surface.creases));
   }
   Lit lit = light_on(surface, at, open);
 

@@ -335,6 +335,10 @@ struct StageInput {
   /// Linear light in rgba16_float, motion in rg16_float and depth in d32_float, all of the same size. Motion says how
   /// far each place moved since the last picture, as a part of the width and height, to the right and down. Draw into
   /// all three with Load::load. Empty after tone mapping.
+  ///
+  /// Antialiasing averages many pictures, in which sparks and other small quick things would all but vanish. Draw them
+  /// with ColorOutput::lowers_alpha to keep them as they are. Alpha has no other use here unless the picture is
+  /// transparent.
   Texture light;
   Texture motion;
   Texture depth;

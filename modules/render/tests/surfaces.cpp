@@ -19,6 +19,7 @@ struct Paint {
   f32 sunlight = 1;
   f32 hole = 0;
   f32 through = 0;
+  f32 specular = 1;
 };
 
 template <class T>
@@ -282,6 +283,31 @@ TEST_CASE("thin surfaces let light through")
   };
   CHECK(draw(0).at(0.5f, 0.5f, 1) < 10);
   CHECK(draw(1).at(0.5f, 0.5f, 1) > 80);
+}
+
+TEST_CASE("a surface mirrors as much as its shader says")
+{
+  Studio studio;
+  auto own = shader(studio, "Test");
+  World world;
+  auto draw = [&](f32 specular) {
+    Paint paint{.color = black, .specular = specular};
+    auto material = studio.material({.roughness = 0.5f, .shader = own, .constants = bytes_of(paint)});
+    auto shape = box();
+    auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices});
+    Instance instance{mesh, material, transform({0, -1, 0}, {}, {50, 1, 50})};
+    // Along the floor, where everything mirrors the most.
+    Scene scene{
+      .camera = {.position = {0, 1, 8}, .rotation = look_at({0, 1, 8}, {}), .field_of_view = 0.5f},
+      .instances = {&instance, 1},
+      .sun = {.intensity = 0},
+      .sky = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}},
+      .constants = bytes_of(world),
+    };
+    return studio.draw(scene).at(0.5f, 0.5f, 1);
+  };
+  CHECK(draw(1) > 60);
+  CHECK(draw(0) < 6);
 }
 
 TEST_CASE("surface shaders can be replaced, and bad ones change nothing")

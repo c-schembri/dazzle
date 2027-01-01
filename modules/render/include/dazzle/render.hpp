@@ -183,6 +183,9 @@ struct RendererOptions {
   f32 bloom = 0.04f;
   /// Adapt to how bright the scene is, like an eye.
   bool automatic_exposure = false;
+  /// Turn light into colours that a display can show. Without this draw() leaves linear light, multiplied by the
+  /// exposure, for a program that has its own way. Use a target with floats then, as Format::rgba16_float.
+  bool tone_mapping = true;
 };
 
 /// What the newest finished frame drew.
@@ -244,6 +247,9 @@ public:
   void destroy(Model model);
   void destroy(InstanceSet set);
   void destroy(Mesh mesh);
+  /// The room of a destroyed mesh is free again a few pictures later. This waits for the GPU and frees it at once, to
+  /// replace so many meshes that the old and the new ones do not fit together. Call it between frames.
+  Result<void> reclaim();
   void destroy(Material material);
   void destroy(Environment environment);
 
