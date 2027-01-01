@@ -666,3 +666,23 @@ TEST_CASE("equal samplers share one place")
   CHECK(first != second);
   CHECK(device->sampler({.filter = Filter::anisotropic}) == first);
 }
+
+TEST_CASE("pictures survive a trip through a file")
+{
+  auto path = (std::filesystem::temp_directory_path() / ("dazzle-test-" + std::to_string(time_ns()) + ".png")).string();
+  std::vector<u32> pixels{rgba(1, 2, 3), rgba(255, 0, 0), rgba(0, 255, 0), rgba(0, 0, 255), 0xff000000, rgba(9, 8, 7)};
+  auto bytes = std::as_bytes(std::span(pixels));
+  CHECK(save_png(path, bytes, 3, 2));
+  auto image = load_image(path);
+  std::filesystem::remove(path);
+  REQUIRE(image);
+  if (!image) {
+    return;
+  }
+  CHECK(image->width == 3);
+  CHECK(image->height == 2);
+  CHECK(std::ranges::equal(image->pixels, bytes));
+  CHECK_FALSE(load_image(path));
+  CHECK_FALSE(load_image(bytes));
+  CHECK_FALSE(save_png(path, bytes, 30, 20));
+}

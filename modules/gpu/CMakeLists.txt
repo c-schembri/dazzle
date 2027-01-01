@@ -10,11 +10,11 @@ target_compile_options(dazzle_memory_allocator PRIVATE /W0 /EHs-c-)
 target_compile_definitions(dazzle_memory_allocator PRIVATE _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX)
 
 add_library(dazzle_gpu STATIC
-  src/copy.cpp src/device.cpp src/format.cpp src/frame.cpp src/mips.cpp src/pass.cpp src/pipeline.cpp src/resource.cpp
+  src/copy.cpp src/device.cpp src/format.cpp src/frame.cpp src/image.cpp src/mips.cpp src/pass.cpp src/pipeline.cpp src/resource.cpp
   src/swapchain.cpp src/temporary.cpp $<TARGET_OBJECTS:dazzle_memory_allocator>)
 dazzle_module(gpu)
 target_include_directories(dazzle_gpu PRIVATE "${DAZZLE_agility_DIR}/include" "${DAZZLE_memory_DIR}/include")
-target_link_libraries(dazzle_gpu PUBLIC dazzle::core PRIVATE d3d12 dxgi dxguid user32)
+target_link_libraries(dazzle_gpu PUBLIC dazzle::core PRIVATE d3d12 dxgi dxguid ole32 user32 windowscodecs)
 dazzle_add_shaders(dazzle_gpu SOURCE shaders/mips.hlsl ENTRIES MipFlatCS MipVolumeCS EMBED)
 if(DAZZLE_BUILD_TESTS)
   dazzle_add_test(dazzle_gpu_tests tests/gpu.cpp tests/lost.cpp)

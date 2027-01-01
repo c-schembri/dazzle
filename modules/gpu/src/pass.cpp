@@ -136,7 +136,7 @@ void RenderPass::viewport(const Viewport &viewport)
 {
   if (auto *list = list_of(state_)) {
     D3D12_VIEWPORT
-      native{viewport.x, viewport.y, viewport.width, viewport.height, viewport.near_depth, viewport.far_depth};
+    native{viewport.x, viewport.y, viewport.width, viewport.height, viewport.near_depth, viewport.far_depth};
     list->RSSetViewports(1, &native);
   }
 }
@@ -345,7 +345,7 @@ void CopyPass::copy(Texture source, const TextureRegion &from, Texture destinati
   D3D12_TEXTURE_COPY_LOCATION output{destination_object.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
   output.SubresourceIndex = to.mip + to.layer * destination_object.desc.mips;
   D3D12_BOX
-    box{region.x, region.y, region.z, region.x + region.width, region.y + region.height, region.z + region.depth};
+  box{region.x, region.y, region.z, region.x + region.width, region.y + region.height, region.z + region.depth};
   // Depth and multisampled textures only copy whole levels, which is what no box means.
   bool whole = !(from.x | from.y | from.z | from.width | from.height | from.depth);
   list->CopyTextureRegion(&output, to.x, to.y, to.z, &input, whole ? nullptr : &box);

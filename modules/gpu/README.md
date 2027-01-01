@@ -1,0 +1,68 @@
+# Frames, passes and resources
+
+## Passes say what they use
+
+```cpp
+{
+  auto pass = frame.compute({
+    .name = "Light",
+    .uses = {{depth, Access::sampled}, {light, Access::storage}},
+    .async = true,
+  });
+  pass.bind(light_pipeline);
+  pass.constants(Constants{device.sampled(depth), device.storage(light)});
+  pass.dispatch(width / 8, height / 8);
+}
+```
+
+The `uses` are all that Dazzle needs to synchronize passes, on one queue or two. Render targets name themselves.
+Textures and buffers that were only filled by `Device::upload()`, and that no pass ever writes, need no mention.
+
+A pass ends when it goes out of scope, which must happen before `Device::submit()`.
+
+## Shaders find everything by index
+
+```hlsl
+#include <dazzle/bindings.hlsli>
+
+struct Constants {
+  uint depth;
+  uint light;
+};
+
+ConstantBuffer<Constants> constants : register(b0);
+
+Texture2D<float> depth = ResourceDescriptorHeap[constants.depth];
+float value = depth.SampleLevel(linear_clamp, place, 0);
+```
+
+`Device::sampled()` and `Device::storage()` give the indices. `b0` holds up to 128 bytes of `constants()`, and `b1` and
+`b2` hold `uniforms()`. Use `NonUniformResourceIndex` when neighbouring pixels may use different indices.
+
+`dazzle_add_shaders()` compiles them with the program. The end of each name tells the stage: `VS`, `PS`, `CS`, `MS`, `AS`.
+
+## Recording on many threads
+
+```cpp
+auto pieces = frame.render_parallel(description, 8);
+dazzle::parallel_for(workers, 8, [&](u32 i) {
+  auto pass = std::move(pieces[i]);
+  draw_part(pass, i);
+});
+```
+
+## Memory
+
+- `Frame::allocate()`, `uniforms()` and `structured()` are for data that changes every frame.
+- `Frame::temporary()` is for targets that only one frame needs. They take turns in the same memory.
+- `Device::upload()` fills new textures and buffers in the background. Frames wait for it on the GPU only.
+- `Device::destroy()` is always safe. The object stays until the GPU has finished with it.
+
+## Finding mistakes
+
+- `DeviceOptions::validation` checks every call and logs mistakes.
+- Names of passes and resources show up in PIX and RenderDoc.
+- After a lost device the log says which pass was running.
+- `Device::timings()` has the GPU and CPU time of every pass.
+
+Depth is reversed by default: 1 is near and 0 is far, which keeps the most precision.

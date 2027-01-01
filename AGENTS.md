@@ -1,0 +1,44 @@
+# Dazzle Development Rules
+
+Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, and what differs:
+
+## Goals
+
+- Simple APIs come first. Correctness is not negotiable. Base performance decisions on measurements.
+- Stay generic. No type, name or assumption of a particular game.
+- Windows and Direct3D 12 only, with Shader Model 6.6 and resource binding tier 3. Everything newer is optional, sits
+  behind a field of `Capabilities`, and fails with `Errc::unsupported_feature` where it is missing.
+- Use proven libraries for shader compiling, memory allocation, upscaling and storage.
+
+## Errors
+
+- Exceptions are off in our targets through the private `dazzle_no_exceptions`. Never export those flags.
+- Functions that can fail return `Result<T>`. Misuse that only a bug can cause uses `require(condition, reason)`.
+- A lost device must never crash. Passes record nothing and `submit()` reports it.
+
+## Threads
+
+- Write down for every public function which threads may call it.
+- The window's thread only handles messages. Never make it wait for anything else.
+- Dazzle starts no threads besides the window's. Background work runs on the `Workers` of the program.
+- Passes may be recorded in any order on any thread, and run in the order they were made. Never reorder them.
+
+## Modules
+
+- `core <- window`, `core <- gpu`. The window and GPU modules do not know each other.
+- Each module lives in `modules/<name>/` with its headers, sources, tests and examples.
+- Public headers contain no Windows or Direct3D types, and never include `<chrono>`, `<format>`, `<filesystem>`,
+  `<functional>`, `<algorithm>` or stream headers. Native objects are available as `void *`.
+
+## Tests
+
+- GPU tests run with validation on real hardware and again on WARP. Any message of the debug layer fails them.
+- Run CTest in Debug and Release. Tests use hidden windows and never take the keyboard.
+- A failed `REQUIRE` does not stop a test, because exceptions are off. Return before using a failed Result.
+- Say honestly which hardware something was tested on.
+
+## Style
+
+- Use the checked-in `.clang-format`. Always use braces. Blank lines between definitions.
+- `///` comments on public types and functions say what they do, then threads, failure and ownership.
+- Short, plain docs for people. Update the existing guide instead of adding another.
