@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.25)
+project(dazzle VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Dazzle supports 64-bit Windows and Direct3D 12 only.")
+endif()
+
+string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+set(CMAKE_VS_GLOBALS "VcpkgEnabled=false;VcpkgApplocalDeps=false")
+
+set(DAZZLE_MODULES "core;window;gpu" CACHE STRING "Components to build (dependencies are included automatically)")
+option(DAZZLE_BUILD_TESTS "Build correctness tests" ${PROJECT_IS_TOP_LEVEL})
+option(DAZZLE_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+
+include(development/build/DazzlePackages.cmake)
+include(development/build/DazzleModule.cmake)
+include(development/build/DazzleShaders.cmake)
+
+set(DAZZLE_ENABLED_MODULES core)
+foreach(module IN LISTS DAZZLE_MODULES)
+  if(NOT module MATCHES "^(core|window|gpu)$")
+    message(FATAL_ERROR "Unknown Dazzle component: ${module}")
+  endif()
+  list(APPEND DAZZLE_ENABLED_MODULES "${module}")
+endforeach()
+list(REMOVE_DUPLICATES DAZZLE_ENABLED_MODULES)
+
+if(DAZZLE_BUILD_TESTS)
+  enable_testing()
+  include(FetchContent)
+  set(DOCTEST_NO_INSTALL ON CACHE BOOL "" FORCE)
+  FetchContent_Declare(doctest GIT_REPOSITORY https://github.com/doctest/doctest.git
+    GIT_TAG 1da23a3e8119ec5cce4f9388e91b065e20bf06f5)
+  FetchContent_MakeAvailable(doctest)
+endif()
+
+# Keep dependency order explicit; each module owns its sources, headers and tests.
+foreach(module IN ITEMS core window gpu)
+  if(module IN_LIST DAZZLE_ENABLED_MODULES)
+    add_subdirectory(modules/${module})
+  endif()
+endforeach()
+
+if(DAZZLE_BUILD_EXAMPLES)
+  foreach(module IN LISTS DAZZLE_ENABLED_MODULES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/modules/${module}/examples/CMakeLists.txt")
+      add_subdirectory(modules/${module}/examples)
+    endif()
+  endforeach()
+endif()

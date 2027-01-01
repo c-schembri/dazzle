@@ -1,0 +1,23 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows",
+      "displayName": "Windows x64 (Visual Studio 2022)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows",
+      "cacheVariables": {"DAZZLE_BUILD_TESTS": "ON", "DAZZLE_BUILD_EXAMPLES": "ON"}
+    }
+  ],
+  "buildPresets": [
+    {"name": "debug", "configurePreset": "windows", "configuration": "Debug", "jobs": 12},
+    {"name": "release", "configurePreset": "windows", "configuration": "Release", "jobs": 12}
+  ],
+  "testPresets": [
+    {"name": "debug", "configurePreset": "windows", "configuration": "Debug",
+      "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error", "jobs": 6}},
+    {"name": "release", "configurePreset": "windows", "configuration": "Release",
+      "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error", "jobs": 6}}
+  ]
+}

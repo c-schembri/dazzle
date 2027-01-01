@@ -1,0 +1,51 @@
+function(dazzle_no_exceptions target)
+  target_compile_options(${target} PRIVATE /W4 /permissive- /EHs-c- /utf-8 /MP)
+  target_compile_definitions(${target} PRIVATE _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+    _CRT_SECURE_NO_WARNINGS)
+endfunction()
+
+function(dazzle_module name)
+  set(target dazzle_${name})
+  add_library(dazzle::${name} ALIAS ${target})
+  dazzle_no_exceptions(${target})
+  set_target_properties(${target} PROPERTIES EXPORT_NAME ${name})
+  target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  string(TOUPPER "${name}" module_define)
+  target_compile_definitions(${target} INTERFACE DAZZLE_HAS_${module_define}=1)
+endfunction()
+
+# Put the Direct3D 12 runtime beside a program and tell Windows to load it. Every executable that links
+# dazzle::gpu needs this once.
+function(dazzle_deploy target)
+  cmake_parse_arguments(ARG "WARP" "" "" ${ARGN})
+  set(exports "${PROJECT_BINARY_DIR}/dazzle_agility_exports.cpp")
+  file(CONFIGURE OUTPUT "${exports}" CONTENT
+"extern \"C\" {
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = ${DAZZLE_AGILITY_VERSION}\;
+__declspec(dllexport) extern const char *D3D12SDKPath = \".\\\\D3D12\\\\\"\;
+}
+")
+  target_sources(${target} PRIVATE "${exports}")
+  set(bin "${DAZZLE_agility_DIR}/bin/x64")
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${bin}/D3D12Core.dll" "${bin}/d3d12SDKLayers.dll"
+      "$<TARGET_FILE_DIR:${target}>/D3D12"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_dxc_DIR}/bin/x64/dxcompiler.dll"
+      "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll" "$<TARGET_FILE_DIR:${target}>"
+    VERBATIM)
+  if(ARG_WARP)
+    add_custom_command(TARGET ${target} POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+      "${DAZZLE_warp_DIR}/bin/x64/d3d10warp.dll" "$<TARGET_FILE_DIR:${target}>" VERBATIM)
+  endif()
+endfunction()
+
+function(dazzle_add_test target)
+  add_executable(${target} ${ARGN})
+  target_link_libraries(${target} PRIVATE doctest::doctest)
+  target_compile_definitions(${target} PRIVATE DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    DOCTEST_CONFIG_USE_STD_HEADERS)
+  dazzle_no_exceptions(${target})
+  add_test(NAME ${target} COMMAND ${target})
+  set_tests_properties(${target} PROPERTIES TIMEOUT 60)
+endfunction()
