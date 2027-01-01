@@ -11,6 +11,7 @@ namespace dazzle {
 
 using Mesh = Handle<struct MeshTag>;
 using Material = Handle<struct MaterialTag>;
+using Environment = Handle<struct EnvironmentTag>;
 
 struct Vertex {
   Vec3 position;
@@ -152,10 +153,27 @@ struct Sun {
 };
 
 /// Colours of the sky, which also light whatever the sun does not reach.
+/// A picture of the light from everywhere, such as an HDR photo of a place.
+struct EnvironmentDesc {
+  /// Linear light, in rows from the top. It wraps around the world: the middle lies along the negative z axis, the top
+  /// edge straight up, and the right half towards positive x.
+  std::span<const Vec3> pixels;
+  u32 width = 0;
+  u32 height = 0;
+  /// Texels along each side of the cube it is kept in, rounded up to a power of two.
+  u32 size = 512;
+};
+
+/// Shown behind everything, and lights what the sun and the lights do not.
 struct Sky {
   Vec3 zenith{0.15f, 0.3f, 0.7f};
   Vec3 horizon{0.6f, 0.7f, 0.85f};
   Vec3 ground{0.2f, 0.18f, 0.16f};
+  /// Takes the place of the three colours.
+  Environment environment;
+  f32 environment_strength = 1;
+  /// Turns it around the y axis, in radians.
+  f32 environment_turn = 0;
 };
 
 /// Haze that gets thinner with height.

@@ -2,6 +2,7 @@
 //   --frames N          Stop after N frames.
 //   --screenshot FILE   Save the last frame as a PNG.
 //   --scale S           Draw this part of the width and height and let antialiasing fill in the rest.
+//   --sunset            Light it with a picture of a sunset and make the ground shine.
 //   --validation        Check every Direct3D call.
 #include <dazzle/gpu/image.hpp>
 #include <dazzle/gpu/swapchain.hpp>
@@ -21,6 +22,7 @@ struct Options {
   u64 frames = 0;
   std::string screenshot;
   f32 scale = 1;
+  bool sunset = false;
   bool validation = false;
 };
 
@@ -122,6 +124,30 @@ std::vector<Particle> fire(f32 time)
   return out;
 }
 
+/// A picture of an evening sky with a low sun and a few bands of cloud.
+Result<Environment> sunset(Renderer &renderer)
+{
+  constexpr u32 height = 256;
+  constexpr u32 width = height * 2;
+  std::vector<Vec3> pixels;
+  for (u32 y = 0; y < height; ++y) {
+    for (u32 x = 0; x < width; ++x) {
+      auto around = ((static_cast<f32>(x) + 0.5f) / width - 0.5f) * 2 * pi;
+      auto up = pi / 2 - (static_cast<f32>(y) + 0.5f) / height * pi;
+      if (up < 0) {
+        pixels.push_back({0.05f, 0.045f, 0.05f});
+        continue;
+      }
+      auto high = std::sqrt(up / (pi / 2));
+      auto near_sun = std::exp(-((around - 0.6f) * (around - 0.6f) + (up - 0.2f) * (up - 0.2f) * 4) * 3);
+      auto cloud = std::max(0.0f, std::sin(up * 40 + std::sin(around * 3) * 1.5f)) * (1 - high) * 0.4f;
+      auto low = Vec3{1.0f, 0.45f, 0.2f} * (1 - high) + Vec3{0.08f, 0.13f, 0.35f} * high;
+      pixels.push_back(low * (1 - cloud) + Vec3{6, 2.6f, 0.9f} * near_sun);
+    }
+  }
+  return renderer.create_environment({.pixels = pixels, .width = width, .height = height});
+}
+
 int fail_with(std::string_view what, std::error_code error)
 {
   std::fprintf(stderr, "%.*s: %s\n", static_cast<int>(what.size()), what.data(), error.message().c_str());
@@ -152,7 +178,10 @@ int run(const Options &options)
   auto ball_mesh = renderer->create_mesh(
     {.vertices = ball_shape.vertices, .indices = ball_shape.indices, .levels = ball_shape.levels});
   auto ground_mesh = renderer->create_mesh({.vertices = ground_shape.vertices, .indices = ground_shape.indices});
-  auto ground_material = renderer->create_material({.color = {0.35f, 0.36f, 0.38f, 1}, .roughness = 0.9f});
+  auto ground_material = renderer->create_material({
+    .color = {0.35f, 0.36f, 0.38f, 1},
+    .roughness = options.sunset ? 0.08f : 0.9f,
+  });
   auto glass = renderer->create_material(
     {.color = {0.2f, 0.5f, 0.9f, 0.35f}, .roughness = 0.05f, .surface = Surface::blended});
   if (!ball_mesh || !ground_mesh || !ground_material || !glass) {
@@ -176,6 +205,19 @@ int run(const Options &options)
     }
   }
   instances.push_back({*ball_mesh, *glass, transform({-3.7f, 1.2f, 3}, {}, {1.2f, 1.2f, 1.2f})});
+
+  Sky sky;
+  Sun sun;
+  Fog fog{.density = 0.01f};
+  if (options.sunset) {
+    auto evening = sunset(*renderer);
+    if (!evening) {
+      return fail_with("Environment", evening.error());
+    }
+    sky.environment = *evening;
+    sun = {.direction = {0.55f, 0.22f, -0.8f}, .color = {1, 0.5f, 0.25f}};
+    fog = {.density = 0.002f, .color = {0.9f, 0.45f, 0.3f}};
+  }
 
   Camera camera{.position = {0, 6, 12}, .rotation = look_at({0, 6, 12}, {0, 0.5f, -2}), .field_of_view = 0.8f};
   auto decals = rings();
@@ -216,7 +258,9 @@ int run(const Options &options)
         .lights = lights,
         .decals = decals,
         .particles = particles,
-        .fog = {.density = 0.01f},
+        .sun = sun,
+        .sky = sky,
+        .fog = fog,
         .render_scale = options.scale,
       };
       if (auto drawn = renderer->draw(*frame, scene, *picture); !drawn) {
@@ -260,6 +304,8 @@ int main(int count, char **arguments)
       options.screenshot = arguments[++i];
     } else if (argument == "--scale" && i + 1 < count) {
       options.scale = std::strtof(arguments[++i], nullptr);
+    } else if (argument == "--sunset") {
+      options.sunset = true;
     } else if (argument == "--validation") {
       options.validation = true;
     } else {

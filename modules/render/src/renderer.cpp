@@ -1,4 +1,5 @@
 #include "bounds.hpp"
+#include "environment.hpp"
 #include "ranges.hpp"
 #include "view.hpp"
 #include <dazzle/core/detail/pool.hpp>
@@ -21,6 +22,9 @@
 #include <SurfacePS.h>
 #include <SurfaceVS.h>
 #include <ToneMapPS.h>
+#include <UnrollCS.h>
+#include <HalveCS.h>
+#include <BlurCS.h>
 #include <algorithm>
 #include <bit>
 
@@ -56,6 +60,14 @@ struct MaterialObject {
   Surface surface = Surface::solid;
 };
 
+struct EnvironmentObject {
+  Texture picture;
+  Texture cube;
+  std::array<std::array<f32, 4>, 9> waves{};
+  /// Whether the cube holds the picture yet.
+  bool ready = false;
+};
+
 struct OldMesh {
   MeshObject mesh;
   u64 frame = 0;
@@ -77,6 +89,9 @@ struct Pipelines {
   Pipeline blended;
   Pipeline blended_two_sided;
   Pipeline particles;
+  Pipeline unroll;
+  Pipeline halve;
+  Pipeline blur;
   /// One-sided, then two-sided.
   std::array<Pipeline, 2> depth;
   std::array<Pipeline, 2> shadow;
@@ -163,6 +178,7 @@ struct Renderer::Impl {
   Ranges morph_ranges;
   Pool<MeshObject, MeshTag> meshes;
   Pool<MaterialObject, MaterialTag> materials;
+  Pool<EnvironmentObject, EnvironmentTag> environments;
   std::vector<OldMesh> old_meshes;
   u64 frame_number = 0;
 
@@ -202,6 +218,7 @@ struct Renderer::Impl {
     EffectConstants constants,
     u64 frame_data);
   Result<Texture> bloom(Frame &frame, Texture light, u64 frame_data);
+  Result<void> prepare(Frame &frame, EnvironmentObject &environment);
   bool take_room(MeshObject &mesh);
   void give_back(const MeshObject &mesh);
   void collect_meshes();
@@ -226,6 +243,10 @@ Renderer::Impl::~Impl()
   device.destroy(pyramid);
   device.destroy(history[0]);
   device.destroy(history[1]);
+  environments.each([&](Environment, const EnvironmentObject &environment) {
+    device.destroy(environment.picture);
+    device.destroy(environment.cube);
+  });
   auto &p = pipelines;
   for (auto pipeline :
     {p.cull,
@@ -242,7 +263,10 @@ Renderer::Impl::~Impl()
       p.tone_map,
       p.blended,
       p.blended_two_sided,
-      p.particles}) {
+      p.particles,
+      p.unroll,
+      p.halve,
+      p.blur}) {
     device.destroy(pipeline);
   }
   for (auto &pair : {p.depth, p.shadow, p.surface}) {
@@ -263,6 +287,9 @@ Result<void> Renderer::Impl::make_pipelines()
   pipelines.cull = keep(device.create_pipeline(ComputePipelineDesc{embedded(CullCS), "Cull"}));
   pipelines.pyramid = keep(device.create_pipeline(ComputePipelineDesc{embedded(PyramidCS), "Depth pyramid"}));
   pipelines.clusters = keep(device.create_pipeline(ComputePipelineDesc{embedded(ClustersCS), "Light clusters"}));
+  pipelines.unroll = keep(device.create_pipeline(ComputePipelineDesc{embedded(UnrollCS), "Unroll environment"}));
+  pipelines.halve = keep(device.create_pipeline(ComputePipelineDesc{embedded(HalveCS), "Halve environment"}));
+  pipelines.blur = keep(device.create_pipeline(ComputePipelineDesc{embedded(BlurCS), "Blur environment"}));
   pipelines.occlusion = keep(device.create_pipeline(ComputePipelineDesc{embedded(OcclusionCS), "Occlusion"}));
   pipelines.smooth = keep(device.create_pipeline(ComputePipelineDesc{embedded(SmoothCS), "Smooth"}));
   pipelines.antialias = keep(device.create_pipeline(ComputePipelineDesc{embedded(AntialiasCS), "Antialias"}));
@@ -500,6 +527,59 @@ void Renderer::Impl::effect(
     return (static_cast<u32>(size) + 7) / 8;
   };
   pass.dispatch(groups(constants.size.x), groups(constants.size.y));
+}
+
+Result<void> Renderer::Impl::prepare(Frame &frame, EnvironmentObject &environment)
+{
+  if (environment.ready) {
+    return {};
+  }
+  auto desc = device.description(environment.cube);
+  auto levels = desc.mips;
+  desc.mips = 0;
+  desc.name = "Sharp environment";
+  auto made = frame.temporary(desc);
+  if (!made) {
+    return fail(made.error());
+  }
+  auto sharp = *made;
+  desc = device.description(sharp);
+
+  struct {
+    u32 source;
+    u32 target;
+    u32 size;
+    f32 source_size;
+    f32 roughness;
+  } constants{.source_size = static_cast<f32>(desc.width)};
+
+  auto run = [&](std::string name, Pipeline pipeline, Use source, Texture target, u32 level) {
+    Use written{target, Access::storage, {.mip = level, .mips = 1}};
+    auto pass = frame.compute({.name = std::move(name), .uses = {source, written}});
+    constants.target = device.storage(target, level);
+    constants.size = desc.width >> level;
+    pass.bind(pipeline);
+    pass.constants(constants);
+    pass.dispatch((constants.size + 7) / 8, (constants.size + 7) / 8, 6);
+  };
+  constants.source = device.sampled(environment.picture);
+  run("Unroll environment", pipelines.unroll, {environment.picture, Access::sampled}, sharp, 0);
+  for (u32 i = 1; i < desc.mips; ++i) {
+    TextureRange above{.mip = i - 1, .mips = 1};
+    constants.source = device.sampled(sharp, above);
+    run("Halve environment", pipelines.halve, {sharp, Access::sampled, above}, sharp, i);
+  }
+  constants.source = device.sampled(sharp);
+  for (u32 i = 0; i < levels; ++i) {
+    constants.roughness = static_cast<f32>(i) / static_cast<f32>(levels - 1);
+    // Level 0 stays sharp.
+    run("Blur environment", i ? pipelines.blur : pipelines.halve, {sharp, Access::sampled}, environment.cube, i);
+  }
+  frame.release(sharp);
+  device.destroy(environment.picture);
+  environment.picture = {};
+  environment.ready = true;
+  return {};
 }
 
 Result<Texture> Renderer::Impl::bloom(Frame &frame, Texture light, u64 frame_data)
@@ -755,6 +835,62 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   return handle;
 }
 
+Result<Environment> Renderer::create_environment(const EnvironmentDesc &desc)
+{
+  auto &device = impl_->device;
+  bool valid = desc.width && desc.height && desc.pixels.size() == std::size_t{desc.width} * desc.height &&
+    desc.size >= 16 && desc.size <= 4096;
+  if (!valid) {
+    return fail(Errc::invalid_argument);
+  }
+  std::vector<std::array<f32, 4>> texels;
+  texels.reserve(desc.pixels.size());
+  for (auto &pixel : desc.pixels) {
+    texels.push_back({pixel.x, pixel.y, pixel.z, 1});
+  }
+  auto picture = device.create_texture({
+    .format = Format::rgba32_float,
+    .width = desc.width,
+    .height = desc.height,
+    .name = "Environment picture",
+  });
+  if (!picture) {
+    return fail(picture.error());
+  }
+  auto size = std::bit_ceil(desc.size);
+  auto cube = device.create_texture({
+    .kind = TextureKind::cube,
+    .format = light_format,
+    .width = size,
+    .height = size,
+    .layers = 6,
+    // The blurriest level has 8 texels along each side.
+    .mips = static_cast<u32>(std::bit_width(size)) - 3,
+    .storage = true,
+    .name = "Environment",
+  });
+  auto filled = cube ? device.upload(*picture, std::as_bytes(std::span(texels))) : fail(cube.error());
+  Environment handle;
+  if (filled) {
+    handle = impl_->environments.add({*picture, *cube, environment_waves(desc.pixels, desc.width, desc.height)});
+  }
+  if (!handle) {
+    device.destroy(*picture);
+    device.destroy(cube.value_or(Texture{}));
+    return fail(filled ? make_error_code(Errc::out_of_memory) : filled.error());
+  }
+  return handle;
+}
+
+void Renderer::destroy(Environment environment)
+{
+  EnvironmentObject object;
+  if (impl_->environments.remove(environment, object)) {
+    impl_->device.destroy(object.picture);
+    impl_->device.destroy(object.cube);
+  }
+}
+
 void Renderer::destroy(Mesh mesh)
 {
   MeshObject object;
@@ -985,6 +1121,20 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       return fail(occlusion ? rough_occlusion.error() : occlusion.error());
     }
   }
+  auto depth = frame.temporary({.format = depth_format, .width = width, .height = height, .name = "Depth"});
+  if (!depth) {
+    return fail(depth.error());
+  }
+  EnvironmentObject *environment = nullptr;
+  if (scene.sky.environment) {
+    environment = impl.environments.find(scene.sky.environment);
+    require(environment, "A sky names an environment that was destroyed or never existed");
+    if (auto prepared = impl.prepare(frame, *environment); !prepared) {
+      return prepared;
+    }
+  }
+  bool reflects = continues && impl.options.antialiasing && impl.options.screen_reflections;
+  auto past = impl.history[impl.step % 2];
   auto cascades = sun_cascades(scene.camera, aspect, scene.sun, impl.options.shadow_size);
   bool shadows = scene.sun.shadows && count;
   auto listed = [&]<class T>(const std::vector<T> &elements) {
@@ -1042,6 +1192,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .decal_count = static_cast<u32>(decals.size()),
     .mip_bias = std::log2(target_size.y / output_size.y),
     .output_size = output_size,
+    .environment = environment ? device.sampled(environment->cube) : no_index,
+    .environment_levels = environment ? static_cast<f32>(device.description(environment->cube).mips) : 0,
+    .environment_turn = {std::cos(scene.sky.environment_turn), std::sin(scene.sky.environment_turn)},
+    .environment_strength = scene.sky.environment_strength,
+    .last_light = reflects ? device.sampled(past) : no_index,
+    .scene_depth = device.sampled(*depth),
+    .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   impl.last_view_projection = camera.view_projection;
   impl.has_history = true;
@@ -1144,12 +1301,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     impl.draw_instances(pass, impl.pipelines.shadow, view, view, buckets(view), frame_data);
   }
 
-  auto depth = frame.temporary({.format = depth_format, .width = width, .height = height, .name = "Depth"});
   auto light = frame.temporary(
     {.format = light_format, .width = width, .height = height, .target = true, .name = "Light"});
   auto motion = frame.temporary(
     {.format = motion_format, .width = width, .height = height, .target = true, .name = "Motion"});
-  for (auto *made : {&depth, &light, &motion}) {
+  for (auto *made : {&light, &motion}) {
     if (!*made) {
       return fail(made->error());
     }
@@ -1225,8 +1381,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (shadows) {
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
-    if (!particles.empty()) {
+    if (!particles.empty() || reflects) {
       uses.emplace_back(*depth, Access::sampled);
+    }
+    if (reflects) {
+      uses.emplace_back(past, Access::sampled);
+    }
+    if (environment) {
+      uses.emplace_back(environment->cube, Access::sampled);
     }
     if (!light_views.empty()) {
       uses.emplace_back(impl.light_shadow_map, Access::sampled);
@@ -1266,7 +1428,6 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
   auto finished = *light;
   if (impl.options.antialiasing) {
-    auto past = impl.history[impl.step % 2];
     finished = impl.history[(impl.step + 1) % 2];
     std::vector<Use> uses{
       {*light, Access::sampled},

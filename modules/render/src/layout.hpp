@@ -69,7 +69,14 @@ struct FrameData {
   u32 decal_count;
   f32 mip_bias;
   Vec2 output_size;
-  std::array<u32, 2> padding;
+  u32 environment;
+  f32 environment_levels;
+  Vec2 environment_turn;
+  f32 environment_strength;
+  u32 last_light;
+  u32 scene_depth;
+  std::array<u32, 3> padding;
+  std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);

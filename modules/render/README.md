@@ -28,6 +28,10 @@ scene, for example from a physics step, while another draws this one.
 - `Scene::decals` paint surfaces, and `Scene::particles` are flat pictures that the program moves.
 - `Scene::render_scale` draws fewer pixels and lets antialiasing fill in the rest. `ResolutionScaler` picks it from the time
   that the GPU took.
+- `create_environment()` takes an HDR picture of the whole world. Put it into `Sky::environment` to show it and light the
+  scene with it. Loading picture files is up to the program.
+- Smooth surfaces mirror what the last picture showed. That needs antialiasing, and things outside the picture are
+  missing.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
 - Units are metres, y is up, and the front of a triangle is counter-clockwise.
 

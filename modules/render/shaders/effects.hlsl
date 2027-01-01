@@ -53,9 +53,11 @@ void OcclusionCS(uint3 id : SV_DispatchThreadID)
   const uint steps = 6;
   // At most a quarter of the picture, or close surfaces would look everywhere.
   float reach = min(radius * frame.projection.y / -center.z / 2, 0.25);
-  // Noise that the eye and the antialiasing average out well, by Jorge Jimenez.
-  float2 place = float2(id.xy) + 5.588238 * (frame.step % 8);
-  float noise = frac(52.9829189 * frac(dot(place, float2(0.06711056, 0.00583715))));
+  // Each block of 4 by 4 pixels holds 16 different values, so that SmoothCS averages all of them wherever it looks.
+  uint2 cell = id.xy & 3;
+  uint mixed = cell.x ^ cell.y;
+  uint order = (mixed & 1) << 3 | (cell.y & 1) << 2 | (mixed & 2) | cell.y >> 1;
+  float noise = (order + frac(frame.step % 64 * 0.618034)) / 16;
   float visible = 0;
   for (uint i = 0; i < directions; ++i) {
     float angle = (i + noise) * pi / directions;

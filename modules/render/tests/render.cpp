@@ -837,3 +837,99 @@ TEST_CASE("a product of rotations turns by the second one first")
   CHECK(length(rotate(then * first, start) - steps) < 1e-4f);
   CHECK(length(rotate(first * then, start) - steps) > 1);
 }
+
+/// Red towards positive x and blue towards negative x, or the same light everywhere.
+Environment two_colors(Studio &studio, Vec3 right, Vec3 left)
+{
+  std::vector<Vec3> pixels;
+  for (u32 i = 0; i < 64 * 32; ++i) {
+    pixels.push_back(i % 64 < 32 ? left : right);
+  }
+  auto made = studio.renderer().create_environment({.pixels = pixels, .width = 64, .height = 32, .size = 32});
+  CHECK(made);
+  return made.value_or(Environment{});
+}
+
+TEST_CASE("an environment fills the sky, lights surfaces and shows up in mirrors")
+{
+  Studio studio;
+  auto mirror = studio.material({.color = {1, 1, 1, 1}, .roughness = 0.05f, .metalness = 1});
+  auto environment = two_colors(studio, {0.6f, 0, 0}, {0, 0, 0.6f});
+  // Seen from the front, one side of each box faces left and the other right.
+  auto turn = rotation({0, 1, 0}, 0.7853982f);
+  Instance instances[] = {
+    {studio.cube, mirror, transform({0, 1.5f, -10}, turn)},
+    {studio.cube, studio.white, transform({0, -1.5f, -10}, turn)},
+  };
+  Scene scene{
+    .camera = {.field_of_view = 1},
+    .instances = instances,
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {.environment = environment},
+  };
+  auto check = [&](u32 right, u32 left) {
+    auto picture = studio.draw(scene);
+    // The sky, the mirror, and the rough box, which gets a little from everywhere.
+    for (auto [x, y, least] : {std::array{0.4f, 0.5f, 120.0f}, {0.05f, 0.363f, 120.0f}, {0.05f, 0.637f, 20.0f}}) {
+      CAPTURE(x);
+      CAPTURE(y);
+      CHECK(static_cast<f32>(picture.at(0.5f + x, y, right)) > static_cast<f32>(picture.at(0.5f + x, y, left)) + least);
+      CHECK(static_cast<f32>(picture.at(0.5f - x, y, left)) > static_cast<f32>(picture.at(0.5f - x, y, right)) + least);
+    }
+  };
+  check(0, 2);
+  scene.sky.environment_turn = 3.1415927f;
+  check(2, 0);
+
+  // Even light makes a rough white surface look like the sky behind it.
+  auto even = two_colors(studio, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f});
+  auto paper = studio.material({.color = {1, 1, 1, 1}, .roughness = 1});
+  instances[1].material = paper;
+  scene.sky = {.environment = even};
+  auto picture = studio.draw(scene);
+  CHECK(std::abs(picture.at(0.55f, 0.637f, 1) - picture.at(0.9f, 0.5f, 1)) <= 8);
+  CHECK(std::abs(picture.at(0.55f, 0.363f, 1) - picture.at(0.9f, 0.5f, 1)) <= 8);
+
+  // A frame may still use it.
+  studio.renderer().destroy(environment);
+  studio.renderer().destroy(even);
+  std::array<Vec3, 3> few{};
+  CHECK(
+    studio.renderer().create_environment({.pixels = few, .width = 2, .height = 2}).error() == Errc::invalid_argument);
+}
+
+TEST_CASE("smooth floors mirror what the picture shows")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  auto draw = [&](bool reflections, f32 roughness) {
+    options.screen_reflections = reflections;
+    Studio studio(options);
+    auto floor = studio.material({.color = {0.9f, 0.9f, 0.9f, 1}, .roughness = roughness, .metalness = 1});
+    auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.6f, 0, 0}});
+    Instance instances[] = {
+      {studio.cube, floor, transform({0, -1, -10}, {}, {20, 1, 20})},
+      {studio.cube, glow, transform({0, 2, -12})},
+    };
+    Scene scene{
+      .camera = {.position = {0, 2, 0}, .field_of_view = 1},
+      .instances = instances,
+      .sun = {.intensity = 0, .shadows = false},
+      .sky = {black, black, black},
+    };
+    Picture picture;
+    for (u32 i = 0; i < 12; ++i) {
+      picture = studio.draw(scene);
+    }
+    return picture;
+  };
+  // The box stands from 1 to 3 metres, and its mirror image as far below the floor. At 11 metres one is 0.083 high.
+  auto with = draw(true, 0.05f);
+  auto mirrored = 0.5f + 4 * 0.0832f;
+  CHECK(with.at(0.5f, 0.5f, 0) > 120);
+  CHECK(with.at(0.5f, mirrored, 0) > 100);
+  CHECK(with.at(0.3f, mirrored, 0) < 20);
+  CHECK(with.at(0.5f, 0.5f + 2 * 0.0832f, 0) < 30);
+  CHECK(draw(false, 0.05f).at(0.5f, mirrored, 0) < 20);
+  CHECK(draw(true, 0.9f).at(0.5f, mirrored, 0) < 20);
+}

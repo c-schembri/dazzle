@@ -66,7 +66,17 @@ struct FrameData {
   // Makes textures as sharp as the finished picture, whose size is below.
   float mip_bias;
   float2 output_size;
-  uint2 padding;
+  // A cube that gets blurrier with each level, or no_index.
+  uint environment;
+  float environment_levels;
+  // Cosine and sine.
+  float2 environment_turn;
+  float environment_strength;
+  // The last picture before tone mapping, or no_index.
+  uint last_light;
+  uint scene_depth;
+  uint3 padding;
+  float4 environment_waves[9];
 };
 
 ConstantBuffer<FrameData> frame : register(b1);
@@ -190,8 +200,42 @@ float3 through_fog(float3 light, float3 direction, float distance)
   return lerp(haze, light, left);
 }
 
+float3 turn_environment(float3 direction)
+{
+  float2 turn = frame.environment_turn;
+  return float3(
+    direction.x * turn.x - direction.z * turn.y,
+    direction.y,
+    direction.x * turn.y + direction.z * turn.x);
+}
+
+float3 environment_color(float3 direction, float roughness)
+{
+  TextureCube<float4> environment = ResourceDescriptorHeap[frame.environment];
+  float level = roughness * (frame.environment_levels - 1);
+  return environment.SampleLevel(linear_clamp, turn_environment(direction), level).rgb * frame.environment_strength;
+}
+
+// All light from the sky on a surface that faces this way.
+float3 sky_light(float3 normal)
+{
+  if (frame.environment == no_index) {
+    return lerp(frame.ground, lerp(frame.horizon, frame.zenith, 0.5), normal.y * 0.5 + 0.5);
+  }
+  float3 n = turn_environment(normal);
+  float4 light = frame.environment_waves[0];
+  light += frame.environment_waves[1] * n.y + frame.environment_waves[2] * n.z + frame.environment_waves[3] * n.x;
+  light += frame.environment_waves[4] * n.x * n.y + frame.environment_waves[5] * n.y * n.z;
+  light += frame.environment_waves[6] * (3 * n.y * n.y - 1) + frame.environment_waves[7] * n.x * n.z;
+  light += frame.environment_waves[8] * (n.x * n.x - n.z * n.z);
+  return max(light.rgb, 0) * frame.environment_strength;
+}
+
 float3 sky_color(float3 direction)
 {
+  if (frame.environment != no_index) {
+    return environment_color(direction, 0);
+  }
   float up = direction.y;
   float3 above = lerp(frame.horizon, frame.zenith, sqrt(saturate(up)));
   return lerp(above, frame.ground, smoothstep(0, 0.05, -up));

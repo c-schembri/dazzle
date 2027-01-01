@@ -32,6 +32,9 @@ struct RendererOptions {
   bool antialiasing = true;
   /// Darken corners and creases that little light of the sky gets into.
   bool ambient_occlusion = true;
+  /// Mirror what the last picture showed in smooth surfaces. Things outside of it are missing, and give way to the sky.
+  /// Needs antialiasing.
+  bool screen_reflections = true;
   /// Part of the light that spreads around bright places. Zero turns it off.
   f32 bloom = 0.04f;
   /// Adapt to how bright the scene is, like an eye.
@@ -50,8 +53,9 @@ struct RenderStats {
 
 /// Draws scenes of physically based materials. The GPU picks the instances and levels of detail to draw.
 ///
-/// Meshes and materials may be made and destroyed on any thread. draw() belongs to the thread that made the Frame. The
-/// Device must stay where it is and outlive the Renderer, and textures must outlive the materials that name them.
+/// Meshes, materials and environments may be made and destroyed on any thread. draw() belongs to the thread that made
+/// the Frame. The Device must stay where it is and outlive the Renderer, and textures must outlive the materials that
+/// name them.
 class Renderer {
 public:
   static Result<Renderer> create(Device &device, const RendererOptions &options = {});
@@ -64,8 +68,11 @@ public:
   Result<Material> create_material(const MaterialDesc &desc);
   /// Change a material from the next draw() on.
   void update(Material material, const MaterialDesc &desc);
+  /// Copies the picture, and prepares it in the first draw() that uses it. May be called on any thread.
+  Result<Environment> create_environment(const EnvironmentDesc &desc);
   void destroy(Mesh mesh);
   void destroy(Material material);
+  void destroy(Environment environment);
 
   /// Draw a scene over a whole texture, which must have been created with target. Call it once for each frame, with
   /// targets of the same size: what it remembers of the last picture starts anew when the size changes.

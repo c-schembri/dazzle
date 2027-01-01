@@ -204,6 +204,75 @@ float light_visibility(Light source, float3 world, float3 normal, float3 apart, 
   return light / 9;
 }
 
+// Follow a ray over the picture until it goes behind something, and look up how that appeared in the last picture.
+// Alpha says how far to trust it.
+float4 trace_picture(float3 start, float3 normal, float3 direction, float2 pixel)
+{
+  Texture2D<float> depths = ResourceDescriptorHeap[frame.scene_depth];
+  float ahead = dot(frame.view[2].xyz, direction);
+  float distance = dot(start - frame.camera, -frame.view[2].xyz);
+  start += normal * (0.002 * distance + 0.005);
+  // Stop before the plane of the camera.
+  float reach = ahead > 1e-4 ? min(0.9 * distance / ahead, 200) : 200;
+  float4 from = mul(frame.view_projection, float4(start, 1));
+  float4 to = mul(frame.view_projection, float4(start + direction * reach, 1));
+  float3 a = from.xyz / from.w;
+  float3 b = to.xyz / to.w;
+  // Places and depths after the division change evenly along the picture. Stay within it.
+  float3 across = b - a;
+  float2 safe = select(abs(across.xy) < 1e-6, 1e-6, across.xy);
+  float2 edge = (sign(safe) - a.xy) / safe;
+  float end = saturate(min(edge.x, edge.y));
+  const uint steps = 40;
+  float noise = frac(52.9829189 * frac(dot(pixel + 5.588238 * (frame.step % 8), float2(0.06711056, 0.00583715))));
+  float last = 0;
+  for (uint i = 0; i < steps; ++i) {
+    // Small steps first, where errors show most.
+    float part = (i + noise + 0.2) / steps;
+    float t = part * part * end;
+    float3 place = a + across * t;
+    float2 uv = (place.xy + frame.jitter) * float2(0.5, -0.5) + 0.5;
+    float surface = depths.SampleLevel(nearest_clamp, uv, 0);
+    if (surface > place.z) {
+      // Somewhere since the last step it went under. Find out where.
+      float low = last;
+      float high = t;
+      for (uint j = 0; j < 6; ++j) {
+        float middle = (low + high) / 2;
+        place = a + across * middle;
+        uv = (place.xy + frame.jitter) * float2(0.5, -0.5) + 0.5;
+        surface = depths.SampleLevel(nearest_clamp, uv, 0);
+        if (surface > place.z) {
+          high = middle;
+        } else {
+          low = middle;
+        }
+      }
+      place = a + across * high;
+      uv = (place.xy + frame.jitter) * float2(0.5, -0.5) + 0.5;
+      surface = depths.SampleLevel(nearest_clamp, uv, 0);
+      float behind = frame.near_distance / place.z;
+      float front = frame.near_distance / max(surface, 1e-7);
+      if (surface <= place.z || behind - front > 0.02 * behind + 0.05) {
+        // It passed behind something without touching it.
+        last = t;
+        continue;
+      }
+      float s = reach * (high / to.w) / lerp(1 / from.w, 1 / to.w, high);
+      float4 before = mul(frame.last_view_projection, float4(start + direction * s, 1));
+      float2 old = before.xy / before.w;
+      float2 inside = smoothstep(1, 0.85, abs(old));
+      if (before.w <= 0) {
+        return 0;
+      }
+      Texture2D<float4> light = ResourceDescriptorHeap[frame.last_light];
+      return float4(light.SampleLevel(linear_clamp, old * float2(0.5, -0.5) + 0.5, 0).rgb, inside.x * inside.y);
+    }
+    last = t;
+  }
+  return 0;
+}
+
 Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 {
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
@@ -299,14 +368,24 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   }
 
   // The sky lights the rest. Rough surfaces see a wide part of it.
-  float3 above = lerp(frame.horizon, frame.zenith, 0.5);
-  float3 around = lerp(frame.ground, above, normal.y * 0.5 + 0.5);
-  float3 mirrored = lerp(sky_color(reflect(-s.view, normal)), around, roughness);
+  float3 around = sky_light(normal) * open;
+  float3 way = reflect(-s.view, normal);
+  float3 mirrored = 0;
+  if (frame.environment != no_index) {
+    mirrored = environment_color(way, roughness) * open;
+  } else {
+    mirrored = lerp(sky_color(way) * open, around, roughness);
+  }
+  float smooth_enough = 1 - smoothstep(0.25, 0.5, roughness);
+  if (frame.last_light != no_index && smooth_enough > 0) {
+    float4 seen = trace_picture(input.world, normal, way, input.position.xy);
+    mirrored = lerp(mirrored, seen.rgb, seen.a * smooth_enough);
+  }
   // The fit by Brian Karis for how much of that a surface reflects.
   float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
   float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;
   float2 fit = float2(-1.04, 1.04) * a + r.zw;
-  light += (s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored) * open;
+  light += s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored;
   light = through_fog(light, -s.view, length(frame.camera - input.world));
   Pixel output;
   output.light = float4(light, color.a);

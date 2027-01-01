@@ -1,9 +1,10 @@
-add_library(dazzle_render STATIC src/bounds.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
+add_library(dazzle_render STATIC src/bounds.cpp src/environment.cpp src/ranges.cpp src/renderer.cpp src/resolution.cpp src/view.cpp)
 dazzle_module(render)
 target_link_libraries(dazzle_render PUBLIC dazzle::gpu)
 set(shared DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.hlsli" EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/cull.hlsl ENTRIES CullCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/pyramid.hlsl ENTRIES PyramidCS ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/environment.hlsl ENTRIES UnrollCS HalveCS BlurCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleVS ParticlePS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
