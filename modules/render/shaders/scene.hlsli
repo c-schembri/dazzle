@@ -85,17 +85,18 @@ struct FrameData {
   uint last_guide;
   // Whether surfaces mirror the last picture.
   uint mirrors;
-  // What covers the sky, or no_index.
+  // Clouds in front of each place near the camera, for what is see-through: cloud_slices pictures, or no_index.
   uint clouds;
   // Takes what each material needs of its textures, or no_index.
   uint detail;
-  // How much sun gets through the clouds: a picture of the ground plane at their lower side, or no_index.
+  // How much sun gets through the clouds: a picture of the plane at their lower side, or no_index. Its four channels are
+  // for places there and one, two and three quarters up.
   uint cloud_shadow;
   float2 cloud_center;
   float cloud_reach;
   float cloud_bottom;
   float cloud_darkness;
-  uint unused;
+  float cloud_top;
   float4 environment_waves[9];
 };
 
@@ -149,6 +150,7 @@ struct PosedVertex {
 
 static const uint cutout = 1;
 static const uint two_sided = 2;
+static const uint blended = 4;
 
 struct Material {
   float4 color;
@@ -163,6 +165,12 @@ struct Material {
   uint flags;
   uint height_map;
   float height;
+  float coat;
+  float coat_roughness;
+  float3 sheen;
+  float sheen_roughness;
+  // How far each colour spreads under the surface. Zero means not at all.
+  float3 scatter;
 };
 
 struct Light {
@@ -232,26 +240,65 @@ float3 through_fog(float3 light, float3 direction, float distance)
   return lerp(haze, light, left);
 }
 
+// Between the heights that a texel of the shadows of clouds knows, and full sun above them.
+float light_at_height(float4 levels, float height)
+{
+  float place = saturate(height) * 4;
+  uint first = min(uint(place), 3);
+  return lerp(levels[first], first == 3 ? 1 : levels[first + 1], place - first);
+}
+
 // The part of the light of the sun that clouds let through to a place.
 float cloud_light(float3 world)
 {
-  if (frame.cloud_shadow == no_index) {
+  float height = (world.y - frame.cloud_bottom) / (frame.cloud_top - frame.cloud_bottom);
+  if (frame.cloud_shadow == no_index || height >= 1) {
     return 1;
   }
-  Texture2D<float> map = ResourceDescriptorHeap[frame.cloud_shadow];
+  Texture2D<float4> map = ResourceDescriptorHeap[frame.cloud_shadow];
   float2 shift = frame.sun_direction.xz / max(frame.sun_direction.y, 0.05);
-  float2 place = world.xz + shift * max(frame.cloud_bottom - world.y, 0) - frame.cloud_center;
-  float light = map.SampleLevel(linear_clamp, place / frame.cloud_reach * 0.5 + 0.5, 0);
+  float2 place = world.xz + shift * (frame.cloud_bottom - world.y) - frame.cloud_center;
+  float4 levels = map.SampleLevel(linear_clamp, place / frame.cloud_reach * 0.5 + 0.5, 0);
   float edge = max(abs(place.x), abs(place.y)) / frame.cloud_reach;
   if (edge > 0.5) {
     // Nobody can tell single clouds so far away, so their average does.
-    float mean = 0;
+    float4 mean = 0;
     for (uint i = 0; i < 64; ++i) {
       mean += map.SampleLevel(linear_clamp, (float2(i % 8, i / 8) + 0.5) / 8, 0) / 64;
     }
-    light = lerp(light, mean, smoothstep(0.5, 1, edge));
+    levels = lerp(levels, mean, smoothstep(0.5, 1, edge));
   }
-  return lerp(1, light, frame.cloud_darkness);
+  return lerp(1, light_at_height(levels, height), frame.cloud_darkness);
+}
+
+static const uint cloud_slices = 64;
+static const float cloud_slice_near = 200;
+static const float cloud_slice_far = 20000;
+
+// The distance that a part of all slices reaches, and back.
+float slice_distance(float part)
+{
+  return cloud_slice_near * (exp(part * log(1 + cloud_slice_far / cloud_slice_near)) - 1);
+}
+
+float slice_part(float distance)
+{
+  return log(1 + distance / cloud_slice_near) / log(1 + cloud_slice_far / cloud_slice_near);
+}
+
+// The light of the clouds between the camera and a place, and in alpha the part that they leave of what is there.
+float4 clouds_before(float3 world)
+{
+  const float4 nothing = float4(0, 0, 0, 1);
+  if (frame.clouds == no_index) {
+    return nothing;
+  }
+  Texture3D<float4> volume = ResourceDescriptorHeap[frame.clouds];
+  float4 clip = mul(frame.view_projection, float4(world, 1));
+  float part = slice_part(length(world - frame.camera));
+  float2 uv = clip.xy / max(clip.w, 1e-4) * float2(0.5, -0.5) + 0.5;
+  float4 clouds = volume.SampleLevel(linear_clamp, float3(uv, part), 0);
+  return lerp(nothing, clouds, saturate(part * cloud_slices * 2));
 }
 
 float3 turn_environment(float3 direction)

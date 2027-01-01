@@ -155,8 +155,9 @@ float4 ParticlePS(Corner input) : SV_Target
   }
   float3 way = input.world - frame.camera;
   float distance = length(way);
-  float3 haze = through_fog(0, way / distance, distance);
+  float4 clouds = clouds_before(input.world);
+  float3 haze = through_fog(0, way / distance, distance) * clouds.a + clouds.rgb;
   // Haze covers what glows, but what glows does not bring haze of its own.
-  float3 light = through_fog(color.rgb, way / distance, distance) - haze * input.glow;
+  float3 light = through_fog(color.rgb, way / distance, distance) * clouds.a + clouds.rgb - haze * input.glow;
   return float4(light * color.a, color.a * (1 - input.glow));
 }

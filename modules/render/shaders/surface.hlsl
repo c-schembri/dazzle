@@ -26,6 +26,11 @@ struct Corner {
 struct Pixel {
   float4 light : SV_Target0;
   float2 motion : SV_Target1;
+#ifdef SKIN
+  // Light that enters skin, and what it is like there: the material plus 1, and its colour.
+  float4 inside : SV_Target2;
+  uint2 skin : SV_Target3;
+#endif
 };
 
 Corner SurfaceVS(uint id : SV_VertexID, uint number : INSTANCE)
@@ -174,28 +179,86 @@ float relief_light(Relief relief, float2 uv, float3 light)
 struct Shading {
   float3 normal;
   float3 view;
-  float3 diffuse;
   float3 specular;
   float alpha;
   float n_v;
+  // A clear layer on top, which follows the surface without its normal map.
+  float3 coat_normal;
+  float coat;
+  float coat_alpha;
+  float coat_n_v;
+  // Fibres that stand up from cloth, and what they leave for the surface below.
+  float3 sheen;
+  float sheen_alpha;
+  float below_sheen;
 };
 
-// Light that leaves towards the camera, for white light from one direction.
-float3 reflect_light(Shading s, float3 light)
+// Light that a surface sends towards the camera.
+struct Reflected {
+  // What gets in and comes out again, before the colour of the surface.
+  float3 diffuse;
+  float3 gloss;
+};
+
+// How many tiny mirrors face the right way, and how many of them others hide.
+float mirrors(float n_h, float n_l, float n_v, float alpha)
 {
-  float n_l = saturate(dot(s.normal, light));
-  if (n_l <= 0) {
-    return 0;
-  }
-  float3 half_way = normalize(light + s.view);
-  float n_h = saturate(dot(s.normal, half_way));
-  float l_h = saturate(dot(light, half_way));
-  float a2 = s.alpha * s.alpha;
+  float a2 = alpha * alpha;
   float d = (n_h * a2 - n_h) * n_h + 1;
   float distribution = a2 / (pi * d * d);
-  float shadowing = 0.5 / (n_l * sqrt(s.n_v * s.n_v * (1 - a2) + a2) + s.n_v * sqrt(n_l * n_l * (1 - a2) + a2));
+  return distribution * 0.5 / (n_l * sqrt(n_v * n_v * (1 - a2) + a2) + n_v * sqrt(n_l * n_l * (1 - a2) + a2));
+}
+
+float coat_strength(float coat, float facing)
+{
+  return coat * (0.04 + 0.96 * pow(1 - facing, 5));
+}
+
+// The same for fibres instead of mirrors, by Estevez and Kulla, and Neubelt and Pettineo.
+float fibres(float n_h, float n_l, float n_v, float alpha)
+{
+  float sine = sqrt(saturate(1 - n_h * n_h));
+  return (2 + 1 / alpha) * pow(sine, 1 / alpha) / (2 * pi) / (4 * (n_l + n_v - n_l * n_v));
+}
+
+// The part of even light that those send on. Fitted to the sum over all directions, for a roughness from 0.3 up.
+float fibres_of_all(float n_v, float roughness)
+{
+  float3 powers = float3(1, roughness, roughness * roughness);
+  float slope = dot(powers, float3(-5.1062, 7.9187, -3.5297));
+  float start = dot(powers, float3(1.2283, -3.4118, 2.119));
+  float rest = dot(powers, float3(-0.184, 0.4827, -0.6245));
+  return saturate(exp(slope * pow(n_v, 0.7699) + start) + rest);
+}
+
+// For white light from one direction.
+Reflected reflect_light(Shading s, float3 light)
+{
+  Reflected output = {0.0.xxx, 0.0.xxx};
+  float3 half_way = normalize(light + s.view);
+  float l_h = saturate(dot(light, half_way));
+  float below = 1;
+  if (s.coat > 0) {
+    float n_l = saturate(dot(s.coat_normal, light));
+    float strength = coat_strength(s.coat, l_h);
+    below = 1 - strength;
+    if (n_l > 0) {
+      output.gloss = strength * mirrors(saturate(dot(s.coat_normal, half_way)), n_l, s.coat_n_v, s.coat_alpha) * n_l;
+    }
+  }
+  float n_l = saturate(dot(s.normal, light));
+  if (n_l <= 0) {
+    return output;
+  }
+  float n_h = saturate(dot(s.normal, half_way));
+  if (any(s.sheen > 0)) {
+    output.gloss += s.sheen * (fibres(n_h, n_l, s.n_v, s.sheen_alpha) * n_l * below);
+    below *= s.below_sheen;
+  }
   float3 fresnel = s.specular + (1 - s.specular) * pow(1 - l_h, 5);
-  return (s.diffuse / pi * (1 - fresnel) + distribution * shadowing * fresnel) * n_l;
+  output.diffuse = (1 - fresnel) * (n_l / pi * below);
+  output.gloss += fresnel * (mirrors(n_h, n_l, s.n_v, s.alpha) * n_l * below);
+  return output;
 }
 
 float sun_visibility(float3 world, float3 normal, float depth)
@@ -224,6 +287,27 @@ float sun_visibility(float3 world, float3 normal, float depth)
   light /= 9;
   float end = frame.cascade_ends[cascade_count - 1];
   return lerp(light, 1, smoothstep(0.9 * end, end, depth));
+}
+
+// The light of the sun that comes out again on the other side of something thin, such as an ear. The shadow map knows
+// how thick it is there.
+float3 sun_through(Material material, float3 world, float3 normal, float depth)
+{
+  float facing = -dot(normal, frame.sun_direction);
+  if (facing <= 0 || !frame.shadows || depth >= frame.cascade_ends[cascade_count - 1]) {
+    return 0;
+  }
+  uint cascade = 0;
+  while (depth >= frame.cascade_ends[cascade]) {
+    ++cascade;
+  }
+  float texel = frame.cascade_texels[cascade];
+  float3 clip = mul(frame.cascades[cascade], float4(world - normal * texel, 1)).xyz;
+  Texture2DArray<float> map = ResourceDescriptorHeap[frame.shadow_map];
+  float entry = map.SampleLevel(linear_clamp, float3(clip.xy * float2(0.5, -0.5) + 0.5, cascade), 0);
+  float thick = max(entry - clip.z, 0) / length(frame.cascades[cascade][2].xyz) + texel;
+  float3 reach = max(material.scatter, 1e-6);
+  return (0.25 * exp(-thick / reach) + 0.75 * exp(-thick / (3 * reach))) * facing / pi;
 }
 
 float light_visibility(Light source, float3 world, float3 normal, float3 apart, float distance)
@@ -365,6 +449,53 @@ void measure_detail(uint material, float2 uv)
   }
 }
 
+// What a surface mirrors from one direction.
+float3 mirrored_light(
+  float3 world,
+  float3 normal,
+  float3 flat,
+  float3 way,
+  float roughness,
+  float open,
+  float3 around,
+  float2 pixel,
+  float depth)
+{
+  float3 mirrored = 0;
+  if (frame.environment != no_index) {
+    mirrored = environment_color(way, roughness) * open;
+  } else {
+    mirrored = lerp(sky_color(way) * open, around, roughness);
+  }
+  float smooth_enough = 1 - smoothstep(0.25, 0.5, roughness);
+  float4 seen = 0;
+  if (frame.mirrors && smooth_enough > 0) {
+    seen = trace_picture(world, normal, way, pixel);
+  }
+#ifdef TRACED
+  // Rays find what the picture does not show.
+  if (frame.ray_scene != no_index && smooth_enough > 0 && seen.a < 1) {
+    uint seed = scramble(uint(pixel.x) + scramble(uint(pixel.y) + scramble(frame.step)));
+    // Normal maps may point a ray into the surface itself.
+    float3 out_way = normalize(way + flat * max(0.02 - dot(way, flat), 0));
+    float4 found = trace_scene(world + flat * (0.002 * depth + 0.005), out_way, true, seed);
+    if (found.a == 0 && frame.environment != no_index) {
+      found.rgb = environment_color(way, roughness);
+    }
+    seen = float4(lerp(found.rgb, seen.rgb, seen.a), 1);
+  }
+#endif
+  return lerp(mirrored, seen.rgb, seen.a * smooth_enough);
+}
+
+// The fit by Brian Karis for how much of its surroundings a surface mirrors: a part for its colour, and one for white.
+float2 mirrored_part(float roughness, float n_v)
+{
+  float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
+  float a = min(r.x * r.x, exp2(-9.28 * n_v)) * r.x + r.y;
+  return float2(-1.04, 1.04) * a + r.zw;
+}
+
 // Depth is known by now, and the measuring must not delay its test.
 [earlydepthstencil]
 Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
@@ -376,7 +507,8 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
   }
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Material material = materials[input.material];
-  float3 normal = normalize(input.normal) * (front ? 1 : -1);
+  float3 flat = normalize(input.normal) * (front ? 1 : -1);
+  float3 normal = flat;
   float3 view = normalize(frame.camera - input.world);
   Place place = place_at(input.uv);
   float sun_left = cloud_light(input.world);
@@ -440,16 +572,34 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
     }
   }
   roughness = clamp(roughness, 0.045, 1);
+  float3 inner_color = color.rgb * (1 - metalness);
   Shading s;
   s.normal = normal;
   s.view = view;
-  s.diffuse = color.rgb * (1 - metalness);
   s.specular = lerp(0.04, color.rgb, metalness);
   s.alpha = roughness * roughness;
   s.n_v = max(abs(dot(normal, s.view)), 1e-4);
+  float coat_roughness = clamp(material.coat_roughness, 0.045, 1);
+  s.coat_normal = flat;
+  s.coat = material.coat;
+  s.coat_alpha = coat_roughness * coat_roughness;
+  s.coat_n_v = max(abs(dot(flat, s.view)), 1e-4);
+  float sheen_roughness = clamp(material.sheen_roughness, 0.3, 1);
+  float sheen_part = any(material.sheen > 0) ? fibres_of_all(s.n_v, sheen_roughness) : 0;
+  s.sheen = material.sheen;
+  s.sheen_alpha = sheen_roughness * sheen_roughness;
+  s.below_sheen = 1 - saturate(max(s.sheen.r, max(s.sheen.g, s.sheen.b)) * sheen_part);
 
+  // Light that gets in and out again stays apart, because in skin it comes out somewhere else.
   float3 light = emission;
-  light += reflect_light(s, frame.sun_direction) * frame.sun_color * sun_left * sun_visibility(input.world, normal, depth);
+  float3 inside = 0;
+  Reflected sun = reflect_light(s, frame.sun_direction);
+  float sun_shows = sun_left * sun_visibility(input.world, normal, depth);
+  light += sun.gloss * frame.sun_color * sun_shows;
+  inside += sun.diffuse * frame.sun_color * sun_shows;
+  if (any(material.scatter > 0)) {
+    inside += sun_through(material, input.world, normal, depth) * frame.sun_color * sun_left;
+  }
 
   if (frame.light_count) {
     StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
@@ -469,7 +619,9 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
         if (strength > 0 && source.shadow != no_index) {
           strength *= light_visibility(source, input.world, normal, apart, sqrt(square));
         }
-        light += reflect_light(s, direction) * source.color * strength;
+        Reflected reflected = reflect_light(s, direction);
+        light += reflected.gloss * source.color * strength;
+        inside += reflected.diffuse * source.color * strength;
       }
     }
   }
@@ -486,40 +638,41 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
     float4 bounced = bounced_light(input.position.xy / frame.size, input.world, normal);
     around = lerp(around, bounced.rgb * surface.r, bounced.a);
   }
-  float3 way = reflect(-s.view, normal);
-  float3 mirrored = 0;
-  if (frame.environment != no_index) {
-    mirrored = environment_color(way, roughness) * open;
-  } else {
-    mirrored = lerp(sky_color(way) * open, around, roughness);
+  float2 pixel = input.position.xy;
+  float coat_part = s.coat > 0 ? coat_strength(s.coat, s.coat_n_v) : 0;
+  float below = (1 - coat_part) * s.below_sheen;
+  float3 mirrored = mirrored_light(
+    input.world, normal, flat, reflect(-s.view, normal), roughness, open, around, pixel, depth);
+  float2 part = mirrored_part(roughness, s.n_v);
+  light += (s.specular * part.x + part.y) * mirrored * below;
+  light += s.sheen * around * (sheen_part * (1 - coat_part));
+  inside += around * below;
+  if (s.coat > 0) {
+    float3 coat_mirrored = mirrored_light(
+      input.world, flat, flat, reflect(-s.view, flat), coat_roughness, open, around, pixel, depth);
+    float2 share = mirrored_part(coat_roughness, s.coat_n_v);
+    light += s.coat * (0.04 * share.x + share.y) * coat_mirrored;
   }
-  float smooth_enough = 1 - smoothstep(0.25, 0.5, roughness);
-  float4 seen = 0;
-  if (frame.mirrors && smooth_enough > 0) {
-    seen = trace_picture(input.world, normal, way, input.position.xy);
-  }
-#ifdef TRACED
-  // Rays find what the picture does not show.
-  if (frame.ray_scene != no_index && smooth_enough > 0 && seen.a < 1) {
-    uint seed = scramble(uint(input.position.x) + scramble(uint(input.position.y) + scramble(frame.step)));
-    // Normal maps may point a ray into the surface itself.
-    float3 flat = normalize(input.normal) * (front ? 1 : -1);
-    float3 out_way = normalize(way + flat * max(0.02 - dot(way, flat), 0));
-    float4 found = trace_scene(input.world + flat * (0.002 * depth + 0.005), out_way, true, seed);
-    if (found.a == 0 && frame.environment != no_index) {
-      found.rgb = environment_color(way, roughness);
-    }
-    seen = float4(lerp(found.rgb, seen.rgb, seen.a), 1);
+
+  Pixel output;
+  float distance = length(frame.camera - input.world);
+#ifdef SKIN
+  output.inside = 0;
+  output.skin = 0;
+  if (any(material.scatter > 0)) {
+    // Haze in front of it only comes once, with the rest of the light.
+    float clear = (through_fog(1, -s.view, distance) - through_fog(0, -s.view, distance)).r;
+    uint3 packed = uint3(sqrt(saturate(inner_color)) * float3(2047, 2047, 1023) + 0.5);
+    output.inside = float4(inside * clear, 1);
+    output.skin = uint2(input.material + 1, packed.r | packed.g << 11 | packed.b << 22);
+    inside = 0;
   }
 #endif
-  mirrored = lerp(mirrored, seen.rgb, seen.a * smooth_enough);
-  // The fit by Brian Karis for how much of that a surface reflects.
-  float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
-  float a = min(r.x * r.x, exp2(-9.28 * s.n_v)) * r.x + r.y;
-  float2 fit = float2(-1.04, 1.04) * a + r.zw;
-  light += s.diffuse * around + (s.specular * fit.x + fit.y) * mirrored;
-  light = through_fog(light, -s.view, length(frame.camera - input.world));
-  Pixel output;
+  light = through_fog(light + inner_color * inside, -s.view, distance);
+  if (material.flags & blended) {
+    float4 clouds = clouds_before(input.world);
+    light = light * clouds.a + clouds.rgb;
+  }
   output.light = float4(light, color.a);
   output.motion = (input.now.xy / input.now.z - input.last.xy / input.last.z) * float2(0.5, -0.5);
   return output;

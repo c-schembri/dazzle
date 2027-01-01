@@ -88,7 +88,7 @@ struct FrameData {
   f32 cloud_reach;
   f32 cloud_bottom;
   f32 cloud_darkness;
-  u32 unused;
+  f32 cloud_top;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
 
@@ -174,6 +174,11 @@ struct GpuMesh {
 
 constexpr u32 cutout_flag = 1;
 constexpr u32 two_sided_flag = 2;
+constexpr u32 blended_flag = 4;
+
+/// What rays can choose between: what hides everything behind it, and what does not.
+constexpr u8 solid_mask = 1;
+constexpr u8 see_through_mask = 2;
 
 struct GpuMaterial {
   std::array<f32, 4> color{};
@@ -188,6 +193,11 @@ struct GpuMaterial {
   u32 flags = 0;
   u32 height_map = 0;
   f32 height = 0;
+  f32 coat = 0;
+  f32 coat_roughness = 0;
+  Vec3 sheen;
+  f32 sheen_roughness = 0;
+  Vec3 scatter;
 };
 
 struct GpuDecal {

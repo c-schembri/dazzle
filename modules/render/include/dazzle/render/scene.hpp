@@ -60,7 +60,7 @@ enum class Surface : u8 {
   solid,
   /// Holes where alpha is below MaterialDesc::cutoff.
   cutout,
-  /// Mixed with what is behind it. Casts no shadow.
+  /// Mixed with what is behind it. Casts no shadow, and shows no scattering. Rays go through up to four of them.
   blended,
 };
 
@@ -83,6 +83,22 @@ struct MaterialDesc {
   Texture height_map;
   /// How deep black lies, as a part of the width of the texture.
   f32 height = 0.03f;
+  /// How much of a clear layer lies on top, from 0 to 1, as on painted cars and wet or varnished things. It mirrors on
+  /// its own, and follows the surface without its normal map.
+  f32 clear_coat = 0;
+  f32 clear_coat_roughness = 0.05f;
+  /// Colour of fibres that stand up from cloth and catch light at flat angles. Black means none. Try the colour of the
+  /// cloth, or a lighter one for velvet.
+  Vec3 sheen;
+  /// From 0.3 to 1. Smaller keeps it closer to the edges.
+  f32 sheen_roughness = 0.5f;
+  /// Metres within which most of the light that gets in comes out again, for skin, wax and marble. About 0.004 suits
+  /// skin. Zero means that it comes out where it got in. The sun also shines through thin parts, if it casts shadows.
+  /// Light spreads only between places that the picture shows, so very wide scattering comes out too dark at edges.
+  /// Blended surfaces ignore it.
+  f32 scatter_distance = 0;
+  /// How far each colour gets, as a part of that distance. This is for skin.
+  Vec3 scatter_color{1, 0.37f, 0.19f};
   Surface surface = Surface::solid;
   f32 cutoff = 0.5f;
   /// Show the back of triangles too. Cutouts always do.
@@ -184,8 +200,8 @@ struct Sky {
   f32 environment_turn = 0;
 };
 
-/// A layer of clouds that the sun and the sky light. They are always behind every surface, so nothing can fly into
-/// them. Mirrors and bounced light show a sky without them.
+/// A layer of clouds that the sun and the sky light. The camera and everything else may be in front of them, among them
+/// or above. Mirrors and bounced light show a sky without them.
 struct Clouds {
   /// About how much of the sky they fill, from 0 to 1. Zero means none.
   f32 cover = 0;

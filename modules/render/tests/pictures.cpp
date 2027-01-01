@@ -213,3 +213,85 @@ TEST_CASE("the shadows of clouds on land look as they did")
   };
   compare(settle(studio, scene, 32), "land");
 }
+
+TEST_CASE("paint, velvet, skin and wax look as they did")
+{
+  Studio studio(RendererOptions{});
+  auto shape = ball(64, 128);
+  auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices});
+  MaterialDesc looks[] = {
+    {.color = {0.5f, 0.02f, 0.02f, 1}, .roughness = 0.45f, .metalness = 0.8f, .clear_coat = 1},
+    {.color = {0.05f, 0.03f, 0.2f, 1}, .roughness = 1, .sheen = {0.5f, 0.45f, 0.9f}, .sheen_roughness = 0.45f},
+    {.color = {0.85f, 0.58f, 0.45f, 1}, .roughness = 0.45f, .scatter_distance = 0.25f},
+    {.color = {0.9f, 0.8f, 0.55f, 1}, .roughness = 0.3f, .scatter_distance = 0.5f, .scatter_color = {1, 0.8f, 0.5f}},
+  };
+  std::vector<Instance> instances{
+    {studio.cube,
+      studio.material({.color = {0.4f, 0.4f, 0.4f, 1}, .roughness = 0.6f}),
+      transform({0, -1, -8}, {}, {12, 1, 12})}};
+  for (u32 i = 0; i < 4; ++i) {
+    auto x = i % 2 ? 1.15f : -1.15f;
+    auto z = i < 2 ? -6.5f : -4.2f;
+    instances.push_back({mesh, studio.material(looks[i]), transform({x, 1, z})});
+  }
+  Scene scene{
+    .camera = {.position = {0, 3.6f, 0}, .rotation = look_at({0, 3.6f, 0}, {0, 0.9f, -5.2f}), .field_of_view = 0.85f},
+    .instances = instances,
+    .sun = {.direction = normalize({1, 0.7f, 0.1f}), .intensity = 3, .shadow_distance = 20},
+  };
+  compare(settle(studio, scene), "showroom");
+}
+
+TEST_CASE("a flight among clouds looks as it did")
+{
+  Studio studio(RendererOptions{});
+  auto shape = ball();
+  auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices});
+  auto red = studio.material({.color = {0.8f, 0.1f, 0.05f, 1}, .roughness = 0.4f});
+  auto glass = studio.material({.color = {0.1f, 0.5f, 0.9f, 0.5f}, .roughness = 0.2f, .surface = Surface::blended});
+  auto land = studio.material({.color = {0.25f, 0.4f, 0.15f, 1}, .roughness = 1});
+  Instance instances[] = {
+    {studio.cube, land, transform({0, -1, 0}, {}, {30000, 1, 30000})},
+    {mesh, red, transform({-60, 2580, -200}, {}, {20, 20, 20})},
+    {mesh, glass, transform({30, 2570, -180}, {}, {20, 20, 20})},
+    {mesh, red, transform({350, 2500, -1100}, {}, {110, 110, 110})},
+    {mesh, glass, transform({-400, 2350, -1200}, {}, {110, 110, 110})},
+  };
+  Vec3 eye{0, 2600, 0};
+  Scene scene{
+    .camera = {.position = eye, .rotation = look_at(eye, {0, 2450, -1000}), .field_of_view = 1},
+    .instances = instances,
+    .sun = {.direction = normalize({0.7f, 0.6f, 0.3f}), .intensity = 3, .shadows = false},
+    .clouds = {.cover = 0.5f},
+  };
+  compare(settle(studio, scene), "flight");
+}
+
+TEST_CASE("see-through things in mirrors look as they did")
+{
+  Studio studio(RendererOptions{.ray_traced_reflections = true});
+  if (!studio.device->capabilities().inline_ray_tracing) {
+    return;
+  }
+  auto shape = ball(64, 128);
+  auto mesh = studio.mesh({.vertices = shape.vertices, .indices = shape.indices});
+  auto mirror = studio.material({.color = {0.9f, 0.9f, 0.9f, 1}, .roughness = 0.05f, .metalness = 1});
+  auto green = studio.material({.color = {0.1f, 0.7f, 0.2f, 1}, .roughness = 0.6f});
+  auto blue = studio.material({.color = {0.1f, 0.3f, 0.9f, 0.4f}, .roughness = 0.1f, .surface = Surface::blended});
+  auto orange = studio.material({.color = {1, 0.4f, 0.05f, 0.5f}, .roughness = 0.1f, .surface = Surface::blended});
+  // A mirror on a wall shows what stands behind the camera.
+  Instance instances[] = {
+    {studio.cube, studio.white, transform({0, -2, 0}, {}, {12, 1, 12})},
+    {studio.cube, mirror, transform({0, 1, -5}, {}, {3, 2, 0.1f})},
+    {mesh, green, transform({0, 0.5f, 5}, {}, {1, 1, 1})},
+    {mesh, blue, transform({-0.9f, 0.5f, 3.5f}, {}, {0.9f, 0.9f, 0.9f})},
+    {studio.cube, orange, transform({0.9f, 0.5f, 3}, {}, {0.7f, 1, 0.05f})},
+    {mesh, blue, transform({1.2f, 0, -3.5f}, {}, {0.5f, 0.5f, 0.5f})},
+  };
+  Scene scene{
+    .camera = {.position = {0, 1, 0}, .rotation = look_at({0, 1, 0}, {0, 0.7f, -5}), .field_of_view = 0.9f},
+    .instances = instances,
+    .sun = {.direction = normalize({0.5f, 1, -0.4f}), .intensity = 3},
+  };
+  compare(settle(studio, scene), "glass");
+}

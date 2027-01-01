@@ -1861,3 +1861,319 @@ TEST_CASE("rays hit what joints move, and pass through holes")
   instances[2].material = studio.white;
   CHECK(shown(settle(), camera, image(0), 1) < 40);
 }
+
+namespace {
+
+/// Undo the srgb curve. Light of a single colour that is not too bright comes through tone mapping as it was.
+f32 linear(i32 value)
+{
+  auto v = static_cast<f32>(value) / 255;
+  return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+} // namespace
+
+TEST_CASE("rays go through what is see-through, and mix its light in order")
+{
+  auto options = Studio::plain;
+  options.antialiasing = true;
+  options.ray_traced_reflections = true;
+  Studio studio(options);
+  if (!studio.device->capabilities().inline_ray_tracing) {
+    return;
+  }
+  auto floor = studio.material({.color = {0.9f, 0.9f, 0.9f, 1}, .roughness = 0.05f, .metalness = 1});
+  auto lamp = studio.material({.color = {0, 0, 0, 1}, .emission = {0.6f, 0, 0}});
+  MaterialDesc pane{.color = {0, 0, 0, 0.5f}, .surface = Surface::blended};
+  auto dark = studio.material(pane);
+  pane.two_sided = true;
+  auto dark_inside = studio.material(pane);
+  pane.two_sided = false;
+  pane.emission = {0, 0.6f, 0};
+  auto green = studio.material(pane);
+  auto shape = box();
+  std::vector<SkinVertex> skin(shape.vertices.size());
+  auto figure = studio.mesh({.vertices = shape.vertices, .indices = shape.indices, .skin = skin});
+  // The camera sees the lamp only in the floor, and panes stand between the two.
+  auto stand = [](f32 z) {
+    return transform({0, 2.5f, z}, {}, {1, 1.2f, 0.01f});
+  };
+  std::vector<Instance> instances{
+    {studio.cube, floor, transform({0, -1, -10}, {}, {20, 1, 20})},
+    {studio.cube, lamp, transform({0, 3, -6}, {}, {0.5f, 0.5f, 0.5f})},
+  };
+  Scene scene{
+    .camera = {.position = {0, 2, 0}, .rotation = look_at({0, 2, 0}, {0, 0, -4}), .field_of_view = 1},
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  auto camera = detail::camera_view(scene.camera, 1);
+  auto mirrored = [&](std::initializer_list<Instance> panes) {
+    auto shown_now = instances;
+    shown_now.insert(shown_now.end(), panes.begin(), panes.end());
+    scene.instances = shown_now;
+    scene.cut = true;
+    Picture picture;
+    for (u32 i = 0; i < 8; ++i) {
+      picture = studio.draw(scene);
+      scene.cut = false;
+    }
+    Vec3 place{0, -3, -5.5f};
+    return std::array{linear(shown(picture, camera, place, 0)), linear(shown(picture, camera, place, 1))};
+  };
+  auto alone = mirrored({})[0];
+  CHECK(alone > 0.3f);
+  // A box shows only its front, unless its material shows both sides.
+  CHECK(mirrored({{studio.cube, dark, stand(-5)}})[0] / alone == doctest::Approx(0.5).epsilon(0.05));
+  CHECK(mirrored({{studio.cube, dark_inside, stand(-5)}})[0] / alone == doctest::Approx(0.25).epsilon(0.05));
+  // What is behind the lamp does not count.
+  CHECK(mirrored({{studio.cube, dark, stand(-7)}})[0] / alone == doctest::Approx(1).epsilon(0.02));
+  for (bool green_first : {true, false}) {
+    CAPTURE(green_first);
+    auto both = mirrored(
+      {{studio.cube, green_first ? green : dark, stand(-4.6f)}, {studio.cube, green_first ? dark : green, stand(-5)}});
+    CHECK(both[0] / alone == doctest::Approx(0.25).epsilon(0.05));
+    CHECK(both[1] / alone == doctest::Approx(green_first ? 0.5 : 0.25).epsilon(0.05));
+  }
+  // One that joints carry away.
+  Transform joint = transform({8, 0, 0});
+  Instance moved{figure, dark, stand(-5)};
+  CHECK(mirrored({moved})[0] / alone == doctest::Approx(0.5).epsilon(0.05));
+  moved.joints = std::span(&joint, 1);
+  CHECK(mirrored({moved})[0] / alone == doctest::Approx(1).epsilon(0.02));
+  // Seen in front of nothing but the sky.
+  instances.pop_back();
+  // The sun shines on the side that the mirror sees, and not on the back of the other one.
+  pane.emission = {};
+  pane.color = {0, 1, 0, 1};
+  auto block = studio.material(pane);
+  scene.sun = {.direction = {0, 0, 1}, .intensity = 1.5f, .shadows = false};
+  auto thick = transform({0, 2.5f, -6}, {}, {1, 1.2f, 1});
+  CHECK(mirrored({{studio.cube, block, thick}})[1] > 0.3f);
+  scene.sun.direction = {0, 0, -1};
+  CHECK(mirrored({{studio.cube, block, thick}})[1] < 0.02f);
+  scene.sun.intensity = 0;
+  CHECK(mirrored({{studio.cube, green, stand(-5)}})[1] / alone == doctest::Approx(0.5).epsilon(0.05));
+  CHECK(mirrored({})[1] == 0);
+}
+
+TEST_CASE("the camera flies through clouds, which hide what is behind them")
+{
+  Studio studio;
+  MaterialDesc desc{.color = {0, 0, 0, 1}, .roughness = 1, .emission = {0.6f, 0, 0}};
+  auto solid = studio.material(desc);
+  desc.surface = Surface::blended;
+  auto see_through = studio.material(desc);
+  Instance wall{studio.cube, solid};
+  // Nothing lights the clouds, so they only take light away.
+  Scene scene{
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+    .clouds = {.cover = 1, .density = 0.01f},
+  };
+  auto settle = [&] {
+    scene.cut = true;
+    Picture picture;
+    for (u32 i = 0; i < 6; ++i) {
+      picture = studio.draw(scene);
+      scene.cut = false;
+    }
+    return linear(picture.at(0.5f, 0.5f, 0));
+  };
+  enum class Kind {
+    solid,
+    blended,
+    particle,
+  };
+  // A wall at a distance straight ahead.
+  auto look = [&](Vec3 eye, Vec3 way, f32 distance, Kind kind = Kind::solid) {
+    scene.camera = {.position = eye, .rotation = look_at({}, way), .field_of_view = 0.3f};
+    auto place = eye + way * distance;
+    auto size = distance * 0.3f;
+    wall.material = kind == Kind::solid ? solid : see_through;
+    wall.transform = transform(place + way * 0.1f, scene.camera.rotation, {size, size, 0.1f});
+    Particle particle{.position = place, .size = size, .color = {0.6f, 0, 0, 1}};
+    scene.instances = std::span(&wall, kind == Kind::particle ? 0 : 1);
+    scene.particles = std::span(&particle, kind == Kind::particle ? 1 : 0);
+    auto light = settle();
+    scene.particles = {};
+    return light;
+  };
+  Vec3 ahead{0, 0, -1};
+  Vec3 down = normalize({0, -1, -0.01f});
+  Vec3 up = normalize({0, 1, -0.01f});
+  Vec3 among{0, 2200, 0};
+  auto cover = scene.clouds.cover;
+  scene.clouds.cover = 0;
+  auto full = look(among, ahead, 100);
+  scene.clouds.cover = cover;
+  CHECK(full == doctest::Approx(0.6).epsilon(0.03));
+  f32 last = full;
+  for (f32 distance : {5.0f, 60.0f, 200.0f}) {
+    CAPTURE(distance);
+    auto light = look(among, ahead, distance);
+    CHECK(light < last);
+    last = light;
+    // Thinner than the density at most, and everything see-through fades just as what is solid.
+    CHECK(light > full * std::exp(-0.011f * distance) - 0.02f);
+    CHECK(std::abs(look(among, ahead, distance, Kind::blended) - light) < 0.03f);
+    CHECK(std::abs(look(among, ahead, distance, Kind::particle) - light) < 0.03f);
+  }
+  CHECK(last < 0.35f * full);
+  CHECK(look(among, ahead, 2500) < 0.01f);
+
+  // From above and below, only what is on the other side is hidden.
+  Vec3 above{0, 5000, 0};
+  Vec3 below{0, 10, 0};
+  for (auto kind : {Kind::solid, Kind::blended, Kind::particle}) {
+    CAPTURE(static_cast<int>(kind));
+    CHECK(look(above, down, 1000, kind) == doctest::Approx(full).epsilon(0.02));
+    CHECK(look(above, down, 4500, kind) < 0.02f);
+    CHECK(look(below, up, 1000, kind) == doctest::Approx(full).epsilon(0.02));
+    CHECK(look(below, up, 4500, kind) < 0.02f);
+    CHECK(look(below, ahead, 300, kind) == doctest::Approx(full).epsilon(0.02));
+  }
+
+  // The higher in the clouds, the more sun, and above them all of it.
+  scene.sun = {.direction = normalize({0.3f, 1, 0.2f}), .color = {1, 0, 0}, .intensity = 2, .shadows = false};
+  scene.clouds.density = 0.002f;
+  auto lit = [&](f32 height) {
+    wall = {studio.cube, studio.white, transform({0, height - 1, 0}, {}, {4, 1, 4})};
+    scene.instances = std::span(&wall, 1);
+    scene.camera = {.position = {0, height + 2, 0}, .rotation = look_at({0, 2, 0}, {0, 0, -0.1f})};
+    return settle();
+  };
+  auto ground = lit(100);
+  auto lower = lit(2100);
+  auto upper = lit(2900);
+  auto free = lit(4000);
+  scene.clouds.cover = 0;
+  CHECK(free == doctest::Approx(lit(4000)).epsilon(0.02));
+  CHECK(ground < lower);
+  CHECK(lower < upper);
+  CHECK(upper < free);
+}
+
+TEST_CASE("coats, cloth and skin send on light as they should")
+{
+  Studio studio;
+  auto round = ball(64, 128);
+  auto mesh = studio.mesh({.vertices = round.vertices, .indices = round.indices});
+  Vec3 even{0.5f, 0, 0};
+  Instance thing{mesh, studio.white, transform({0, 0, -4})};
+  Scene scene{
+    .camera = {.field_of_view = 0.6f},
+    .instances = std::span(&thing, 1),
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {even, even, even},
+  };
+  auto draw = [&](const MaterialDesc &desc) {
+    thing.material = studio.material(desc);
+    auto picture = studio.draw(scene);
+    studio.renderer().destroy(thing.material);
+    return picture;
+  };
+  // Parts of the radius from the middle of the ball.
+  auto at = [](const Picture &picture, f32 x, u32 channel = 0) {
+    return linear(picture.at(0.5f + x * 0.41f, 0.5f, channel));
+  };
+
+  // Under an even sky nothing may send on more than it gets, and white must not lose much.
+  MaterialDesc white{.color = {1, 1, 1, 1}, .roughness = 0.6f};
+  auto coated = white;
+  coated.clear_coat = 1;
+  auto velvet = white;
+  velvet.sheen = {1, 1, 1};
+  auto skin = white;
+  skin.scatter_distance = 0.1f;
+  auto everything = coated;
+  everything.sheen = {1, 1, 1};
+  everything.scatter_distance = 0.1f;
+  for (auto &desc : {white, coated, velvet, skin, everything}) {
+    CAPTURE(desc.clear_coat);
+    CAPTURE(desc.sheen.x);
+    CAPTURE(desc.scatter_distance);
+    auto picture = draw(desc);
+    for (f32 x : {0.0f, 0.4f, 0.7f, 0.9f}) {
+      CAPTURE(x);
+      CHECK(at(picture, x) < 0.53f);
+      CHECK(at(picture, x) > 0.4f);
+    }
+  }
+
+  // A coat mirrors the sun even where the surface below is rough and black.
+  scene.sky = {black, black, black};
+  scene.sun = {.direction = {0, 0, 1}, .color = {1, 0, 0}, .intensity = 1, .shadows = false};
+  MaterialDesc coal{.color = {0, 0, 0, 1}, .roughness = 1};
+  CHECK(at(draw(coal), 0) < 0.05f);
+  coal.clear_coat = 1;
+  CHECK(at(draw(coal), 0) > 0.7f);
+  CHECK(at(draw(coal), 0.5f) < 0.05f);
+  // Fibres do the opposite, and shine where the surface turns away.
+  coal.clear_coat = 0;
+  coal.sheen = {1, 1, 1};
+  coal.sheen_roughness = 0.4f;
+  auto cloth = draw(coal);
+  CHECK(at(cloth, 0) < 0.06f);
+  CHECK(at(cloth, 0.9f) > at(cloth, 0) + 0.06f);
+
+  // In skin, light goes past the edge of the shadow, and red the farthest.
+  scene.sun = {.direction = {1, 0, 0}, .color = {1, 1, 1}, .intensity = 1.5f, .shadows = false};
+  MaterialDesc plain{.color = {0.8f, 0.8f, 0, 1}, .roughness = 1};
+  auto hard = draw(plain);
+  plain.scatter_distance = 0.4f;
+  plain.scatter_color = {1, 0.3f, 0};
+  auto soft = draw(plain);
+  CHECK(at(hard, -0.12f) < 0.001f);
+  CHECK(at(soft, -0.12f) > 0.01f);
+  CHECK(at(soft, -0.12f) > at(soft, -0.12f, 1) * 1.5f);
+  // It only moves, and a colour that does not spread stays where it was.
+  auto sum = [](const Picture &picture) {
+    f32 out = 0;
+    for (auto pixel : picture.pixels) {
+      out += linear(static_cast<i32>(pixel & 255));
+    }
+    return out;
+  };
+  CHECK(sum(soft) == doctest::Approx(sum(hard)).epsilon(0.1));
+  plain.scatter_color = {0, 1, 0};
+  auto green = draw(plain);
+  for (f32 x : {-0.12f, 0.15f, 0.5f}) {
+    CAPTURE(x);
+    CHECK(std::abs(at(green, x) - at(hard, x)) < 0.01f);
+  }
+
+  // It does not reach things next to it that are not skin.
+  Instance neighbours[] = {
+    {studio.cube, studio.white, transform({-1, 0, -5})},
+    {studio.cube, studio.material({.color = {1, 0, 0, 1}, .roughness = 1}), transform({1, 0, -5})},
+  };
+  scene.instances = neighbours;
+  scene.sun.direction = {0, 0, 1};
+  auto before = studio.draw(scene);
+  neighbours[1].material = studio.material({.color = {1, 0, 0, 1}, .roughness = 1, .scatter_distance = 0.4f});
+  auto after = studio.draw(scene);
+  for (f32 x : {0.3f, 0.45f, 0.49f}) {
+    CAPTURE(x);
+    CHECK(std::abs(before.at(x, 0.5f, 1) - after.at(x, 0.5f, 1)) <= 1);
+  }
+  // Even light stays even.
+  CHECK(std::abs(before.at(0.75f, 0.5f, 0) - after.at(0.75f, 0.5f, 0)) <= 6);
+
+  // The sun shines through what is thin.
+  scene.sun = {.direction = {0, 0, -1}, .color = {1, 0, 0}, .intensity = 3, .shadow_distance = 8};
+  auto through = [&](f32 thickness, f32 distance) {
+    Instance plate{
+      studio.cube,
+      studio.material({.color = {1, 1, 1, 1}, .roughness = 1, .scatter_distance = distance}),
+      transform({0, 0, -4 - thickness / 2}, {}, {1, 1, thickness / 2}),
+    };
+    scene.instances = std::span(&plate, 1);
+    return linear(studio.draw(scene).at(0.5f, 0.5f, 0));
+  };
+  auto ear = through(0.02f, 0.1f);
+  CHECK(ear > 0.2f);
+  CHECK(through(0.1f, 0.1f) < ear);
+  CHECK(through(1, 0.1f) < 0.01f);
+  CHECK(through(0.02f, 0) < 0.01f);
+}

@@ -9,12 +9,17 @@ dazzle_add_shaders(dazzle_render SOURCE shaders/pyramid.hlsl ENTRIES PyramidCS $
 dazzle_add_shaders(dazzle_render SOURCE shaders/bounce.hlsl ENTRIES BounceCS GatherCS SpreadCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/environment.hlsl ENTRIES UnrollCS HalveCS BlurCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleVS EmitterVS ParticlePS ${shared})
-dazzle_add_shaders(dazzle_render SOURCE shaders/clouds.hlsl ENTRIES CloudNoiseCS CloudsCS CloudShadowCS ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/clouds.hlsl ENTRIES CloudNoiseCS CloudsCS CloudsPS CloudShadowCS CloudVolumeCS
+  ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
   HistogramCS ExposureCS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfaceVS SurfacePS CutoutPS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SUFFIX Traced ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES SKIN=1 SUFFIX Skin ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/surface.hlsl ENTRIES SurfacePS DEFINES TRACED=1 SKIN=1
+  SUFFIX TracedSkin ${shared})
+dazzle_add_shaders(dazzle_render SOURCE shaders/skin.hlsl ENTRIES ScatterPS ${shared})
 dazzle_add_shaders(dazzle_render SOURCE shaders/screen.hlsl ENTRIES ScreenVS SkyPS ToneMapPS ${shared})
 if(DAZZLE_BUILD_TESTS)
   dazzle_add_test(dazzle_render_tests tests/render.cpp ARGUMENTS --last=16)
@@ -26,36 +31,45 @@ if(DAZZLE_BUILD_TESTS)
   # last one has no end.
   set_tests_properties(dazzle_render_tests PROPERTIES LABELS hardware)
   add_test(NAME dazzle_render_software_tests COMMAND dazzle_render_tests --last=16)
-  set(second --first=17 --last=27)
+  set(second --first=17 --last=24)
+  set(clouds --first=25 --last=27)
   set(third --first=28 --last=32)
   set(fourth --first=33 --last=34)
   set(fifth --first=35 --last=39)
-  set(sixth --first=40)
-  foreach(part second third fourth fifth sixth)
+  set(sixth --first=40 --last=40)
+  set(seventh --first=41 --last=41)
+  set(eighth --first=42 --last=42)
+  set(ninth --first=43)
+  foreach(part second clouds third fourth fifth sixth seventh eighth ninth)
     add_test(NAME dazzle_render_${part}_tests COMMAND dazzle_render_tests ${${part}})
     set_tests_properties(dazzle_render_${part}_tests PROPERTIES TIMEOUT 60 LABELS hardware)
     add_test(NAME dazzle_render_${part}_software_tests COMMAND dazzle_render_tests ${${part}})
   endforeach()
-  set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests
+  set_tests_properties(dazzle_render_software_tests dazzle_render_second_software_tests dazzle_render_clouds_software_tests
     dazzle_render_third_software_tests dazzle_render_fourth_software_tests dazzle_render_fifth_software_tests
-    dazzle_render_sixth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+    dazzle_render_sixth_software_tests dazzle_render_seventh_software_tests dazzle_render_eighth_software_tests
+    dazzle_render_ninth_software_tests PROPERTIES TIMEOUT 120 ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
-  dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation*)
+  dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation* --last=5)
   target_link_libraries(dazzle_render_scene_tests PRIVATE dazzle::render)
   target_include_directories(dazzle_render_scene_tests PRIVATE ../gpu/tests)
   target_compile_definitions(dazzle_render_scene_tests PRIVATE
     DAZZLE_TEST_PICTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/pictures")
   dazzle_deploy(dazzle_render_scene_tests WARP)
   add_test(NAME dazzle_render_stress_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
-  add_test(NAME dazzle_render_scene_software_tests COMMAND dazzle_render_scene_tests -tce=simulation*)
+  add_test(NAME dazzle_render_scene_software_tests COMMAND dazzle_render_scene_tests -tce=simulation* --last=5)
+  add_test(NAME dazzle_render_scene_second_tests COMMAND dazzle_render_scene_tests -tce=simulation* --first=6)
+  add_test(NAME dazzle_render_scene_second_software_tests COMMAND dazzle_render_scene_tests -tce=simulation* --first=6)
   add_test(NAME dazzle_render_stress_software_tests COMMAND dazzle_render_scene_tests -tc=simulation*)
-  set_tests_properties(dazzle_render_scene_tests dazzle_render_stress_tests PROPERTIES TIMEOUT 60 LABELS hardware)
-  set_tests_properties(dazzle_render_scene_software_tests dazzle_render_stress_software_tests PROPERTIES TIMEOUT 120
+  set_tests_properties(dazzle_render_scene_tests dazzle_render_scene_second_tests dazzle_render_stress_tests PROPERTIES TIMEOUT 60 LABELS hardware)
+  set_tests_properties(dazzle_render_scene_software_tests dazzle_render_scene_second_software_tests
+    dazzle_render_stress_software_tests PROPERTIES TIMEOUT 120
     ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Start the longest ones first.
-  set_tests_properties(dazzle_render_second_software_tests dazzle_render_third_software_tests
+  set_tests_properties(dazzle_render_clouds_software_tests dazzle_render_third_software_tests
     dazzle_render_fourth_software_tests dazzle_render_fifth_software_tests dazzle_render_sixth_software_tests
-    dazzle_render_scene_software_tests PROPERTIES COST 1000)
+    dazzle_render_seventh_software_tests dazzle_render_eighth_software_tests dazzle_render_scene_software_tests
+    dazzle_render_scene_second_software_tests PROPERTIES COST 1000)
 endif()
