@@ -13,6 +13,9 @@ struct RendererOptions {
   u32 index_limit = 1 << 22;
   /// Texels along the side of each of the four shadow maps of the sun.
   u32 shadow_size = 2048;
+  /// Shadow maps for all other lights together, and the texels along their sides.
+  u32 light_shadows = 24;
+  u32 light_shadow_size = 512;
   /// A coarser level of a mesh is used when it strays by fewer pixels than this.
   f32 level_error = 0.5f;
   /// Smooth edges by blending each picture with earlier ones.
@@ -29,9 +32,9 @@ struct RendererOptions {
 struct RenderStats {
   /// Solid and cutout instances in the scene.
   u32 instances = 0;
-  /// Those that the GPU found in view of the camera.
+  /// Those that the GPU found in view of the camera, and not hidden behind others.
   u32 visible = 0;
-  /// Draws into the shadow maps of the sun.
+  /// Draws into all shadow maps.
   u32 shadow_draws = 0;
 };
 

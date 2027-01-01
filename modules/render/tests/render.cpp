@@ -423,3 +423,111 @@ TEST_CASE("automatic exposure finds a middle grey at any brightness")
   studio.draw(dark);
   CHECK(studio.draw(dark).at(0.5f, 0.5f, 0) > 90);
 }
+
+TEST_CASE("what stands behind a wall is not drawn, and is there at once when the wall goes")
+{
+  Studio studio;
+  auto glow = studio.material({.color = {0, 0, 0, 1}, .emission = {0.5f, 0, 0}});
+  std::vector<Instance> instances;
+  for (u32 i = 0; i < 400; ++i) {
+    auto x = static_cast<f32>(i % 20) - 9.5f;
+    auto y = static_cast<f32>(i / 20) - 9.5f;
+    instances.push_back({studio.cube, glow, transform({x, y, -30}, {}, {0.3f, 0.3f, 0.3f})});
+  }
+  instances.push_back({studio.cube, studio.white, transform({0, 0, -10}, {}, {8, 8, 0.1f})});
+  Scene scene{.instances = instances, .sun = {.intensity = 0, .shadows = false}, .sky = {black, black, black}};
+  auto red = [](const Picture &picture) {
+    u32 out = 0;
+    for (auto pixel : picture.pixels) {
+      out += (pixel & 255) > 30;
+    }
+    return out;
+  };
+  // Even the first picture finds them, because it looks again after drawing the wall.
+  for (u32 i = 0; i < 3; ++i) {
+    CHECK(red(studio.draw(scene)) == 0);
+  }
+  CHECK(studio.renderer().stats().instances == 401);
+  CHECK(studio.renderer().stats().visible == 1);
+
+  instances.pop_back();
+  scene.instances = instances;
+  auto open = red(studio.draw(scene));
+  CHECK(studio.renderer().stats().visible == 400);
+  scene.cut = true;
+  CHECK(red(studio.draw(scene)) == open);
+  CHECK(open > 1000);
+
+  // Walking past the edge of the wall must show exactly what drawing everything shows.
+  instances.push_back({studio.cube, studio.white, transform({0, 0, -10}, {}, {4, 4, 0.1f})});
+  scene.instances = instances;
+  for (u32 i = 0; i < 12; ++i) {
+    scene.camera.position = {static_cast<f32>(i) * 0.7f - 4, 0, 0};
+    scene.cut = false;
+    auto seen = studio.draw(scene);
+    auto visible = studio.renderer().stats().visible;
+    // The wall is new in the first picture, so nothing was known to be hidden.
+    CHECK((i == 0 || visible < 400));
+    scene.cut = true;
+    CHECK(studio.draw(scene).pixels == seen.pixels);
+  }
+}
+
+TEST_CASE("lamps and spotlights cast shadows")
+{
+  Studio studio;
+  Instance instances[] = {
+    {studio.cube, studio.white, transform({0, -1, 0}, {}, {20, 1, 20})},
+    {studio.cube, studio.white, transform({-5, 2, 0}, {}, {0.5f, 0.1f, 0.5f})},
+    {studio.cube, studio.white, transform({5, 2, 0}, {}, {0.5f, 0.1f, 0.5f})},
+  };
+  // Each stands off to the side above a plate, so the camera sees the shadow beside the plate.
+  Light lights[] = {
+    {.position = {-7, 4, 0}, .range = 15, .intensity = 60, .shadows = true},
+    {
+      .position = {7, 4, 0},
+      .range = 15,
+      .intensity = 60,
+      .direction = {-1, -1, 0},
+      .inner_angle = 0.6f,
+      .outer_angle = 0.7f,
+      .shadows = true,
+    },
+  };
+  Scene scene{
+    .camera = {.position = {0, 20, 0}, .rotation = look_at({0, 20, 0}, {}), .field_of_view = 1},
+    .instances = instances,
+    .sun = {.intensity = 0, .shadows = false},
+    .sky = {black, black, black},
+  };
+  // From a lamp 2 above and 2 beside the plate, the shadow falls 2 beyond it on the ground.
+  auto at = [](const Picture &picture, f32 x, f32 z) {
+    return picture.at(0.5f + x / 21.85f, 0.5f + z / 21.85f, 0);
+  };
+  for (u32 i = 0; i < 2; ++i) {
+    CAPTURE(i);
+    auto way = i ? 1.0f : -1.0f;
+    scene.lights = std::span(&lights[i], 1);
+    lights[i].shadows = true;
+    auto dark = studio.draw(scene);
+    CHECK(at(dark, way * 3, 0) == 0);
+    CHECK(at(dark, way * 3, 2) > 60);
+    CHECK(at(dark, way * 5, 1.5f) > 60);
+    lights[i].shadows = false;
+    CHECK(at(studio.draw(scene), way * 3, 0) > 60);
+  }
+  // All six sides of a lamp, without seams on lit ground.
+  lights[0].shadows = true;
+  lights[0].position = {0, 4, 0};
+  scene.lights = std::span(&lights[0], 1);
+  auto lit = studio.draw(scene);
+  lights[0].shadows = false;
+  auto plain = studio.draw(scene);
+  for (f32 angle = 0; angle < 6.28f; angle += 0.1f) {
+    auto x = std::cos(angle) * 4.2f;
+    auto z = std::sin(angle) * 4.2f;
+    if (std::abs(z) > 1.5f) {
+      CHECK(at(lit, x, z) == at(plain, x, z));
+    }
+  }
+}

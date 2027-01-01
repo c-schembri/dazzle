@@ -84,6 +84,9 @@ struct Light {
   /// Half angles in radians, between which the light fades out.
   f32 inner_angle = 0;
   f32 outer_angle = 0;
+  /// A spotlight takes one shadow map of RendererOptions::light_shadows, and any other light takes six. Lights that
+  /// find none left, in the order of the scene, shine without shadows.
+  bool shadows = false;
 };
 
 struct Sun {

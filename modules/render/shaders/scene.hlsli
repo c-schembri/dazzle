@@ -43,7 +43,9 @@ struct FrameData {
   uint occlusion;
   uint auto_exposure;
   float bloom;
-  uint2 padding;
+  // Matrices of the shadows of lights, and their maps.
+  uint light_views;
+  uint light_shadow_map;
 };
 
 ConstantBuffer<FrameData> frame : register(b1);
@@ -88,6 +90,9 @@ struct Light {
   float cos_outer;
   float3 direction;
   float cos_inner;
+  // The first of one or six shadow maps, or no_index.
+  uint shadow;
+  uint point_light;
 };
 
 struct Vertex {

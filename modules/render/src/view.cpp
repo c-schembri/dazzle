@@ -89,6 +89,33 @@ CameraView camera_view(const Camera &camera, f32 aspect)
   return out;
 }
 
+void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out)
+{
+  constexpr f32 near_distance = 0.02f;
+  // A little wider than needed, for the texels around each place.
+  auto margin = 1 + 4 / static_cast<f32>(size);
+  auto add = [&](Vec3 direction, f32 slope) {
+    Camera camera{
+      .position = light.position,
+      .rotation = look_at({}, direction),
+      .field_of_view = 2 * std::atan(slope * margin),
+      .near_distance = near_distance,
+    };
+    out.push_back(camera_view(camera, 1));
+    // Nothing beyond the range matters.
+    auto forward = normalize(direction);
+    out.back().planes[5] = {-forward.x, -forward.y, -forward.z, dot(forward, light.position) + light.range};
+  };
+  if (light.outer_angle > 0) {
+    add(light.direction, std::tan(std::min(light.outer_angle, 1.5f)));
+    return;
+  }
+  Vec3 sides[] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+  for (auto side : sides) {
+    add(side, 1);
+  }
+}
+
 std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect, const Sun &sun, u32 size)
 {
   auto toward = normalize(sun.direction);

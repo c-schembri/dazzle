@@ -1,6 +1,7 @@
 #pragma once
 
 #include <dazzle/render/math.hpp>
+#include <cstddef>
 
 /// The layouts of shaders/scene.hlsli.
 namespace dazzle::detail {
@@ -48,7 +49,8 @@ struct FrameData {
   u32 occlusion;
   u32 auto_exposure;
   f32 bloom;
-  std::array<u32, 2> padding;
+  u32 light_views;
+  u32 light_shadow_map;
 };
 
 static_assert(sizeof(FrameData) % 16 == 0);
@@ -56,7 +58,17 @@ static_assert(sizeof(FrameData) % 16 == 0);
 struct CullView {
   std::array<Vec4, 6> planes;
   f32 level_scale;
+  u32 mode;
+  u32 pyramid;
+  u32 hidden;
+  Matrix pyramid_view;
+  Vec2 pyramid_projection;
+  Vec2 pyramid_size;
+  f32 pyramid_near;
 };
+
+// Matrices begin at a multiple of 16 bytes in HLSL.
+static_assert(offsetof(CullView, pyramid_view) % 16 == 0);
 
 struct GpuInstance {
   Transform transform;
@@ -98,6 +110,8 @@ struct GpuLight {
   f32 cos_outer;
   Vec3 direction;
   f32 cos_inner;
+  u32 shadow;
+  u32 point_light;
 };
 
 } // namespace dazzle::detail

@@ -1,7 +1,7 @@
 #include "scene.hlsli"
 
 struct Constants {
-  // 0 for the camera, and one more than the cascade for the sun.
+  // 0 for the camera, then the cascades of the sun, then the maps of the lights.
   uint view;
 };
 
@@ -35,7 +35,10 @@ Corner SurfaceVS(uint id : SV_VertexID)
   float3x3 turn = (float3x3)instance.transform;
   precise float3 world = mul(instance.transform, float4(vertex.position, 1));
   precise float4 position;
-  if (constants.view) {
+  if (constants.view > cascade_count) {
+    StructuredBuffer<float4x4> views = ResourceDescriptorHeap[frame.light_views];
+    position = mul(views[constants.view - 1 - cascade_count], float4(world, 1));
+  } else if (constants.view) {
     position = mul(frame.cascades[constants.view - 1], float4(world, 1));
   } else {
     position = mul(frame.view_projection, float4(world, 1));
@@ -131,6 +134,37 @@ float sun_visibility(float3 world, float3 normal, float depth)
   return lerp(light, 1, smoothstep(0.9 * end, end, depth));
 }
 
+float light_visibility(Light source, float3 world, float3 normal, float3 apart, float distance)
+{
+  Texture2DArray<float> map = ResourceDescriptorHeap[frame.light_shadow_map];
+  StructuredBuffer<float4x4> views = ResourceDescriptorHeap[frame.light_views];
+  float3 size;
+  map.GetDimensions(size.x, size.y, size.z);
+  uint layer = source.shadow;
+  float wide = 1;
+  if (source.point_light) {
+    float3 away = -apart;
+    float3 a = abs(away);
+    uint axis = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
+    layer += axis * 2 + (away[axis] < 0);
+  } else {
+    wide = sqrt(1 - source.cos_outer * source.cos_outer) / max(source.cos_outer, 0.05);
+  }
+  // Moving off the surface by a texel or two keeps it from shadowing itself.
+  float texel = 2 * wide * distance / size.x;
+  float slope = 1 - saturate(dot(normal, apart / distance));
+  float4 clip = mul(views[layer], float4(world + normal * texel * (1 + 2 * slope), 1));
+  float3 place = clip.xyz / clip.w;
+  float2 uv = place.xy * float2(0.5, -0.5) + 0.5;
+  float light = 0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      light += map.SampleCmpLevelZero(shadow_reversed, float3(uv + float2(x, y) / size.xy, layer), place.z);
+    }
+  }
+  return light / 9;
+}
+
 Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
 {
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
@@ -176,7 +210,11 @@ Pixel SurfacePS(Corner input, bool front : SV_IsFrontFace)
         float window = saturate(1 - pow(square / (source.range * source.range), 2));
         float cone = saturate(
           (dot(-direction, source.direction) - source.cos_outer) / (source.cos_inner - source.cos_outer));
-        light += reflect_light(s, direction) * source.color * (window * window * cone * cone / square);
+        float strength = window * window * cone * cone / square;
+        if (strength > 0 && source.shadow != no_index) {
+          strength *= light_visibility(source, input.world, normal, apart, sqrt(square));
+        }
+        light += reflect_light(s, direction) * source.color * strength;
       }
     }
   }

@@ -21,6 +21,9 @@ struct Cascade {
   f32 end = 0;
 };
 
+/// A light that casts shadows: one view for a spotlight, or one for each side of a cube.
+void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out);
+
 Matrix multiply(const Matrix &a, const Matrix &b);
 
 /// Depth is 1 at the near distance and falls to 0 infinitely far away.

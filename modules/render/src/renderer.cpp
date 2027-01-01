@@ -10,6 +10,7 @@
 #include <GrowCS.h>
 #include <HistogramCS.h>
 #include <OcclusionCS.h>
+#include <PyramidCS.h>
 #include <ScreenVS.h>
 #include <ShrinkCS.h>
 #include <SkyPS.h>
@@ -18,6 +19,7 @@
 #include <SurfaceVS.h>
 #include <ToneMapPS.h>
 #include <algorithm>
+#include <bit>
 
 namespace dazzle {
 
@@ -30,9 +32,9 @@ constexpr Format depth_format = Format::d32_float;
 constexpr Format motion_format = Format::rg16_float;
 /// Each level of the bloom is half as large as the one before.
 constexpr u32 bloom_levels = 6;
-/// The camera and the cascades of the sun, each with instances that show one side and instances that show both.
-constexpr u32 view_count = 1 + cascade_count;
-constexpr u32 count_bytes = view_count * 2 * sizeof(u32);
+/// The camera and the cascades of the sun. The maps of other lights come after them, and last of all what the camera
+/// turns out to see after a second look.
+constexpr u32 sun_views = 1 + cascade_count;
 /// No device prepares more frames ahead than this.
 constexpr u64 frame_delay = 4;
 
@@ -55,6 +57,7 @@ struct OldMesh {
 
 struct Pipelines {
   Pipeline cull;
+  Pipeline pyramid;
   Pipeline clusters;
   Pipeline occlusion;
   Pipeline smooth;
@@ -125,6 +128,15 @@ struct Renderer::Impl {
   Texture shadow_map;
   Buffer histogram;
   Buffer exposure;
+  Texture light_shadow_map;
+  /// One number for each instance: whether the first look found it hidden.
+  Buffer hidden;
+  u32 hidden_limit = 0;
+  /// The farthest depth in ever larger blocks of the picture.
+  Texture pyramid;
+  TextureDesc pyramid_desc;
+  CameraView last_camera;
+  f32 last_near = 0;
 
   /// The last picture before tone mapping, and room for the next.
   std::array<Texture, 2> history;
@@ -146,6 +158,7 @@ struct Renderer::Impl {
   struct Counted {
     Readback readback;
     u32 instances = 0;
+    u32 last_view = 0;
   };
 
   std::vector<Counted> counted;
@@ -159,7 +172,15 @@ struct Renderer::Impl {
   ~Impl();
   Result<void> open();
   Result<void> make_pipelines();
-  Result<void> reserve_arguments(u32 count);
+
+  /// With instances that show one side and instances that show both.
+  u32 view_limit() const
+  {
+    return sun_views + options.light_shadows + 1;
+  }
+
+  Result<void> reserve_arguments(u32 count, u32 views);
+  void build_pyramid(Frame &frame, Texture depth);
   Result<void> remember_size(u32 next_width, u32 next_height);
   void effect(
     Frame &frame,
@@ -176,20 +197,37 @@ struct Renderer::Impl {
     RenderPass &pass,
     const std::array<Pipeline, 2> &pipelines,
     u32 view,
+    u32 list,
     const Buckets &buckets,
     u64 frame_data);
 };
 
 Renderer::Impl::~Impl()
 {
-  for (auto buffer : {vertices, indices, arguments, counts, clusters, histogram, exposure}) {
+  for (auto buffer : {vertices, indices, arguments, counts, clusters, histogram, exposure, hidden}) {
     device.destroy(buffer);
   }
   device.destroy(shadow_map);
+  device.destroy(light_shadow_map);
+  device.destroy(pyramid);
   device.destroy(history[0]);
   device.destroy(history[1]);
   auto &p = pipelines;
-  for (auto pipeline : {p.cull, p.clusters, p.sky, p.tone_map, p.blended, p.blended_two_sided}) {
+  for (auto pipeline :
+    {p.cull,
+      p.pyramid,
+      p.occlusion,
+      p.smooth,
+      p.antialias,
+      p.shrink,
+      p.grow,
+      p.histogram,
+      p.exposure,
+      p.clusters,
+      p.sky,
+      p.tone_map,
+      p.blended,
+      p.blended_two_sided}) {
     device.destroy(pipeline);
   }
   for (auto &pair : {p.depth, p.shadow, p.surface}) {
@@ -208,6 +246,7 @@ Result<void> Renderer::Impl::make_pipelines()
     return made.value_or(Pipeline{});
   };
   pipelines.cull = keep(device.create_pipeline(ComputePipelineDesc{embedded(CullCS), "Cull"}));
+  pipelines.pyramid = keep(device.create_pipeline(ComputePipelineDesc{embedded(PyramidCS), "Depth pyramid"}));
   pipelines.clusters = keep(device.create_pipeline(ComputePipelineDesc{embedded(ClustersCS), "Light clusters"}));
   pipelines.occlusion = keep(device.create_pipeline(ComputePipelineDesc{embedded(OcclusionCS), "Occlusion"}));
   pipelines.smooth = keep(device.create_pipeline(ComputePipelineDesc{embedded(SmoothCS), "Smooth"}));
@@ -272,7 +311,8 @@ Result<void> Renderer::Impl::open()
   vertices = keep(device.create_buffer(
     {.size = u64{options.vertex_limit} * sizeof(Vertex), .stride = sizeof(Vertex), .name = "Vertices"}));
   indices = keep(device.create_buffer({.size = u64{options.index_limit} * 4, .name = "Indices"}));
-  counts = keep(device.create_buffer({.size = count_bytes, .stride = 4, .storage = true, .name = "Draw counts"}));
+  counts = keep(
+    device.create_buffer({.size = u64{view_limit()} * 8, .stride = 4, .storage = true, .name = "Draw counts"}));
   constexpr u32 cluster_count = cluster_grid[0] * cluster_grid[1] * cluster_grid[2];
   clusters = keep(device.create_buffer(
     {.size = cluster_count * light_words * 4, .stride = 4, .storage = true, .name = "Light clusters"}));
@@ -291,11 +331,31 @@ Result<void> Renderer::Impl::open()
     .layers = cascade_count,
     .name = "Sun shadows",
   }));
+  if (options.light_shadows) {
+    light_shadow_map = keep(device.create_texture({
+      .format = depth_format,
+      .width = options.light_shadow_size,
+      .height = options.light_shadow_size,
+      .layers = options.light_shadows,
+      .name = "Light shadows",
+    }));
+  }
   return result;
 }
 
-Result<void> Renderer::Impl::reserve_arguments(u32 count)
+Result<void> Renderer::Impl::reserve_arguments(u32 instances, u32 views)
 {
+  if (instances > hidden_limit) {
+    auto limit = std::max({instances, hidden_limit * 2, 1024u});
+    auto made = device.create_buffer({.size = u64{limit} * 4, .stride = 4, .storage = true, .name = "Hidden"});
+    if (!made) {
+      return fail(made.error());
+    }
+    device.destroy(hidden);
+    hidden = *made;
+    hidden_limit = limit;
+  }
+  auto count = instances * views;
   if (count <= argument_limit) {
     return {};
   }
@@ -323,6 +383,25 @@ Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
   width = 0;
   height = 0;
   has_history = false;
+  auto half = [](u32 size) {
+    return std::bit_floor(std::max(size, 2u) - 1);
+  };
+  pyramid_desc = {
+    .format = Format::r32_float,
+    .width = half(next_width),
+    .height = half(next_height),
+    .mips = 0,
+    .storage = true,
+    .name = "Depth pyramid",
+  };
+  device.destroy(pyramid);
+  pyramid = {};
+  auto blocks = device.create_texture(pyramid_desc);
+  if (!blocks) {
+    return fail(blocks.error());
+  }
+  pyramid = *blocks;
+  pyramid_desc = device.description(pyramid);
   for (auto &texture : history) {
     device.destroy(texture);
     texture = {};
@@ -341,6 +420,33 @@ Result<void> Renderer::Impl::remember_size(u32 next_width, u32 next_height)
   width = next_width;
   height = next_height;
   return {};
+}
+
+void Renderer::Impl::build_pyramid(Frame &frame, Texture depth)
+{
+  struct {
+    u32 source;
+    u32 target;
+    std::array<u32, 2> source_size;
+    std::array<u32, 2> size;
+  } constants{};
+
+  constants.size = {width, height};
+  for (u32 i = 0; i < pyramid_desc.mips; ++i) {
+    TextureRange from{.mip = i ? i - 1 : 0, .mips = 1};
+    auto source = i ? pyramid : depth;
+    auto pass = frame.compute({
+      .name = "Depth pyramid",
+      .uses = {{source, Access::sampled, from}, {pyramid, Access::storage, {.mip = i, .mips = 1}}},
+    });
+    constants.source = device.sampled(source, from);
+    constants.target = device.storage(pyramid, i);
+    constants.source_size = constants.size;
+    constants.size = {std::max(1u, pyramid_desc.width >> i), std::max(1u, pyramid_desc.height >> i)};
+    pass.bind(pipelines.pyramid);
+    pass.constants(constants);
+    pass.dispatch((constants.size[0] + 7) / 8, (constants.size[1] + 7) / 8);
+  }
 }
 
 void Renderer::Impl::effect(
@@ -428,11 +534,14 @@ void Renderer::Impl::read_counts()
     if (!bytes) {
       return false;
     }
-    u32 values[view_count * 2]{};
-    std::memcpy(values, bytes->data(), std::min(bytes->size(), sizeof(values)));
-    stats = {.instances = entry.instances, .visible = values[0] + values[1]};
-    for (u32 i = 2; i < view_count * 2; ++i) {
-      stats.shadow_draws += values[i];
+    std::vector<u32> values(bytes->size() / sizeof(u32));
+    std::memcpy(values.data(), bytes->data(), values.size() * sizeof(u32));
+    auto in_view = [&](u32 view) {
+      return values[view * 2] + values[view * 2 + 1];
+    };
+    stats = {.instances = entry.instances, .visible = in_view(0) + in_view(entry.last_view)};
+    for (u32 i = 1; i < entry.last_view; ++i) {
+      stats.shadow_draws += in_view(i);
     }
     return true;
   });
@@ -467,6 +576,7 @@ void Renderer::Impl::draw_instances(
   RenderPass &pass,
   const std::array<Pipeline, 2> &kinds,
   u32 view,
+  u32 list,
   const Buckets &buckets,
   u64 frame_data)
 {
@@ -475,7 +585,7 @@ void Renderer::Impl::draw_instances(
   pass.indices(indices);
   constexpr u64 stride = sizeof(DrawIndexedArguments);
   auto first = buckets.first * stride;
-  auto count = view * 2 * u64{sizeof(u32)};
+  auto count = list * 2 * u64{sizeof(u32)};
   if (buckets.one_sided && pass.bind(kinds[0])) {
     pass.draw_indexed_indirect(arguments, first, buckets.one_sided, counts, count);
   }
@@ -690,19 +800,28 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
 
   std::vector<GpuLight> lights;
+  std::vector<CameraView> light_views;
   for (auto &light : scene.lights) {
     bool spot = light.outer_angle > 0;
     auto outer = std::cos(light.outer_angle);
+    auto first_view = static_cast<u32>(light_views.size());
+    bool shadowed = light.shadows && count && first_view + (spot ? 1 : 6) <= impl.options.light_shadows;
+    if (shadowed) {
+      add_light_views(light, impl.options.light_shadow_size, light_views);
+    }
     lights.push_back({
       .position = light.position,
       .range = light.range,
       .color = light.color * light.intensity,
       .cos_outer = spot ? outer : -2,
-      .direction = light.direction,
+      .direction = normalize(light.direction),
       .cos_inner = spot ? std::max(std::cos(light.inner_angle), outer + 1e-4f) : -1,
+      .shadow = shadowed ? first_view : no_index,
+      .point_light = !spot,
     });
   }
-  if (auto reserved = impl.reserve_arguments(count * view_count); !reserved) {
+  auto last_view = sun_views + static_cast<u32>(light_views.size());
+  if (auto reserved = impl.reserve_arguments(count, last_view + 1); !reserved) {
     return reserved;
   }
 
@@ -734,6 +853,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   auto listed = [&]<class T>(const std::vector<T> &elements) {
     return elements.empty() ? no_index : frame.structured(std::span<const T>(elements));
   };
+  std::vector<Matrix> light_matrices;
+  for (auto &view : light_views) {
+    light_matrices.push_back(view.view_projection);
+  }
   FrameData data{
     .view_projection = camera.view_projection,
     .view = camera.view,
@@ -765,6 +888,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     .occlusion = *occlusion ? device.sampled(*occlusion) : no_index,
     .auto_exposure = impl.options.automatic_exposure ? device.sampled(impl.exposure) : no_index,
     .bloom = impl.options.bloom,
+    .light_views = listed(light_matrices),
+    .light_shadow_map = light_views.empty() ? no_index : device.sampled(impl.light_shadow_map),
   };
   impl.last_view_projection = camera.view_projection;
   impl.has_history = true;
@@ -775,47 +900,65 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   }
   auto frame_data = frame.uniforms(data);
 
-  auto views = shadows ? view_count : 1;
   auto buckets = [&](u32 view) {
     return Buckets{view * count, count - two_sided, two_sided};
+  };
+  auto cull = [&](ComputePass &pass, u32 view, CullView settings) {
+    settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
+    settings.pyramid_size = {static_cast<f32>(impl.pyramid_desc.width), static_cast<f32>(impl.pyramid_desc.height)};
+    struct {
+      u32 count;
+      u32 arguments;
+      u32 counts;
+      u32 first_argument;
+      u32 first_two_sided;
+      u32 view;
+    } constants{
+      count,
+      device.storage(impl.arguments),
+      device.storage(impl.counts),
+      view * count,
+      count - two_sided,
+      view,
+    };
+    pass.uniforms(2, settings);
+    pass.constants(constants);
+    pass.dispatch((count + 63) / 64);
   };
   if (count) {
     {
       auto pass = frame.copy({.name = "Reset draws", .uses = {{impl.counts, Access::copy_destination}}});
-      std::array<std::byte, count_bytes> zero{};
+      std::vector<std::byte> zero(u64{impl.view_limit()} * 8);
       pass.write(impl.counts, zero);
     }
-    auto pass = frame.compute({
-      .name = "Cull",
-      .uses = {{impl.arguments, Access::storage}, {impl.counts, Access::storage}},
-    });
+    std::vector<Use> uses{
+      {impl.arguments, Access::storage},
+      {impl.counts, Access::storage},
+      {impl.hidden, Access::storage},
+    };
+    if (continues) {
+      uses.emplace_back(impl.pyramid, Access::sampled);
+    }
+    auto pass = frame.compute({.name = "Cull", .uses = uses});
     pass.bind(impl.pipelines.cull);
     pass.uniforms(1, frame_data);
-    for (u32 view = 0; view < views; ++view) {
-      CullView cull{
-        .planes = view ? cascades[view - 1].planes : camera.planes,
-        .level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error,
-      };
-
-      struct {
-        u32 count;
-        u32 arguments;
-        u32 counts;
-        u32 first_argument;
-        u32 first_two_sided;
-        u32 view;
-      } constants{
-        count,
-        device.storage(impl.arguments),
-        device.storage(impl.counts),
-        view * count,
-        count - two_sided,
-        view,
-      };
-
-      pass.uniforms(2, cull);
-      pass.constants(constants);
-      pass.dispatch((count + 63) / 64);
+    cull(
+      pass,
+      0,
+      {
+        .planes = camera.planes,
+        .mode = 1,
+        .pyramid = continues ? device.sampled(impl.pyramid) : no_index,
+        .hidden = device.storage(impl.hidden),
+        .pyramid_view = impl.last_camera.view,
+        .pyramid_projection = impl.last_camera.projection,
+        .pyramid_near = impl.last_near,
+      });
+    for (u32 i = 0; shadows && i < cascade_count; ++i) {
+      cull(pass, i + 1, {.planes = cascades[i].planes});
+    }
+    for (u32 i = 0; i < light_views.size(); ++i) {
+      cull(pass, sun_views + i, {.planes = light_views[i].planes});
     }
   }
   if (!lights.empty()) {
@@ -836,7 +979,17 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       .depth = {.texture = impl.shadow_map, .layer = i},
       .uses = draws,
     });
-    impl.draw_instances(pass, impl.pipelines.shadow, i + 1, buckets(i + 1), frame_data);
+    impl.draw_instances(pass, impl.pipelines.shadow, i + 1, i + 1, buckets(i + 1), frame_data);
+  }
+
+  for (u32 i = 0; i < light_views.size(); ++i) {
+    auto view = sun_views + i;
+    auto pass = frame.render({
+      .name = "Light shadow",
+      .depth = {.texture = impl.light_shadow_map, .layer = i},
+      .uses = draws,
+    });
+    impl.draw_instances(pass, impl.pipelines.shadow, view, view, buckets(view), frame_data);
   }
 
   auto depth = frame.temporary({.format = depth_format, .width = width, .height = height, .name = "Depth"});
@@ -852,8 +1005,44 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   {
     auto pass = frame.render({.name = "Depth", .depth = {.texture = *depth}, .uses = draws});
     if (count) {
-      impl.draw_instances(pass, impl.pipelines.depth, 0, buckets(0), frame_data);
+      impl.draw_instances(pass, impl.pipelines.depth, 0, 0, buckets(0), frame_data);
     }
+  }
+  if (count) {
+    // What was hidden in the last picture may have come into view since, so this looks again.
+    impl.build_pyramid(frame, *depth);
+    {
+      auto pass = frame.compute({
+        .name = "Cull again",
+        .uses =
+          {
+            {impl.arguments, Access::storage},
+            {impl.counts, Access::storage},
+            {impl.hidden, Access::sampled},
+            {impl.pyramid, Access::sampled},
+          },
+      });
+      pass.bind(impl.pipelines.cull);
+      pass.uniforms(1, frame_data);
+      cull(
+        pass,
+        last_view,
+        {
+          .planes = camera.planes,
+          .mode = 2,
+          .pyramid = device.sampled(impl.pyramid),
+          .hidden = device.sampled(impl.hidden),
+          .pyramid_view = camera.view,
+          .pyramid_projection = camera.projection,
+          .pyramid_near = scene.camera.near_distance,
+        });
+    }
+    auto pass = frame.render({
+      .name = "Depth again",
+      .depth = {.texture = *depth, .load = Load::load},
+      .uses = draws,
+    });
+    impl.draw_instances(pass, impl.pipelines.depth, 0, last_view, buckets(last_view), frame_data);
   }
   if (*occlusion) {
     impl.effect(
@@ -884,6 +1073,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
     if (shadows) {
       uses.emplace_back(impl.shadow_map, Access::sampled);
     }
+    if (!light_views.empty()) {
+      uses.emplace_back(impl.light_shadow_map, Access::sampled);
+    }
     if (!lights.empty()) {
       uses.emplace_back(impl.clusters, Access::sampled);
     }
@@ -899,7 +1091,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
       pass.draw(3);
     }
     if (count) {
-      impl.draw_instances(pass, impl.pipelines.surface, 0, buckets(0), frame_data);
+      impl.draw_instances(pass, impl.pipelines.surface, 0, 0, buckets(0), frame_data);
+      impl.draw_instances(pass, impl.pipelines.surface, 0, last_view, buckets(last_view), frame_data);
     }
     pass.constants(0u);
     pass.indices(impl.indices);
@@ -1000,8 +1193,10 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target)
   if (count) {
     auto readback = frame.read_back(impl.counts);
     std::scoped_lock lock(impl.mutex);
-    impl.counted.push_back({readback, count});
+    impl.counted.push_back({readback, count, last_view});
   }
+  impl.last_camera = camera;
+  impl.last_near = scene.camera.near_distance;
   return {};
 }
 
