@@ -23,3 +23,11 @@ if(DAZZLE_BUILD_TESTS)
   dazzle_package(warp microsoft.direct3d.warp 1.0.23
     700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5)
 endif()
+
+# Suballocation of video memory, compiled into dazzle::gpu.
+FetchContent_Declare(dazzle_memory
+  GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator.git
+  GIT_TAG effc7adce42a12b4fec956826baaff19d7e26b19
+  SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(dazzle_memory)
+set(DAZZLE_memory_DIR "${dazzle_memory_SOURCE_DIR}" CACHE INTERNAL "")

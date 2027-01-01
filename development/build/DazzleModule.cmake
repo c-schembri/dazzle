@@ -15,16 +15,16 @@ function(dazzle_module name)
 endfunction()
 
 # Put the Direct3D 12 runtime beside a program and tell Windows to load it. Every executable that links
-# dazzle::gpu needs this once.
+# dazzle::gpu needs this once. WARP adds the software renderer for DeviceOptions::software.
 function(dazzle_deploy target)
   cmake_parse_arguments(ARG "WARP" "" "" ${ARGN})
   set(exports "${PROJECT_BINARY_DIR}/dazzle_agility_exports.cpp")
-  file(CONFIGURE OUTPUT "${exports}" CONTENT
-"extern \"C\" {
-__declspec(dllexport) extern const unsigned int D3D12SDKVersion = ${DAZZLE_AGILITY_VERSION}\;
-__declspec(dllexport) extern const char *D3D12SDKPath = \".\\\\D3D12\\\\\"\;
+  file(CONFIGURE OUTPUT "${exports}" @ONLY CONTENT [[
+extern "C" {
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = @DAZZLE_AGILITY_VERSION@;
+__declspec(dllexport) extern const char *D3D12SDKPath = ".\\D3D12\\";
 }
-")
+]])
   target_sources(${target} PRIVATE "${exports}")
   set(bin "${DAZZLE_agility_DIR}/bin/x64")
   add_custom_command(TARGET ${target} POST_BUILD
@@ -35,8 +35,12 @@ __declspec(dllexport) extern const char *D3D12SDKPath = \".\\\\D3D12\\\\\"\;
       "${DAZZLE_dxc_DIR}/bin/x64/dxil.dll" "$<TARGET_FILE_DIR:${target}>"
     VERBATIM)
   if(ARG_WARP)
-    add_custom_command(TARGET ${target} POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-      "${DAZZLE_warp_DIR}/bin/x64/d3d10warp.dll" "$<TARGET_FILE_DIR:${target}>" VERBATIM)
+    # Windows refuses to load it from the folder of the program itself.
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/WARP"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DAZZLE_warp_DIR}/bin/x64/d3d10warp.dll"
+        "$<TARGET_FILE_DIR:${target}>/WARP"
+      VERBATIM)
   endif()
 endfunction()
 
