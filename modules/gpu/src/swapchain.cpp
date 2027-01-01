@@ -39,6 +39,9 @@ struct Swapchain::Impl final : detail::Presenter {
   SwapchainOptions options;
   detail::ComPtr<IDXGISwapChain4> chain;
   HANDLE ready = nullptr;
+  /// Signalled after each present, which is work of its own that no frame waits for.
+  detail::ComPtr<ID3D12Fence> presented;
+  u64 presents = 0;
   ColorMode mode{};
   std::vector<Texture> pictures;
   Texture acquired;
@@ -96,6 +99,10 @@ Result<void> Swapchain::Impl::open()
     .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
     .Flags = flags(),
   };
+  auto fence = device.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&presented));
+  if (auto result = device.checked(fence); !result) {
+    return result;
+  }
   detail::ComPtr<IDXGISwapChain1> first;
   auto *queue = device.queues[detail::graphics_queue].queue.Get();
   auto made = device.factory->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, &first);
@@ -119,6 +126,10 @@ void Swapchain::Impl::release()
   }
   for (auto &queue : device.queues) {
     (void)device.wait_for(queue, queue.last);
+  }
+  // Without an event this blocks until the fence arrives, or until the device is lost.
+  if (presents) {
+    presented->SetEventOnCompletion(presents, nullptr);
   }
   for (auto picture : pictures) {
     detail::TextureObject object;
@@ -168,6 +179,10 @@ Result<void> Swapchain::Impl::present()
   bool tear = !options.vsync && device.capabilities.tearing;
   auto result = chain->Present(options.vsync ? 1 : 0, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
   occluded = result == DXGI_STATUS_OCCLUDED;
+  auto *queue = device.queues[detail::graphics_queue].queue.Get();
+  if (SUCCEEDED(queue->Signal(presented.Get(), presents + 1))) {
+    ++presents;
+  }
   return device.checked(result);
 }
 
