@@ -30,6 +30,40 @@ float3 evening(float3 direction, bool seen)
 #endif
 }
 
+#elif defined(MESH)
+#include <dazzle/render/scene.hlsli>
+
+struct Place {
+  uint vertices;
+  uint extra;
+  uint first_vertex;
+  uint first_extra;
+  uint extra_stride;
+};
+
+ConstantBuffer<Place> mesh_place : register(b0);
+
+struct Colored {
+  float4 position : SV_Position;
+  float3 color : COLOR;
+};
+
+// A mesh of the renderer right on the screen, in the colours of its extra data.
+Colored MeshVS(uint id : SV_VertexID)
+{
+  StructuredBuffer<dazzle::Vertex> vertices = ResourceDescriptorHeap[mesh_place.vertices];
+  ByteAddressBuffer extra = ResourceDescriptorHeap[mesh_place.extra];
+  Colored output;
+  output.position = float4(vertices[mesh_place.first_vertex + id].position, 1);
+  output.color = extra.Load<float3>(mesh_place.first_extra + id * mesh_place.extra_stride);
+  return output;
+}
+
+float4 MeshPS(Colored input) : SV_Target
+{
+  return float4(input.color, 1);
+}
+
 #else
 #include <dazzle/render/lighting.hlsli>
 

@@ -137,6 +137,8 @@ scene.sets = {&*plants, 1};
   `<dazzle/render/lighting.hlsli>` there for `light_on()`, which has all lights and shadows, and `through_fog()`.
 - After solid surfaces a pass also gets copies of the light and the depth. With `Scene::refraction` blended surfaces have
   them too, as `light_behind()` and `depth_behind()`. That is all that water needs to bend what is below it.
+- `place()` says where a mesh lies on the GPU, so that a pass can draw it in a way of its own, such as for a drawing or an
+  outline. Read its vertices in the shader as `dazzle::Vertex`.
 - A function for the sky includes `<dazzle/render/sky.hlsli>`. `dazzle_add_sky()` compiles it, and `Sky::shader` shows it.
   Every picture works out anew what light it sends and what mirrors show, always in the same time, so the sun may move
   without a hitch. `Fog::sky` gives the haze its colour.

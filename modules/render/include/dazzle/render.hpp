@@ -121,6 +121,22 @@ struct SkyShaderDesc {
   std::string name = "Sky of the program";
 };
 
+/// Where the finest level of a mesh lies on the GPU, for passes of the program that draw it in a way of their own.
+struct MeshPlace {
+  /// A StructuredBuffer of dazzle::Vertex, and indices of four bytes that count from the first vertex of the mesh.
+  Buffer vertices;
+  Buffer indices;
+  /// A ByteAddressBuffer with MeshDesc::extra.
+  Buffer extra;
+  /// Or no_place for a mesh without vertices.
+  u32 first_vertex = 0;
+  u32 first_index = 0;
+  u32 index_count = 0;
+  /// In bytes, and those of each vertex.
+  u32 first_extra = 0;
+  u32 extra_stride = 0;
+};
+
 struct ViewDesc {
   /// Show no sky and no clouds behind things. Alpha then says how much of each pixel they cover, and colours are not
   /// multiplied by it, as Blend::alpha wants them. Needs a target with alpha.
@@ -290,6 +306,9 @@ public:
   f32 texels(Material material);
   /// Bytes of video memory that a mesh takes.
   u64 memory(Mesh mesh) const;
+  /// Where a mesh lies on the GPU, until it is destroyed. Name the buffers in the uses of the pass: the vertices and the
+  /// extra data as Access::sampled, and the indices as Access::indices. Joints and morph targets are left out.
+  MeshPlace place(Mesh mesh) const;
 
 private:
   struct Impl;

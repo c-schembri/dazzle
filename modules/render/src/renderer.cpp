@@ -3091,6 +3091,22 @@ u64 Renderer::memory(Mesh mesh) const
     u64{object->meshlets} * sizeof(GpuMeshlet) + u64{object->extras} * 4 + rays;
 }
 
+MeshPlace Renderer::place(Mesh mesh) const
+{
+  auto *object = impl_->meshes.find(mesh);
+  require(object, "This mesh was destroyed or never existed");
+  return {
+    .vertices = impl_->vertices,
+    .indices = impl_->indices,
+    .extra = impl_->extras,
+    .first_vertex = object->gpu.first_vertex,
+    .first_index = object->gpu.first_index[0],
+    .index_count = object->gpu.index_count[0],
+    .first_extra = object->gpu.first_extra,
+    .extra_stride = object->gpu.extra_stride,
+  };
+}
+
 Result<View> Renderer::create_view(const ViewDesc &desc)
 {
   auto view = impl_->views.add({.transparent = desc.transparent});

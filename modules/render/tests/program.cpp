@@ -621,3 +621,51 @@ TEST_CASE("options change while everything stays")
   CHECK_FALSE(renderer.change(wrong));
   CHECK(renderer.options().shadow_size == 512);
 }
+
+TEST_CASE("a pass of the program draws a mesh of the renderer")
+{
+  Studio studio;
+  // Another mesh comes first, so this one starts somewhere in the middle of the buffers.
+  constexpr Vertex corners[] = {
+    {.position = {-1, -1, 0}},
+    {.position = {0, -1, 0}},
+    {.position = {0, 1, 0}},
+    {.position = {-1, 1, 0}},
+  };
+  constexpr u32 indices[] = {0, 1, 2, 0, 2, 3};
+  constexpr std::array<f32, 3> blue{0.2f, 0.4f, 0.6f};
+  constexpr std::array colors{blue, blue, blue, blue};
+  auto mesh = studio.mesh({.vertices = corners, .indices = indices, .extra = std::as_bytes(std::span(colors))});
+  auto place = studio.renderer().place(mesh);
+  CHECK(place.first_vertex > 0);
+  CHECK(place.index_count == 6);
+  CHECK(place.extra_stride == sizeof(colors[0]));
+  auto format = studio.device->description(studio.target).format;
+  auto pipeline = studio.device.graphics("MeshVS", "MeshPS", {.colors = {{format}}});
+  Readback readback;
+  studio.device.frame([&](Frame &frame) {
+    auto pass = frame.render({
+      .name = "Mesh",
+      .colors = {{.texture = studio.target}},
+      .uses = {{place.vertices, Access::sampled}, {place.extra, Access::sampled}, {place.indices, Access::indices}},
+    });
+    if (pass.bind(pipeline)) {
+      pass.constants(std::array<u32, 5>{
+        studio.device->sampled(place.vertices),
+        studio.device->sampled(place.extra),
+        place.first_vertex,
+        place.first_extra,
+        place.extra_stride,
+      });
+      pass.indices(place.indices);
+      pass.draw_indexed(place.index_count, 1, place.first_index);
+    }
+    pass.end();
+    readback = frame.read_back(studio.target);
+  });
+  Picture picture{studio.device.read<u32>(readback)};
+  // The left half shows it, and its target turns linear numbers into sRGB.
+  CHECK(picture.at(0.25f, 0.5f, 0) == 124);
+  CHECK(picture.at(0.25f, 0.5f, 2) == 203);
+  CHECK(picture.at(0.75f, 0.5f, 2) == 0);
+}
