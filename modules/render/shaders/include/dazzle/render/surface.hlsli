@@ -451,7 +451,8 @@ dazzle::Pixel SurfacePS(dazzle::Corner input, bool front : SV_IsFrontFace)
     // The back of something solid, which a probe only sees from within.
     covers = front || (flags & (cutout | two_sided)) ? 1 : 0;
   }
-  output.light = float4(light, covers);
+  // Nothing later, such as what blends on top, can mend a pixel that is infinite or not a number.
+  output.light = float4(min(max(light, 0), 65504), covers);
   output.motion = (input.now.xy / input.now.z - input.last.xy / input.last.z) * float2(0.5, -0.5);
   return output;
 }

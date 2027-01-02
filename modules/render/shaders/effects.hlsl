@@ -139,6 +139,13 @@ float3 from_ycocg(float3 c)
   return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
 }
 
+// Light as a picture can hold it. One pixel that is infinite or not a number would otherwise spread over a large square
+// in bloom. Of a number and something that is not one, max() returns the number.
+float3 sound(float3 light)
+{
+  return min(max(light, 0), 65504);
+}
+
 // Bright pixels count less, or one of them would flicker for many frames.
 float3 tame(float3 color)
 {
@@ -196,7 +203,7 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
     for (int x = -1; x <= 1; ++x) {
       int2 sample_place = clamp(int2(place) + int2(x, y), 0, last);
       float4 found = source.Load(int3(sample_place, 0));
-      float3 raw = tame(found.rgb);
+      float3 raw = tame(sound(found.rgb));
       // How near this sample really lies to the middle of the finished pixel.
       float2 apart = (sample_place + 0.5 - shift - place) * ratio;
       float weight = exp(-2.3 * dot(apart, apart));
@@ -235,7 +242,7 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
         }
         int2 sample_place = clamp(int2(place) + int2(far_x, far_y), 0, last);
         float4 found = source.Load(int3(sample_place, 0));
-        float3 color = to_ycocg(tame(found.rgb));
+        float3 color = to_ycocg(tame(sound(found.rgb)));
         mean += color;
         square += color * color;
         covered = float2(min(covered.x, found.a), max(covered.y, found.a));
@@ -254,7 +261,8 @@ void AntialiasCS(uint3 id : SV_DispatchThreadID)
   next_moves[id.xy] = motion;
   uv -= motion;
   if (!constants.flag || any(uv < 0) || any(uv > 1)) {
-    target[id.xy] = source.Load(int3(place, 0));
+    float4 found = source.Load(int3(place, 0));
+    target[id.xy] = float4(sound(found.rgb), found.a);
     return;
   }
   now /= max(weights, 1e-5);
@@ -295,7 +303,7 @@ void ShrinkCS(uint3 id : SV_DispatchThreadID)
   float weights = 0;
   for (int y = -1; y <= 1; ++y) {
     for (int x = -1; x <= 1; ++x) {
-      float3 color = source.SampleLevel(linear_clamp, uv + float2(x, y) * texel * 1.5, 0).rgb;
+      float3 color = sound(source.SampleLevel(linear_clamp, uv + float2(x, y) * texel * 1.5, 0).rgb);
       float weight = (2 - abs(x)) * (2 - abs(y));
       weight /= constants.flag ? 1 + luminance(color) * frame.exposure : 1;
       sum += color * weight;
