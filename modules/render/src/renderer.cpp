@@ -4272,14 +4272,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   if (!looks_around.empty() || !unsettled.empty()) {
     // Everything that a probe sees, in six pictures beside each other.
     TextureDesc desc{.format = light_format, .width = probe_side * probe_sides, .height = probe_side, .target = true};
-    desc.name = "Light around a probe";
+    // Names this short need nothing from the heap.
+    desc.name = "Probe light";
     auto around = frame.temporary(desc);
     desc.format = motion_format;
-    desc.name = "Motion around a probe";
+    desc.name = "Probe motion";
     auto around_motion = frame.temporary(desc);
     desc.format = depth_format;
     desc.target = false;
-    desc.name = "Depth around a probe";
+    desc.name = "Probe depth";
     auto around_depth = frame.temporary(desc);
     for (auto *made : {&around, &around_motion, &around_depth}) {
       if (!*made) {

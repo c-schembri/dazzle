@@ -93,20 +93,30 @@ Ball posed_bounds(const MeshBounds &mesh, const Instance &instance)
     return {mesh.whole.center, mesh.whole.radius + morphed};
   }
   // Every vertex lies between the places where its joints would carry it, so a ball around those holds them all.
-  std::vector<Ball> moved;
-  for (std::size_t i = 0; i < mesh.joints.size(); ++i) {
-    auto &joint = mesh.joints[i];
-    if (joint.radius >= 0) {
-      auto &pose = instance.joints[i];
-      moved.push_back({apply(pose, joint.center), (joint.radius + morphed) * stretch(pose)});
+  auto for_each_ball = [&](auto &&visit) {
+    for (std::size_t i = 0; i < mesh.joints.size(); ++i) {
+      auto &joint = mesh.joints[i];
+      if (joint.radius >= 0) {
+        auto &pose = instance.joints[i];
+        visit(apply(pose, joint.center), (joint.radius + morphed) * stretch(pose));
+      }
     }
-  }
-  auto out = ball_around(moved.size(), [&](std::size_t i) {
-    return moved[i].center;
+  };
+  bool any = false;
+  Vec3 low;
+  Vec3 high;
+  for_each_ball([&](Vec3 center, f32) {
+    low = any ? Vec3{std::min(low.x, center.x), std::min(low.y, center.y), std::min(low.z, center.z)} : center;
+    high = any ? Vec3{std::max(high.x, center.x), std::max(high.y, center.y), std::max(high.z, center.z)} : center;
+    any = true;
   });
-  for (auto &ball : moved) {
-    out.radius = std::max(out.radius, length(ball.center - out.center) + ball.radius);
+  if (!any) {
+    return {};
   }
+  Ball out{.center = (low + high) * 0.5f, .radius = 0};
+  for_each_ball([&](Vec3 center, f32 radius) {
+    out.radius = std::max(out.radius, length(center - out.center) + radius);
+  });
   return out;
 }
 
