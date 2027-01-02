@@ -27,6 +27,9 @@ struct CullView {
   float coarse;
   // Leaves out instances that move.
   uint resting;
+  // Whether the pyramid shows anything yet. The two indices above are valid even then: an RX 9070 XT was lost when they
+  // were not, although a branch kept the shader from using them.
+  uint has_pyramid;
 };
 
 ConstantBuffer<CullView> view : register(b2);

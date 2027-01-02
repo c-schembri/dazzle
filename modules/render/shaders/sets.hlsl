@@ -121,7 +121,7 @@ bool look_at(uint set_index, InstanceSet set, uint index)
       draw = part.fading_draw;
     }
     // Few things get here, and this is the dearest question.
-    if (view.mode && !checked && view.pyramid != no_index && behind(center, radius)) {
+    if (view.mode && !checked && view.has_pyramid && behind(center, radius)) {
       return view.mode == 1;
     }
     checked = true;

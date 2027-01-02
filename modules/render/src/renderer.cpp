@@ -3997,6 +3997,11 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     if (!settings.level_scale) {
       settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
     }
+    // Valid even for views that never look at them. See view.hlsli.
+    settings.pyramid = device.sampled(state.pyramid);
+    if (!settings.mode) {
+      settings.hidden = device.storage(impl.hidden);
+    }
     settings.pyramid_size = {static_cast<f32>(state.pyramid_desc.width), static_cast<f32>(state.pyramid_desc.height)};
     pass.uniforms(2, settings);
   };
@@ -4153,12 +4158,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     views.push_back({
       .planes = camera.planes,
       .mode = 1,
-      .pyramid = continues ? device.sampled(state.pyramid) : no_index,
       .hidden = device.storage(impl.hidden),
       .pyramid_view = state.last_camera.view,
       .eye = {eye.x, eye.y, eye.z, 1},
       .pyramid_projection = state.last_camera.projection,
       .pyramid_near = state.last_near,
+      .has_pyramid = continues,
     });
     for (auto &cascade : cascades) {
       views.push_back({
@@ -4506,12 +4511,12 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     CullView again{
       .planes = camera.planes,
       .mode = 2,
-      .pyramid = device.sampled(state.pyramid),
       .hidden = device.sampled(impl.hidden),
       .pyramid_view = camera.view,
       .eye = {eye.x, eye.y, eye.z, 1},
       .pyramid_projection = camera.projection,
       .pyramid_near = scene.camera.near_distance,
+      .has_pyramid = true,
     };
     Uses uses{
       {impl.arguments, Access::storage},

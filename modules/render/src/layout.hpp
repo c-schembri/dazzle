@@ -133,6 +133,7 @@ struct CullView {
   f32 pyramid_near;
   f32 coarse;
   u32 resting;
+  u32 has_pyramid;
 };
 
 // Matrices begin at a multiple of 16 bytes in HLSL.

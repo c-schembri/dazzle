@@ -127,7 +127,7 @@ void CullCS(uint id : SV_DispatchThreadID)
     return;
   }
 
-  if (view.mode == 1 && view.pyramid != no_index) {
+  if (view.mode == 1 && view.has_pyramid) {
     if (behind(mul(instance.last_transform, float4(instance.center, 1)), radius)) {
       RWStructuredBuffer<uint> hidden = ResourceDescriptorHeap[view.hidden];
       hidden[id] = 1;
@@ -204,7 +204,7 @@ void MeshletsCS(uint index : SV_GroupIndex, uint group : SV_GroupID)
     float3 center = mul(instance.transform, float4(meshlet.center, 1));
     float radius = meshlet.radius * largest_scale(instance.transform) * 1.001 + reach;
     bool gone = outside(center, radius) || (!(flags & (cutout | two_sided)) && !reach && faces_away(meshlet, instance));
-    if (!gone && view.mode == 1 && view.pyramid != no_index) {
+    if (!gone && view.mode == 1 && view.has_pyramid) {
       if (behind(mul(instance.last_transform, float4(meshlet.center, 1)), radius)) {
         InterlockedOr(late[index >> 5], bit);
         gone = true;
