@@ -232,7 +232,7 @@ struct GpuSetDraw {
 /// What each draw reads about the thing it draws.
 struct Which {
   u32 instance = 0;
-  u32 set = no_index;
+  u32 set = no_place;
   u32 part = 0;
   f32 fade = 1;
 };

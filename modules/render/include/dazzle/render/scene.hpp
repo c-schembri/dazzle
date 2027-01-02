@@ -193,8 +193,8 @@ struct SetInstance {
   Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
   /// For a surface shader of the program.
   std::array<f32, 4> values{};
-  /// Model::index, or no_index for nothing at all.
-  u32 model = no_index;
+  /// Model::index, or no_place for nothing at all.
+  u32 model = no_place;
 };
 
 struct InstanceSetDesc {

@@ -151,7 +151,7 @@ void FrameState::begin()
 {
   pass_count = 0;
   batch_count = 0;
-  std::ranges::fill(open, no_index);
+  std::ranges::fill(open, no_place);
   std::ranges::fill(waited, 0ull);
   presents.clear();
   temporaries.clear();
@@ -275,13 +275,13 @@ void FrameState::put_in_batch(PassState &pass, u64 wait)
   bool waits = wait > waited[queue] && wait > device.queues[other].completed();
   if (waits) {
     // End the batch that this one waits for, so that its number is signalled before anything else happens there.
-    if (open[other] != no_index && batches[open[other]].number == wait) {
-      open[other] = no_index;
+    if (open[other] != no_place && batches[open[other]].number == wait) {
+      open[other] = no_place;
     }
-    open[queue] = no_index;
+    open[queue] = no_place;
     waited[queue] = wait;
   }
-  if (open[queue] == no_index) {
+  if (open[queue] == no_place) {
     open[queue] = static_cast<u32>(batch_count);
     if (batch_count == batches.size()) {
       batches.emplace_back();

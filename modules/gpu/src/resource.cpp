@@ -44,7 +44,7 @@ u32 DeviceState::allocate_view()
     free_views.pop_back();
     return index;
   }
-  require(view_count < view_limit, "More than 262144 views exist at once");
+  require(view_count < no_index, "More than 262143 views exist at once");
   return view_count++;
 }
 

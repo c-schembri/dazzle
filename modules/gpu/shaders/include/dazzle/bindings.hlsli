@@ -22,8 +22,11 @@ SamplerState anisotropic_clamp : register(s5, space1);
 SamplerComparisonState shadow_reversed : register(s6, space1);
 SamplerComparisonState shadow_forward : register(s7, space1);
 
-// Index that stands for nothing, no_index in C++.
-static const uint no_index = 0xffffffff;
+// An index into ResourceDescriptorHeap that stands for nothing, no_index in C++. There is an empty view at it, because a
+// card may fetch a view before the branch that keeps a shader from using it.
+static const uint no_index = 262143;
+// What stands for nothing among numbers of anything else, no_place in C++.
+static const uint no_place = 0xffffffff;
 
 float3 to_srgb(float3 color)
 {

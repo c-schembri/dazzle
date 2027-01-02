@@ -20,8 +20,11 @@ using Pipeline = Handle<struct PipelineTag>;
 
 /// Every mip level or layer from the first one on.
 inline constexpr u32 all = ~0u;
-/// An index into the global descriptor table that names nothing.
-inline constexpr u32 no_index = ~0u;
+/// An index into the global descriptor table that names nothing. The table has an empty view there, because a card may
+/// fetch a view before the branch that keeps a shader from using it, and was lost over an index outside of the table.
+inline constexpr u32 no_index = 262143;
+/// A number of anything else that names nothing, such as a place in a buffer. Never use it on the descriptor table.
+inline constexpr u32 no_place = ~0u;
 
 enum class TextureKind : u8 {
   flat,

@@ -25,7 +25,8 @@ enum QueueKind : u32 {
   queue_count,
 };
 
-constexpr u32 view_limit = 262144;
+/// The last view stays empty, for no_index.
+constexpr u32 view_limit = no_index + 1;
 constexpr u32 sampler_limit = 2048;
 constexpr u32 target_limit = 4096;
 constexpr u32 timing_limit = 1024;
@@ -87,7 +88,7 @@ struct RangeView {
 
 /// Where a temporary texture lives.
 struct TemporaryMemory {
-  u32 heap = no_index;
+  u32 heap = no_place;
   u64 offset = 0;
   u64 size = 0;
 };
@@ -578,7 +579,7 @@ struct FrameState {
   std::vector<Batch> batches;
   std::size_t batch_count = 0;
   /// The batch of each queue that still takes passes.
-  u32 open[queue_count]{no_index, no_index};
+  u32 open[queue_count]{no_place, no_place};
   /// What each queue has already waited for on the other one.
   u64 waited[queue_count]{};
   std::vector<Presenter *> presents;

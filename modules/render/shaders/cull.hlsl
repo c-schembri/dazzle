@@ -147,7 +147,7 @@ void CullCS(uint id : SV_DispatchThreadID)
   RWStructuredBuffer<Counts> counts = ResourceDescriptorHeap[constants.counts];
   InterlockedAdd(counts[constants.view].instances, 1);
   // Joints and morph targets may carry a meshlet anywhere.
-  bool still = instance.joints == no_index && instance.morph_weights == no_index;
+  bool still = instance.joints == no_place && instance.morph_weights == no_place;
   if (still && mesh.meshlet_count[level] && divide(id, mesh.first_meshlet[level], mesh.meshlet_count[level])) {
     return;
   }

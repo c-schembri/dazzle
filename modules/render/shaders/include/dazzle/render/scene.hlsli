@@ -144,7 +144,7 @@ struct Instance {
   // Around everything that the mesh can reach right now, before the transform.
   float3 center;
   float radius;
-  // Places in the buffers of this frame, or no_index.
+  // Places in the buffers of this frame, or no_place.
   uint joints;
   uint last_joints;
   uint morph_weights;
@@ -162,7 +162,7 @@ struct SetInstance {
   row_major float3x4 transform;
   // For surface shaders.
   float4 values;
-  // Model::index, or no_index for nothing at all.
+  // Model::index, or no_place for nothing at all.
   uint model;
 };
 
@@ -201,7 +201,7 @@ struct Which {
 };
 
 struct Mesh {
-  // Or no_index if the program makes the vertices.
+  // Or no_place if the program makes the vertices.
   uint first_vertex;
   uint level_count;
   uint first_index[8];
@@ -278,7 +278,7 @@ struct Light {
   float cos_outer;
   float3 direction;
   float cos_inner;
-  // The first of one or six shadow maps, or no_index.
+  // The first of one or six shadow maps, or no_place.
   uint shadow;
   uint point_light;
 };
@@ -531,7 +531,7 @@ float3 view_to_world(float3 position)
 // What a draw is about, whether it comes from an instance set or not.
 Instance instance_of(Which which)
 {
-  if (which.set == no_index) {
+  if (which.set == no_place) {
     StructuredBuffer<Instance> instances = ResourceDescriptorHeap[frame.instances];
     return instances[which.instance];
   }
@@ -544,9 +544,9 @@ Instance instance_of(Which which)
   instance.last_transform = source.transform;
   instance.mesh = parts[which.part].mesh;
   instance.material = parts[which.part].material;
-  instance.joints = no_index;
-  instance.last_joints = no_index;
-  instance.morph_weights = no_index;
+  instance.joints = no_place;
+  instance.last_joints = no_place;
+  instance.morph_weights = no_place;
   instance.posed = no_index;
   instance.values = source.values;
   return instance;

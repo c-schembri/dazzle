@@ -26,12 +26,12 @@ Vertex posed_vertex(Instance instance, Mesh mesh, uint id, out float3 last_posit
 {
   Vertex vertex = {0.0.xxx, float3(0, 1, 0), float4(1, 0, 0, 1), 0.0.xx};
   last_position = 0;
-  if (mesh.first_vertex == no_index) {
+  if (mesh.first_vertex == no_place) {
     return vertex;
   }
   StructuredBuffer<Vertex> vertices = ResourceDescriptorHeap[frame.vertices];
   vertex = vertices[mesh.first_vertex + id];
-  if (instance.morph_weights != no_index) {
+  if (instance.morph_weights != no_place) {
     StructuredBuffer<MorphVertex> morphs = ResourceDescriptorHeap[frame.morphs];
     StructuredBuffer<float> weights = ResourceDescriptorHeap[frame.morph_weights];
     for (uint i = 0; i < instance.morph_count; ++i) {
@@ -44,7 +44,7 @@ Vertex posed_vertex(Instance instance, Mesh mesh, uint id, out float3 last_posit
     }
   }
   last_position = vertex.position;
-  if (instance.joints != no_index) {
+  if (instance.joints != no_place) {
     StructuredBuffer<SkinVertex> skins = ResourceDescriptorHeap[frame.skins];
     SkinVertex skin = skins[mesh.first_skin + id];
     last_position = mul(blend_joints(instance.last_joints, skin), float4(vertex.position, 1));

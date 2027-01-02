@@ -826,7 +826,7 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
         float3 direction;
         float strength = lamp_strength(source, apart, 1e-4, direction);
         float facing = dot(normal, direction);
-        if (strength > 0 && source.shadow != no_index) {
+        if (strength > 0 && source.shadow != no_place) {
           float3 side = thin && dot(flat, direction) < 0 ? -flat : flat;
           strength *= light_visibility(source, at.world, side, apart, length(apart));
         }

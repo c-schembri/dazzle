@@ -35,8 +35,9 @@ Dazzle follows the C++ style of [Weave](../weave/AGENTS.md). What matters most, 
 - Files in `modules/render/shaders/include` are for programs, and everything in them is in `namespace dazzle`.
 - In a picture with a background, alpha below 0.9 in the light tells antialiasing that a surface is soft, and below 0.5
   that what shows there is brief and must not be averaged away.
-- Give shaders that cull a valid index for every texture, and say in another field whether to use it. An RX 9070 XT was
-  lost over an index that was none, although a branch kept the shader from using it.
+- Give shaders `no_index` for a view that does not exist, never another number outside of the descriptor table. An RX
+  9070 XT was lost over one, although a branch kept the shader from using it. `no_index` has an empty view. Numbers that
+  are not of the table use `no_place`.
 - No amplification shaders in the renderer: culling meshlets in one hung an RX 9070 XT, for a reason never found.
 - Libraries of card makers plug in through `SwapchainOptions::hooks`, `RendererOptions::upscaler` and
   `RendererOptions::frame_generator`. The gpu and render modules never name one.

@@ -746,7 +746,7 @@ TEST_CASE("loading threads fill textures while frames use them")
       if (!ready) {
         return;
       }
-      std::vector<u32> indices(count, device->sampled(textures[0]));
+      std::vector<u32> indices(count, no_index);
       for (u32 i = 0; i < ready; ++i) {
         indices[i] = device->sampled(textures[i]);
       }
@@ -763,8 +763,8 @@ TEST_CASE("loading threads fill textures while frames use them")
       continue;
     }
     auto values = device.read<u32>(readback);
-    for (u32 i = 0; i < ready; ++i) {
-      CHECK(values[i] == i);
+    for (u32 i = 0; i < count; ++i) {
+      CHECK(values[i] == (i < ready ? i : 0));
     }
     drawn = ready;
   }

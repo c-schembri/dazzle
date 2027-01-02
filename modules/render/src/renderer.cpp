@@ -2445,7 +2445,7 @@ Renderer &Renderer::operator=(Renderer &&) noexcept = default;
 
 Result<void> Renderer::Impl::make_rays(MeshObject &mesh)
 {
-  if (mesh.rays || mesh.gpu.first_vertex == no_index) {
+  if (mesh.rays || mesh.gpu.first_vertex == no_place) {
     return {};
   }
   auto rays = device.create_ray_mesh({
@@ -2519,7 +2519,7 @@ Result<Mesh> Renderer::create_mesh(const MeshDesc &desc)
   }
   mesh.gpu.vertex_count = vertex_count;
   if (desc.generated) {
-    mesh.gpu.first_vertex = no_index;
+    mesh.gpu.first_vertex = no_place;
   }
   mesh.gpu.first_extra = mesh.first_extra * 4;
   mesh.gpu.extra_stride = static_cast<u32>(desc.extra.size() / vertex_count);
@@ -3164,7 +3164,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   impl.meshes.each([&](Mesh handle, MeshObject &mesh) {
     meshes.resize(handle.index + 1);
     meshes[handle.index] = mesh.gpu;
-    if (impl.uses_rays() && !mesh.rays && mesh.gpu.first_vertex != no_index && rays_made) {
+    if (impl.uses_rays() && !mesh.rays && mesh.gpu.first_vertex != no_place && rays_made) {
       rays_made = impl.make_rays(mesh);
       unbuilt.push_back(handle);
     }
@@ -3252,7 +3252,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .two_sided = true,
       .ask_shaders = (flags & (cutout_flag | blended_flag)) != 0,
     };
-    if (out.joints != no_index || out.morph_count) {
+    if (out.joints != no_place || out.morph_count) {
       auto place = impl.take_posed(instance.mesh, *mesh, frame.number());
       if (!place) {
         return fail(place.error());
@@ -3283,9 +3283,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .material = instance.material.index,
       .center = bounds.center,
       .radius = bounds.radius,
-      .joints = no_index,
-      .last_joints = no_index,
-      .morph_weights = no_index,
+      .joints = no_place,
+      .last_joints = no_place,
+      .morph_weights = no_place,
       .morph_count = static_cast<u32>(std::min(mesh->bounds.morphs.size(), instance.morph_weights.size())),
       .posed = no_index,
       .values = instance.values,
@@ -3472,7 +3472,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .cos_outer = spot ? outer : -2,
       .direction = normalize(light.direction),
       .cos_inner = spot ? std::max(std::cos(light.inner_angle), outer + 1e-4f) : -1,
-      .shadow = shadowed ? first_view : no_index,
+      .shadow = shadowed ? first_view : no_place,
       .point_light = !spot,
     });
   }

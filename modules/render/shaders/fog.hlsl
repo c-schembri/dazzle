@@ -44,7 +44,7 @@ float3 lamps_at(float3 world, float2 place, float depth, float size)
       float3 direction;
       // A lamp within a cell lights all of it, and not only the one place that is looked at.
       float strength = lamp_strength(source, apart, 0.25 * size * size + 0.01, direction);
-      if (strength > 0 && source.shadow != no_index) {
+      if (strength > 0 && source.shadow != no_place) {
         strength *= light_visibility(source, world, 0, apart, length(apart));
       }
       sum += source.color * strength;
