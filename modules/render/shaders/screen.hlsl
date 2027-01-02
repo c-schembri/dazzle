@@ -5,6 +5,13 @@ using namespace dazzle;
 struct Constants {
   uint source;
   uint bloom;
+  // Grading in C++.
+  uint table;
+  uint next_table;
+  float3 tint;
+  float contrast;
+  float saturation;
+  float next;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
@@ -59,6 +66,43 @@ float3 compress(float3 color, float brightest)
   return lerp(color, next, 1 - 1 / (desaturation * (peak - next) + 1));
 }
 
+// What a table makes of a colour. Without one it stays as it is.
+float3 look_up(uint index, float3 color)
+{
+  if (index == no_index) {
+    return color;
+  }
+  Texture3D<float4> table = ResourceDescriptorHeap[index];
+  float3 size;
+  table.GetDimensions(size.x, size.y, size.z);
+  return table.SampleLevel(linear_clamp, (color * (size - 1) + 0.5) / size, 0).rgb;
+}
+
+// Everything in Grading but the tables, before light becomes a colour.
+float3 grade(float3 light)
+{
+  light *= constants.tint;
+  const float middle = 0.18;
+  if (constants.contrast != 1) {
+    light = middle * pow(max(light, 0) / middle, constants.contrast);
+  }
+  float grey = dot(light, float3(0.2126, 0.7152, 0.0722));
+  return max(lerp(grey, light, constants.saturation), 0);
+}
+
+// And the tables after that.
+float3 exchange(float3 color)
+{
+  if (constants.table == no_index && constants.next_table == no_index) {
+    return color;
+  }
+  // Tables end at 1. What is brighter, as only HDR shows it, takes the colour of that and keeps its brightness.
+  float peak = max(1, max(color.r, max(color.g, color.b)));
+  float3 encoded = to_srgb(color / peak);
+  encoded = lerp(look_up(constants.table, encoded), look_up(constants.next_table, encoded), constants.next);
+  return from_srgb(encoded) * peak;
+}
+
 // The curve of HDR10, for light in units of 10000 nits.
 float3 to_pq(float3 light)
 {
@@ -89,8 +133,9 @@ float4 ToneMapPS(Corner input) : SV_Target
   if (frame.hdr == 3) {
     return float4(light * exposure, covers);
   }
+  light = grade(light * exposure);
   if (frame.hdr) {
-    float3 bright = compress(light * exposure, frame.maximum_nits / frame.paper_nits) * frame.paper_nits;
+    float3 bright = exchange(compress(light, frame.maximum_nits / frame.paper_nits)) * frame.paper_nits;
     if (frame.hdr == 2) {
       return float4(bright / 80, covers);
     }
@@ -98,6 +143,6 @@ float4 ToneMapPS(Corner input) : SV_Target
       {0.627404, 0.329283, 0.043313}, {0.069097, 0.919540, 0.011362}, {0.016391, 0.088013, 0.895595}};
     return float4(to_pq(mul(to_rec2020, bright) / 10000), covers);
   }
-  float3 color = compress(light * exposure, 1);
+  float3 color = exchange(compress(light, 1));
   return float4(frame.encode_srgb ? to_srgb(color) : color, covers);
 }

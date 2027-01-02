@@ -19,6 +19,8 @@ struct Constants {
   uint arguments;
   uint dispatches;
   uint totals;
+  // Where things of this view begin in both lists.
+  uint first;
 };
 
 ConstantBuffer<Constants> constants : register(b0);
@@ -62,7 +64,7 @@ void show(Which which, uint draw)
   }
   RWStructuredBuffer<Which> found = ResourceDescriptorHeap[constants.found];
   RWStructuredBuffer<uint> places = ResourceDescriptorHeap[constants.places];
-  found[constants.view * constants.limit + place] = which;
+  found[constants.first + place] = which;
   InterlockedAdd(places[constants.view * constants.draw_count + draw], 1);
 }
 
@@ -184,7 +186,7 @@ void ArrangeCS(uint index : SV_GroupIndex, uint group : SV_GroupID)
   RWStructuredBuffer<Totals> totals = ResourceDescriptorHeap[constants.totals];
   StructuredBuffer<Draw> draws = ResourceDescriptorHeap[constants.draws];
   uint first = this_view * constants.draw_count;
-  uint next = this_view * constants.limit;
+  uint next = constants.first + group * constants.limit;
   uint triangles = 0;
   for (uint start = 0; start < constants.draw_count; start += 64) {
     uint i = start + index;
@@ -226,7 +228,7 @@ void SortCS(uint id : SV_DispatchThreadID)
   RWStructuredBuffer<Which> sorted = ResourceDescriptorHeap[constants.sorted];
   RWStructuredBuffer<uint> places = ResourceDescriptorHeap[constants.places];
   StructuredBuffer<Part> parts = ResourceDescriptorHeap[frame.parts];
-  Which which = found[constants.view * constants.limit + id];
+  Which which = found[constants.first + id];
   Part part = parts[which.part];
   uint draw = which.fade == 1 ? part.draw : part.fading_draw;
   uint place;

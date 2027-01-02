@@ -12,6 +12,8 @@
 #include <CutoutPS.h>
 #include <ExposureCS.h>
 #include <FindCS.h>
+#include <FogLightCS.h>
+#include <FogSumCS.h>
 #include <ArrangeCS.h>
 #include <SortCS.h>
 #include <GrowCS.h>
@@ -26,6 +28,9 @@
 #include <CloudsPS.h>
 #include <CloudVolumeCS.h>
 #include <ParticleVS.h>
+#include <ProbeCS.h>
+#include <ProbeDistanceCS.h>
+#include <ProbeFollowCS.h>
 #include <PoseCS.h>
 #include <PyramidCS.h>
 #include <ScreenVS.h>
@@ -183,6 +188,20 @@ struct SkyObject {
   Buffer waves;
 };
 
+struct LightProbesObject {
+  LightProbesDesc desc;
+  GpuProbes gpu;
+  /// What probes saw last, what shows of it, and how far away things are.
+  Texture wanted;
+  Texture light;
+  Texture distances;
+  /// When each probe last looked, as a number of Impl::probe_looks, or zero.
+  std::vector<u64> looked;
+  u32 filled = 0;
+  /// Seconds that the light still needs to settle.
+  f32 settles = 0;
+};
+
 struct EnvironmentObject {
   Texture picture;
   Texture cube;
@@ -216,6 +235,11 @@ struct Pipelines {
   Pipeline tone_map;
   Pipeline particles;
   Pipeline emitters;
+  Pipeline probe;
+  Pipeline probe_distance;
+  Pipeline probe_follow;
+  Pipeline fog_light;
+  Pipeline fog_sum;
   Pipeline cloud_noise;
   Pipeline clouds;
   Pipeline cloud_shadow;
@@ -287,6 +311,91 @@ struct BounceConstants {
   u32 step = 0;
   u32 recent = no_index;
   u32 last_recent = no_index;
+};
+
+/// What the entries of fog.hlsl read.
+struct FogConstants {
+  Vec3 last_camera;
+  u32 history = no_index;
+  u32 source = no_index;
+  u32 target = no_index;
+};
+
+/// Cells of haze in front of the camera: across the picture, and into it.
+constexpr std::array<u32, 3> fog_grid{160, 90, 64};
+
+/// For one that leaves nothing flat.
+Transform inverse(const Transform &m)
+{
+  Vec3 x{m[0], m[4], m[8]};
+  Vec3 y{m[1], m[5], m[9]};
+  Vec3 z{m[2], m[6], m[10]};
+  Vec3 center{m[3], m[7], m[11]};
+  auto volume = dot(x, cross(y, z));
+  auto a = cross(y, z) * (1 / volume);
+  auto b = cross(z, x) * (1 / volume);
+  auto c = cross(x, y) * (1 / volume);
+  return {a.x, a.y, a.z, -dot(a, center), b.x, b.y, b.z, -dot(b, center), c.x, c.y, c.z, -dot(c, center)};
+}
+
+/// What the entries of probes.hlsl read.
+struct ProbeConstants {
+  u32 light = no_index;
+  u32 depth = no_index;
+  u32 views = no_index;
+  u32 target = no_index;
+  u32 distances = no_index;
+  u32 unused = 0;
+  std::array<u32, 2> tile{};
+  f32 farthest = 0;
+  f32 near_distance = 0;
+  f32 amount = 0;
+  f32 gain = 0;
+};
+
+/// Probes that may look around in one picture, those in one box, and the boxes in a scene.
+constexpr u32 probe_rate_limit = 16;
+constexpr u32 probe_limit = 4096;
+constexpr u32 probes_limit = 32;
+/// Each probe looks at six sides with so many pixels along each of their edges, as in probes.hlsl.
+constexpr u32 probe_sides = 6;
+constexpr u32 probe_side = 16;
+constexpr f32 probe_near = 0.02f;
+/// The lists that a probe draws: one for each side, and the shadows of the sun.
+constexpr u32 probe_lists = probe_sides + 1;
+constexpr u32 probe_shadow_size = 1024;
+/// Texels of a probe along the sides of its tiles, as in lighting.hlsli, and the tiles in a row.
+constexpr u32 probe_light_side = 8;
+constexpr u32 probe_distance_side = 16;
+constexpr u32 probe_columns = 64;
+/// Parts of things in instance sets that one side of a probe sees.
+constexpr u32 probe_set_limit = 1 << 14;
+
+Vec3 probe_position(const GpuProbes &probes, u32 number)
+{
+  auto &counts = probes.counts;
+  auto along = [&](u32 place, u32 count) {
+    return (static_cast<f32>(place) + 0.5f) / static_cast<f32>(count) * 2 - 1;
+  };
+  return apply(
+    probes.transform,
+    {
+      along(number % counts[0], counts[0]),
+      along(number / counts[0] % counts[1], counts[1]),
+      along(number / counts[0] / counts[1], counts[2]),
+    });
+}
+
+/// What ToneMapPS reads.
+struct ToneConstants {
+  u32 source = no_index;
+  u32 bloom = no_index;
+  u32 table = no_index;
+  u32 next_table = no_index;
+  Vec3 tint;
+  f32 contrast = 1;
+  f32 saturation = 1;
+  f32 next = 0;
 };
 
 /// A layer needs some height.
@@ -369,6 +478,14 @@ struct SetDraw {
   GpuSetDraw gpu;
 };
 
+/// A light probe that may look around in a picture.
+struct Look {
+  std::size_t box = 0;
+  u32 number = 0;
+  Vec3 position;
+  u64 looked = 0;
+};
+
 /// Lists that one draw() fills. They keep their memory for the next.
 struct Scratch {
   std::vector<GpuMesh> meshes;
@@ -388,6 +505,7 @@ struct Scratch {
   std::vector<CameraView> light_views;
   std::vector<Vec4> light_eyes;
   std::vector<GpuDecal> decals;
+  std::vector<f32> distances;
   std::vector<GpuParticle> particles;
   std::vector<GpuEmitter> emitters;
   std::vector<Matrix> light_matrices;
@@ -402,6 +520,16 @@ struct Scratch {
   std::vector<SetInstance> set_changed;
   std::vector<u32> places;
   std::vector<u32> last_places;
+  std::vector<u32> probe_places;
+  std::vector<GpuProbes> probe_boxes;
+  std::vector<LightProbesObject *> probe_objects;
+  /// Those whose light still changes.
+  std::vector<LightProbesObject *> unsettled;
+  std::vector<Look> looks_around;
+  std::vector<CameraView> probe_sides;
+  std::vector<u64> probe_frames;
+  std::vector<Matrix> probe_turns;
+  std::vector<CullView> probe_views;
   std::vector<DispatchArguments> dispatches;
   std::vector<CullView> views;
   std::vector<std::byte> bytes;
@@ -451,6 +579,11 @@ struct ViewState {
   std::array<Texture, 2> cloud_guides;
   /// The step that last drew them.
   u32 clouds_step = 0;
+  /// The light in each cell of the haze, in this picture and the last, and the step that last found it.
+  std::array<Texture, 2> fog;
+  u32 fog_step = 0;
+  f32 fog_reach = 0;
+  Vec3 last_position;
   /// Bounced light with the number of pictures in it, and the normals and distances there. Half the size of the
   /// picture, for the last one and the next.
   std::array<Texture, 2> bounced;
@@ -520,6 +653,13 @@ struct Renderer::Impl {
   Texture cloud_noise;
   Texture cloud_shadow;
   Texture cloud_volume;
+  /// The sum of the haze up to each place.
+  Texture fog_volume;
+  /// The sun as the probe that looks around right now sees it.
+  Texture probe_shadow;
+  /// Counts the pictures in which probes looked around, and the frame of the last one.
+  u64 probe_looks = 0;
+  u64 probe_frame = 0;
   RayScene ray_scene;
   u32 ray_limit = 0;
   std::vector<PosedMesh> posed;
@@ -548,6 +688,7 @@ struct Renderer::Impl {
   Pool<EnvironmentObject, EnvironmentTag> environments;
   Pool<ViewState, ViewTag> views;
   Pool<SkyObject, SkyShaderTag> skies;
+  Pool<LightProbesObject, LightProbesTag> probes;
   std::vector<OldMesh> old_meshes;
   /// New ones that rays cannot hit yet.
   std::vector<Mesh> unbuilt;
@@ -589,7 +730,7 @@ struct Renderer::Impl {
   /// With instances that show one side and instances that show both.
   u32 view_limit() const
   {
-    return sun_views + options.light_shadows + 1;
+    return sun_views + options.light_shadows + 1 + probe_rate_limit * probe_lists;
   }
 
   Result<void> reserve_numbers(u32 instances);
@@ -597,6 +738,8 @@ struct Renderer::Impl {
   Result<void> reserve_sets(u32 things, u32 draws, u32 groups);
   Result<void> reserve_detail(u32 count);
   Result<void> reserve_arguments(u32 instances, u32 draws, u32 looks, u32 bucket_counts);
+  void forget(const LightProbesObject &box);
+  Result<void> make_probe_shadow();
   /// The state of a view, or that of pictures without one.
   ViewState &state_of(View view);
   void forget(const ViewState &state);
@@ -615,6 +758,10 @@ struct Renderer::Impl {
   Result<void> light_sky(Frame &frame, const SkyObject &sky, u64 frame_data);
   /// Fill all levels of a cube from one with a sharp first level.
   void blur_cube(Frame &frame, Texture sharp, Texture cube);
+  /// Get the textures for volumetric fog ready.
+  Result<void> prepare_fog(ViewState &state);
+  /// Find out how much light is in the haze.
+  void light_fog(Frame &frame, ViewState &state, const Scene &scene, bool continues, Uses uses, u64 frame_data);
   /// Get the textures for clouds ready, for pictures of this size.
   Result<void> prepare_clouds(Frame &frame, ViewState &state, u32 picture_width, u32 picture_height);
   /// Returns what lays them over the picture.
@@ -706,7 +853,7 @@ Renderer::Impl::~Impl()
   views.each([&](View, const ViewState &state) {
     forget(state);
   });
-  for (auto texture : {cloud_noise, cloud_volume, cloud_shadow}) {
+  for (auto texture : {cloud_noise, cloud_volume, cloud_shadow, fog_volume, probe_shadow}) {
     device.destroy(texture);
   }
   device.destroy(ray_scene);
@@ -723,6 +870,9 @@ Renderer::Impl::~Impl()
   environments.each([&](Environment, const EnvironmentObject &environment) {
     device.destroy(environment.picture);
     device.destroy(environment.cube);
+  });
+  probes.each([&](LightProbes, const LightProbesObject &box) {
+    forget(box);
   });
   skies.each([&](SkyShader, const SkyObject &sky) {
     device.destroy(sky.picture);
@@ -751,6 +901,11 @@ Renderer::Impl::~Impl()
       p.tone_map,
       p.particles,
       p.emitters,
+      p.probe,
+      p.probe_distance,
+      p.probe_follow,
+      p.fog_light,
+      p.fog_sum,
       p.cloud_noise,
       p.clouds,
       p.cloud_shadow,
@@ -796,12 +951,46 @@ ViewState &Renderer::Impl::state_of(View view)
 void Renderer::Impl::forget(const ViewState &state)
 {
   for (auto *pair :
-    {&state.history, &state.moves, &state.clouds, &state.cloud_guides, &state.bounced, &state.guides, &state.recent}) {
+    {&state.history,
+      &state.moves,
+      &state.clouds,
+      &state.cloud_guides,
+      &state.bounced,
+      &state.guides,
+      &state.recent,
+      &state.fog}) {
     device.destroy((*pair)[0]);
     device.destroy((*pair)[1]);
   }
   device.destroy(state.pyramid);
   device.destroy(state.exposure);
+}
+
+void Renderer::Impl::forget(const LightProbesObject &box)
+{
+  device.destroy(box.wanted);
+  device.destroy(box.light);
+  device.destroy(box.distances);
+}
+
+Result<void> Renderer::Impl::make_probe_shadow()
+{
+  if (probe_shadow) {
+    return {};
+  }
+  auto made = device.create_texture({
+    .format = depth_format,
+    .width = probe_shadow_size,
+    .height = probe_shadow_size,
+    // Shaders expect several, as the sun has for the camera.
+    .layers = 2,
+    .name = "Sun shadows for probes",
+  });
+  if (!made) {
+    return fail(made.error());
+  }
+  probe_shadow = *made;
+  return {};
 }
 
 void Renderer::Impl::forget(const SurfacePipelines &old)
@@ -1060,6 +1249,13 @@ Result<void> Renderer::Impl::make_pipelines()
   particles.vertex = embedded(EmitterVS);
   particles.name = "Emitters";
   pipelines.emitters = keep(device.create_pipeline(particles));
+  pipelines.probe = keep(device.create_pipeline(ComputePipelineDesc{embedded(ProbeCS), "Light of probes"}));
+  pipelines.probe_distance = keep(
+    device.create_pipeline(ComputePipelineDesc{embedded(ProbeDistanceCS), "Distances of probes"}));
+  pipelines.probe_follow = keep(
+    device.create_pipeline(ComputePipelineDesc{embedded(ProbeFollowCS), "Change of probes"}));
+  pipelines.fog_light = keep(device.create_pipeline(ComputePipelineDesc{embedded(FogLightCS), "Light in fog"}));
+  pipelines.fog_sum = keep(device.create_pipeline(ComputePipelineDesc{embedded(FogSumCS), "Sum of fog"}));
   pipelines.cloud_noise = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudNoiseCS), "Cloud noise"}));
   pipelines.clouds = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudsCS), "Clouds"}));
   pipelines.cloud_shadow = keep(device.create_pipeline(ComputePipelineDesc{embedded(CloudShadowCS), "Cloud shadows"}));
@@ -1442,6 +1638,64 @@ void Renderer::Impl::effect(
     return (static_cast<u32>(size) + 7) / 8;
   };
   pass.dispatch(groups(constants.size.x), groups(constants.size.y));
+}
+
+Result<void> Renderer::Impl::prepare_fog(ViewState &state)
+{
+  for (auto *texture : {&state.fog[0], &state.fog[1], &fog_volume}) {
+    if (*texture) {
+      continue;
+    }
+    auto made = device.create_texture({
+      .kind = TextureKind::volume,
+      .format = light_format,
+      .width = fog_grid[0],
+      .height = fog_grid[1],
+      .depth = fog_grid[2],
+      .storage = true,
+      .name = "Fog",
+    });
+    if (!made) {
+      return fail(made.error());
+    }
+    *texture = *made;
+    state.fog_step = 0;
+  }
+  return {};
+}
+
+void Renderer::Impl::light_fog(
+  Frame &frame,
+  ViewState &state,
+  const Scene &scene,
+  bool continues,
+  Uses uses,
+  u64 frame_data)
+{
+  auto next = state.step % 2;
+  FogConstants constants{.last_camera = state.last_position, .target = device.storage(state.fog[next])};
+  uses.emplace_back(state.fog[next], Access::storage);
+  if (continues && state.fog_step + 1 == state.step && state.fog_reach == scene.fog.reach) {
+    constants.history = device.sampled(state.fog[1 - next]);
+    uses.emplace_back(state.fog[1 - next], Access::sampled);
+  }
+  state.fog_step = state.step;
+  state.fog_reach = scene.fog.reach;
+  {
+    auto pass = frame.compute({.name = "Light in fog", .uses = std::move(uses)});
+    pass.bind(pipelines.fog_light);
+    pass.uniforms(1, frame_data);
+    pass.constants(constants);
+    pass.dispatch(fog_grid[0] / 4, (fog_grid[1] + 3) / 4, fog_grid[2] / 4);
+  }
+  auto pass = frame.compute({
+    .name = "Sum of fog",
+    .uses = {{state.fog[next], Access::sampled}, {fog_volume, Access::storage}},
+  });
+  pass.bind(pipelines.fog_sum);
+  pass.uniforms(1, frame_data);
+  pass.constants(FogConstants{.source = device.sampled(state.fog[next]), .target = device.storage(fog_volume)});
+  pass.dispatch(fog_grid[0] / 8, (fog_grid[1] + 7) / 8);
 }
 
 Result<void> Renderer::Impl::prepare_clouds(Frame &frame, ViewState &state, u32 picture_width, u32 picture_height)
@@ -2099,6 +2353,9 @@ MaterialObject Renderer::Impl::make_material(const MaterialDesc &desc) const
   if (desc.two_sided) {
     gpu.flags |= two_sided_flag;
   }
+  if (!desc.decals) {
+    gpu.flags |= unpainted_flag;
+  }
   MaterialObject out{
     .gpu = gpu,
     .surface = desc.surface,
@@ -2461,6 +2718,94 @@ void Renderer::destroy(SkyShader shader)
   }
 }
 
+Result<LightProbes> Renderer::create_light_probes(const LightProbesDesc &desc)
+{
+  auto &device = impl_->device;
+  auto &counts = desc.counts;
+  auto count = u64{counts[0]} * counts[1] * counts[2];
+  auto &m = desc.transform;
+  Vec3 x{m[0], m[4], m[8]};
+  Vec3 y{m[1], m[5], m[9]};
+  Vec3 z{m[2], m[6], m[10]};
+  auto volume = dot(x, cross(y, z));
+  bool valid = count && std::ranges::max(counts) <= probe_limit && count <= probe_limit && volume != 0 &&
+    desc.fade >= 0 && desc.reach > probe_near;
+  if (!valid) {
+    return fail(Errc::invalid_argument);
+  }
+  Vec3 half_size{length(x), length(y), length(z)};
+  auto columns = std::min(static_cast<u32>(count), probe_columns);
+  auto rows = (static_cast<u32>(count) + columns - 1) / columns;
+  Result<void> result;
+  auto make = [&](Format format, u32 side, u32 texel_size, const char *name) {
+    auto made = device.create_texture({
+      .format = format,
+      .width = columns * side,
+      .height = rows * side,
+      .storage = true,
+      .name = desc.name + name,
+    });
+    if (!made) {
+      result = fail(made.error());
+      return Texture{};
+    }
+    std::vector<std::byte> nothing(std::size_t{columns} * side * rows * side * texel_size);
+    if (auto cleared = device.upload(*made, nothing); !cleared) {
+      result = cleared;
+    }
+    return *made;
+  };
+  auto apart = std::min({
+    2 * half_size.x / static_cast<f32>(counts[0]),
+    2 * half_size.y / static_cast<f32>(counts[1]),
+    2 * half_size.z / static_cast<f32>(counts[2]),
+  });
+  LightProbesObject object{
+    .desc = desc,
+    .gpu =
+      {
+        .inverse = inverse(desc.transform),
+        .transform = desc.transform,
+        .counts = counts,
+        .columns = columns,
+        .half_size = half_size,
+        .fade = desc.fade,
+        .shift = std::min(apart * 0.2f, 0.3f),
+      },
+    .wanted = make(light_format, probe_light_side, 8, ": what they saw"),
+    .light = make(light_format, probe_light_side, 8, ": light"),
+    .distances = make(Format::rg16_float, probe_distance_side, 4, ": distances"),
+    .looked = std::vector<u64>(static_cast<std::size_t>(count)),
+  };
+  LightProbes handle;
+  if (result) {
+    std::scoped_lock lock(impl_->mutex);
+    handle = impl_->probes.add(object);
+  }
+  if (!handle) {
+    impl_->forget(object);
+    return fail(result ? make_error_code(Errc::out_of_memory) : result.error());
+  }
+  return handle;
+}
+
+f32 Renderer::filled(LightProbes probes)
+{
+  std::scoped_lock lock(impl_->mutex);
+  auto *object = impl_->probes.find(probes);
+  require(object, "These light probes were destroyed or never existed");
+  return static_cast<f32>(object->filled) / static_cast<f32>(object->looked.size());
+}
+
+void Renderer::destroy(LightProbes probes)
+{
+  std::scoped_lock lock(impl_->mutex);
+  LightProbesObject object;
+  if (impl_->probes.remove(probes, object)) {
+    impl_->forget(object);
+  }
+}
+
 Result<void> Renderer::change(const RendererOptions &options)
 {
   auto &impl = *impl_;
@@ -2774,7 +3119,6 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto &state = impl.state_of(view_handle);
   auto &device = impl.device;
   require(scene.lights.size() <= light_limit, "A scene has more than 1024 lights");
-  require(scene.decals.size() <= decal_limit, "A scene has more than 256 decals");
   auto &description = device.description(target);
   require(description.format == impl.options.target, "The target has another format than the Renderer was made for");
   auto aspect = static_cast<f32>(description.width) / static_cast<f32>(description.height);
@@ -2945,7 +3289,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .morph_count = static_cast<u32>(std::min(mesh->bounds.morphs.size(), instance.morph_weights.size())),
       .posed = no_index,
       .values = instance.values,
+      .moves = posed || instance.last_transform.value_or(instance.transform) != instance.transform,
     };
+    out.moves = out.moves || out.morph_count;
     if (posed) {
       out.joints = static_cast<u32>(joints.size());
       out.last_joints = out.joints;
@@ -3130,6 +3476,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .point_light = !spot,
     });
   }
+  auto camera = camera_view(scene.camera, aspect);
   auto &decals = fresh(scratch.decals);
   for (auto &decal : scene.decals) {
     auto &m = decal.transform;
@@ -3141,18 +3488,38 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     if (volume == 0) {
       continue;
     }
-    auto a = cross(y, z) * (1 / volume);
-    auto b = cross(z, x) * (1 / volume);
-    auto c = cross(x, y) * (1 / volume);
+    auto radius = length(x) + length(y) + length(z);
+    bool outside = std::ranges::any_of(camera.planes, [&](Vec4 plane) {
+      return plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w < -radius;
+    });
+    if (outside) {
+      continue;
+    }
     decals.push_back({
-      .inverse = {a.x, a.y, a.z, -dot(a, center), b.x, b.y, b.z, -dot(b, center), c.x, c.y, c.z, -dot(c, center)},
+      .inverse = inverse(m),
       .color = decal.color,
       .center = center,
-      .radius = length(x) + length(y) + length(z),
+      .radius = radius,
       .from = normalize(z),
       .color_map = decal.color_map ? device.sampled(decal.color_map) : no_index,
       .roughness = decal.roughness,
       .metalness = decal.metalness,
+      .normal_map = decal.normal_map ? device.sampled(decal.normal_map) : no_index,
+      .emission_map = decal.emission_map ? device.sampled(decal.emission_map) : no_index,
+      .emission = decal.emission,
+    });
+  }
+  if (decals.size() > decal_limit) {
+    // Leave out the farthest ones, and keep the others in their order.
+    auto distance = [&](const GpuDecal &decal) {
+      return length(decal.center - scene.camera.position) - decal.radius;
+    };
+    auto &distances = fresh(scratch.distances);
+    distances.resize(decals.size());
+    std::ranges::transform(decals, distances.begin(), distance);
+    std::ranges::nth_element(distances, distances.begin() + decal_limit);
+    std::erase_if(decals, [&](const GpuDecal &decal) {
+      return distance(decal) >= distances[decal_limit];
     });
   }
   auto &particles = fresh(scratch.particles);
@@ -3219,6 +3586,66 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     return dot(emitter.position - scene.camera.position, ahead);
   });
   auto last_view = sun_views + static_cast<u32>(light_views.size());
+
+  // Light probes. Some of them look around in this picture, and each of those draws lists of its own after all others.
+  require(scene.probes.size() <= probes_limit, "A scene has more than 32 boxes of light probes");
+  auto &probe_boxes = fresh(scratch.probe_boxes);
+  auto &probe_objects = fresh(scratch.probe_objects);
+  auto &looks_around = fresh(scratch.looks_around);
+  auto &unsettled = fresh(scratch.unsettled);
+  Uses probe_uses;
+  if (!scene.probes.empty()) {
+    std::scoped_lock lock(impl.mutex);
+    auto rate = std::min(impl.options.probe_rate, probe_rate_limit);
+    // Once for all pictures of a frame.
+    bool looks = impl.probe_frame != frame.number() || !impl.probe_looks;
+    for (auto handle : scene.probes) {
+      auto *object = impl.probes.find(handle);
+      require(object, "A scene names light probes that were destroyed or never existed");
+      auto gpu = object->gpu;
+      gpu.light = device.sampled(object->light);
+      gpu.distances = device.sampled(object->distances);
+      probe_boxes.push_back(gpu);
+      probe_uses.emplace_back(object->light, Access::sampled);
+      probe_uses.emplace_back(object->distances, Access::sampled);
+      for (u32 i = 0; looks && rate && i < object->looked.size(); ++i) {
+        looks_around.push_back({probe_objects.size(), i, probe_position(gpu, i), object->looked[i]});
+      }
+      probe_objects.push_back(object);
+    }
+    if (looks && rate) {
+      impl.probe_frame = frame.number();
+      ++impl.probe_looks;
+      auto sooner = [&](const Look &a, const Look &b) {
+        if (a.looked || b.looked) {
+          return a.looked < b.looked;
+        }
+        return length(a.position - scene.camera.position) < length(b.position - scene.camera.position);
+      };
+      auto chosen = std::min<std::size_t>(rate, looks_around.size());
+      std::ranges::partial_sort(looks_around, looks_around.begin() + static_cast<std::ptrdiff_t>(chosen), sooner);
+      looks_around.resize(chosen);
+      for (auto &look : looks_around) {
+        auto &object = *probe_objects[look.box];
+        object.filled += !look.looked;
+        object.looked[look.number] = impl.probe_looks;
+        object.settles = 3;
+      }
+    }
+    for (auto *object : probe_objects) {
+      if (looks && object->settles > 0) {
+        object->settles -= std::max(scene.seconds, 0.0f);
+        unsettled.push_back(object);
+      }
+    }
+  }
+  if (!looks_around.empty()) {
+    if (auto made = impl.make_probe_shadow(); !made) {
+      return made;
+    }
+  }
+  auto first_probe_view = last_view + 1;
+  auto view_count = first_probe_view + static_cast<u32>(looks_around.size()) * probe_lists;
   // The second look takes up what is left of each job of the first one, and may add as many of its own.
   auto all_looks = std::accumulate(bucket_looks.begin(), bucket_looks.end(), u64{0});
   auto job_limit = static_cast<u32>(std::min<u64>(all_looks, impl.options.meshlet_limit / meshlet_group));
@@ -3233,10 +3660,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   };
   auto &places = places_for(job_limit, scratch.places);
   auto &last_places = places_for(job_limit * 2, scratch.last_places);
+  // Probes draw whole instances.
+  auto &probe_places = places_for(0, scratch.probe_places);
   auto buckets = [&](u32 view) {
+    if (view >= first_probe_view) {
+      auto first = last_view * places.back() + last_places.back() + (view - first_probe_view) * probe_places.back();
+      return Buckets{first, probe_places};
+    }
     return Buckets{view * places.back(), view == last_view ? last_places : places};
   };
-  auto draw_limit = last_view * places.back() + last_places.back();
+  auto draw_limit = buckets(view_count).first;
   if (auto reserved = impl.reserve_numbers(static_cast<u32>(instances.size())); !reserved) {
     return reserved;
   }
@@ -3244,15 +3677,15 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         std::max(count, 1u),
         std::max(draw_limit, 1u),
         job_limit * (last_view + 1),
-        (last_view + 1) * bucket_count);
+        view_count * bucket_count);
     !reserved) {
     return reserved;
   }
 
   if (group_count) {
     auto reserved = impl.reserve_sets(
-      set_limit * (last_view + 1),
-      set_buckets.draw_count * (last_view + 1),
+      set_limit * (last_view + 1) + probe_set_limit * (view_count - first_probe_view),
+      set_buckets.draw_count * view_count,
       group_count);
     if (!reserved) {
       return reserved;
@@ -3261,7 +3694,6 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   if (auto remembered = impl.remember_size(state, description.width, description.height); !remembered) {
     return remembered;
   }
-  auto camera = camera_view(scene.camera, aspect);
   bool continues = state.has_history && !scene.cut;
   auto target_size = Vec2{static_cast<f32>(width), static_cast<f32>(height)};
   auto output_size = Vec2{static_cast<f32>(description.width), static_cast<f32>(description.height)};
@@ -3344,6 +3776,18 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       return prepared;
     }
   }
+  bool hazy = impl.options.volumetric_fog && scene.fog.density > 0 && scene.fog.reach > 0;
+  if (hazy) {
+    if (auto prepared = impl.prepare_fog(state); !prepared) {
+      return prepared;
+    }
+  } else {
+    // It takes much memory, and may be gone for long.
+    for (auto &texture : state.fog) {
+      device.destroy(texture);
+      texture = {};
+    }
+  }
   auto past = state.history[state.step % 2];
   // Whether the last picture is there to look things up in.
   bool looks_back = continues && impl.options.antialiasing;
@@ -3378,6 +3822,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   }
   auto places_index = listed(places);
   auto last_places_index = listed(last_places);
+  auto probe_places_index = looks_around.empty() ? no_index : listed(probe_places);
   bool knows_last = continues && state.last_constants.size() == scene.constants.size();
   auto program = frame.raw(scene.constants);
   auto last_program = knows_last ? frame.raw(state.last_constants) : program;
@@ -3488,6 +3933,13 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     .fog_sky = std::clamp(scene.fog.sky, 0.0f, 1.0f),
     .solid_light = copies ? device.sampled(*solid_light) : no_index,
     .solid_depth = copies ? device.sampled(*solid_depth) : no_index,
+    .contact = impl.options.contact_shadows && shadows ? std::max(scene.sun.contact_distance, 0.0f) : 0,
+    .fog_sides = scene.fog.sun_sides,
+    .fog_lamps = std::max(scene.fog.lamps, 0.0f),
+    .fog_volume = hazy ? device.sampled(impl.fog_volume) : no_index,
+    .fog_reach = std::max(scene.fog.reach, 1e-3f),
+    .probes = listed(probe_boxes),
+    .probe_count = static_cast<u32>(probe_boxes.size()),
     .environment_waves = environment ? environment->waves : decltype(EnvironmentObject::waves){},
   };
   state.last_view_projection = camera.view_projection;
@@ -3510,6 +3962,21 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
 
   // The jobs of one view may become draws of another.
   auto constants_for = [&](u32 view, u32 job_view, bool writes) {
+    if (view >= first_probe_view) {
+      return CullConstants{
+        .count = count,
+        .arguments = device.storage(impl.arguments),
+        .counts = device.storage(impl.counts),
+        .view = view,
+        .first_argument = buckets(view).first,
+        .buckets = probe_places_index,
+        .meshlets = no_index,
+        .jobs = no_index,
+        .dispatches = no_index,
+        .draws = device.storage(impl.draw_counts),
+        .bucket_count = bucket_count,
+      };
+    }
     return CullConstants{
       .count = count,
       .arguments = device.storage(impl.arguments),
@@ -3527,7 +3994,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     };
   };
   auto set = [&](ComputePass &pass, CullView settings) {
-    settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
+    if (!settings.level_scale) {
+      settings.level_scale = camera.projection.y * static_cast<f32>(height) / 2 / impl.options.level_error;
+    }
     settings.pyramid_size = {static_cast<f32>(state.pyramid_desc.width), static_cast<f32>(state.pyramid_desc.height)};
     pass.uniforms(2, settings);
   };
@@ -3561,13 +4030,14 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   auto models_index = group_count ? listed(models) : no_index;
   auto set_draws_index = group_count ? listed(set_draws) : no_index;
   auto set_constants = [&](u32 view) {
+    bool probe = view >= first_probe_view;
     return SetConstants{
       .view = view,
       .set_count = static_cast<u32>(sets.size()),
       .models = models_index,
       .draws = set_draws_index,
       .draw_count = set_buckets.draw_count,
-      .limit = set_limit,
+      .limit = probe ? probe_set_limit : set_limit,
       .found = device.storage(impl.found),
       .sorted = device.storage(impl.sorted),
       .places = device.storage(impl.set_places),
@@ -3575,10 +4045,16 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .arguments = device.storage(impl.set_arguments),
       .dispatches = device.storage(impl.set_dispatches),
       .totals = device.storage(impl.counts),
+      .first = probe ? first_probe_view * set_limit + (view - first_probe_view) * probe_set_limit : view * set_limit,
     };
   };
   // Find what some views show of all sets, and turn it into draws.
-  auto find_in_sets = [&](u32 first_view, std::span<const CullView> looks, auto &&wanted, bool looks_at_pyramid) {
+  auto find_in_sets = [&](
+                        u32 first_view,
+                        std::span<const CullView> looks,
+                        auto &&wanted,
+                        bool looks_at_pyramid,
+                        std::span<const u64> frames = {}) {
     auto uses = set_uses;
     for (auto buffer : {impl.found, impl.set_places, impl.set_counts, impl.set_hidden}) {
       uses.emplace_back(buffer, Access::storage);
@@ -3599,6 +4075,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
           look.hidden = device.storage(impl.set_hidden);
         }
         set(pass, look);
+        if (!frames.empty()) {
+          pass.uniforms(1, frames[i]);
+        }
         for (u32 first = 0; first < group_count; first += group_limit) {
           auto constants = set_constants(first_view + i);
           constants.first_group = first;
@@ -3651,9 +4130,9 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
         .name = "Reset sets",
         .uses = {{impl.set_counts, Access::copy_destination}, {impl.set_places, Access::copy_destination}},
       });
-      auto nothing = scratch.zeros<u32>((last_view + 1) * std::max(set_buckets.draw_count, 1u));
+      auto nothing = scratch.zeros<u32>(view_count * std::max(set_buckets.draw_count, 1u));
       pass.write(impl.set_places, std::as_bytes(nothing));
-      pass.write(impl.set_counts, std::as_bytes(nothing.first(last_view + 1)));
+      pass.write(impl.set_counts, std::as_bytes(nothing.first(view_count)));
     }
     {
       auto pass = frame.copy({
@@ -3665,7 +4144,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
             {impl.dispatches, Access::copy_destination},
           },
       });
-      pass.write(impl.draw_counts, std::as_bytes(scratch.zeros<u32>((last_view + 1) * bucket_count)));
+      pass.write(impl.draw_counts, std::as_bytes(scratch.zeros<u32>(view_count * bucket_count)));
       pass.write(impl.counts, std::as_bytes(scratch.zeros<DrawCounts>(impl.view_limit())));
       fresh(scratch.dispatches).resize(impl.view_limit());
       pass.write(impl.dispatches, std::as_bytes(std::span(scratch.dispatches)));
@@ -3790,6 +4269,221 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     draw_list(pass, &SurfacePipelines::shadow, view, view);
   }
 
+  if (!looks_around.empty() || !unsettled.empty()) {
+    // Everything that a probe sees, in six pictures beside each other.
+    TextureDesc desc{.format = light_format, .width = probe_side * probe_sides, .height = probe_side, .target = true};
+    desc.name = "Light around a probe";
+    auto around = frame.temporary(desc);
+    desc.format = motion_format;
+    desc.name = "Motion around a probe";
+    auto around_motion = frame.temporary(desc);
+    desc.format = depth_format;
+    desc.target = false;
+    desc.name = "Depth around a probe";
+    auto around_depth = frame.temporary(desc);
+    for (auto *made : {&around, &around_motion, &around_depth}) {
+      if (!*made) {
+        return fail(made->error());
+      }
+    }
+    for (u32 i = 0; i < looks_around.size(); ++i) {
+      auto &look = looks_around[i];
+      auto &object = *probe_objects[look.box];
+      auto first_list = first_probe_view + i * probe_lists;
+      auto sun_list = first_list + probe_sides;
+      auto &sides = fresh(scratch.probe_sides);
+      Light middle{.position = look.position, .range = object.desc.reach};
+      // Exactly a quarter of a turn, without the margin that shadows need.
+      add_light_views(middle, 1u << 31, sides, probe_near);
+      auto cascade = sun_cascade(look.position, object.desc.reach, sun, probe_shadow_size);
+      auto seen = data;
+      seen.camera = look.position;
+      seen.shadow_map = device.sampled(impl.probe_shadow);
+      seen.cascades.fill(cascade.matrix);
+      seen.cascade_texels.fill(cascade.texel);
+      seen.cascade_ends.fill(1e6f);
+      seen.size = {static_cast<f32>(probe_side), static_cast<f32>(probe_side)};
+      seen.output_size = seen.size;
+      seen.near_distance = probe_near;
+      seen.jitter = {};
+      seen.mip_bias = 0;
+      seen.fog_density = 0;
+      seen.decal_count = 0;
+      seen.transparent = false;
+      seen.mirrors = false;
+      seen.contact = 0;
+      seen.probe_look = true;
+      for (auto *none :
+        {&seen.clusters,
+          &seen.occlusion,
+          &seen.last_light,
+          &seen.bounced,
+          &seen.ray_scene,
+          &seen.clouds,
+          &seen.detail,
+          &seen.cloud_shadow,
+          &seen.solid_light,
+          &seen.solid_depth,
+          &seen.fog_volume}) {
+        *none = no_index;
+      }
+      auto &frames = fresh(scratch.probe_frames);
+      auto &turns = fresh(scratch.probe_turns);
+      auto &views = fresh(scratch.probe_views);
+      for (auto &side : sides) {
+        seen.view = side.view;
+        seen.view_projection = side.view_projection;
+        seen.last_view_projection = side.view_projection;
+        seen.projection = side.projection;
+        frames.push_back(frame.uniforms(seen));
+        turns.push_back(side.view);
+        views.push_back({.planes = side.planes});
+      }
+      views.push_back({.planes = cascade.planes});
+      frames.push_back(frames[0]);
+      for (auto &view : views) {
+        view.level_scale = static_cast<f32>(probe_side) / 2 / impl.options.level_error;
+        view.resting = true;
+      }
+      if (count) {
+        auto pass = frame.compute({
+          .name = "Cull for a probe",
+          .uses =
+            {
+              {impl.arguments, Access::storage},
+              {impl.counts, Access::storage},
+              {impl.draw_counts, Access::storage},
+            },
+        });
+        pass.bind(impl.pipelines.cull);
+        for (u32 j = 0; j < probe_lists; ++j) {
+          pass.uniforms(1, frames[j]);
+          cull(pass, first_list + j, views[j]);
+        }
+      }
+      if (group_count) {
+        find_in_sets(
+          first_list,
+          views,
+          [](u32) {
+            return true;
+          },
+          false,
+          frames);
+      }
+      // Both sides of everything, so that a probe within a wall sees that it is.
+      auto draw_both = [&](RenderPass &pass, auto kind, u32 view, u32 list, u64 uniforms) {
+        for (u32 j = 0; j < shaders.size(); ++j) {
+          auto &kinds = shaders[j].*kind;
+          auto solid_kind = kinds.size() > 2 ? 3 : 1;
+          DrawPipelines chosen{kinds[solid_kind], kinds[1], kinds[1], kinds[solid_kind]};
+          impl.draw_instances(pass, chosen, j, view, list, buckets(list), uniforms);
+          if (group_count) {
+            impl.draw_sets(pass, chosen, j, view, list, set_buckets, uniforms);
+          }
+        }
+      };
+      auto each_side = [&](RenderPass &pass, auto kind) {
+        for (u32 j = 0; solid && j < probe_sides; ++j) {
+          pass.viewport({
+            .x = static_cast<f32>(j * probe_side),
+            .width = static_cast<f32>(probe_side),
+            .height = static_cast<f32>(probe_side),
+          });
+          pass.scissor(static_cast<i32>(j * probe_side), 0, probe_side, probe_side);
+          draw_both(pass, kind, 0, first_list + j, frames[j]);
+        }
+      };
+      if (shadows) {
+        auto pass = frame.render({
+          .name = "Sun shadows for a probe",
+          .depth = {.texture = impl.probe_shadow},
+          .uses = draws,
+        });
+        draw_both(pass, &SurfacePipelines::shadow, 1, sun_list, frames[0]);
+      }
+      {
+        auto pass = frame.render({.name = "Depth for a probe", .depth = {.texture = *around_depth}, .uses = draws});
+        each_side(pass, &SurfacePipelines::depth);
+      }
+      {
+        auto uses = draws;
+        uses.insert(uses.end(), sky_uses.begin(), sky_uses.end());
+        uses.insert(uses.end(), probe_uses.begin(), probe_uses.end());
+        if (shadows) {
+          uses.emplace_back(impl.probe_shadow, Access::sampled);
+        }
+        if (!light_views.empty()) {
+          uses.emplace_back(impl.light_shadow_map, Access::sampled);
+        }
+        auto pass = frame.render({
+          .name = "Surfaces for a probe",
+          .colors = {{.texture = *around}, {.texture = *around_motion}},
+          .depth = {.texture = *around_depth, .load = Load::load, .read_only = true},
+          .uses = std::move(uses),
+        });
+        each_side(pass, &SurfacePipelines::surface);
+      }
+      {
+        Uses uses{
+          {*around, Access::sampled},
+          {*around_depth, Access::sampled},
+          {object.wanted, Access::storage},
+          {object.distances, Access::storage},
+        };
+        uses.insert(uses.end(), sky_uses.begin(), sky_uses.end());
+        auto pass = frame.compute({.name = "Light of a probe", .uses = std::move(uses)});
+        pass.uniforms(1, frames[0]);
+        auto &half_size = object.gpu.half_size;
+        auto &counts = object.gpu.counts;
+        Vec3 apart{
+          half_size.x / static_cast<f32>(counts[0]),
+          half_size.y / static_cast<f32>(counts[1]),
+          half_size.z / static_cast<f32>(counts[2])};
+        ProbeConstants constants{
+          .light = device.sampled(*around),
+          .depth = device.sampled(*around_depth),
+          .views = frame.structured(std::span<const Matrix>(turns)),
+          .target = device.storage(object.wanted),
+          .distances = device.storage(object.distances),
+          .tile = {look.number % object.gpu.columns, look.number / object.gpu.columns},
+          // Surfaces only ask probes of the cell that they are in.
+          .farthest = std::min(4 * length(apart), object.desc.reach),
+          .near_distance = probe_near,
+        };
+        if (pass.bind(impl.pipelines.probe)) {
+          pass.constants(constants);
+          pass.dispatch(1, 1);
+        }
+        if (pass.bind(impl.pipelines.probe_distance)) {
+          pass.constants(constants);
+          pass.dispatch(probe_distance_side / 8, probe_distance_side / 8);
+        }
+      }
+    }
+    for (auto *object : unsettled) {
+      auto pass = frame.compute({
+        .name = "Change of probes",
+        .uses = {{object->wanted, Access::sampled}, {object->light, Access::storage}},
+      });
+      auto passed = std::max(scene.seconds, 0.0f);
+      if (pass.bind(impl.pipelines.probe_follow)) {
+        pass.constants(
+          ProbeConstants{
+            .light = device.sampled(object->wanted),
+            .target = device.storage(object->light),
+            .amount = 1 - std::exp(-3 * passed),
+            .gain = 4 * passed,
+          });
+        auto size = device.description(object->light);
+        pass.dispatch((size.width + 7) / 8, (size.height + 7) / 8);
+      }
+    }
+    frame.release(*around);
+    frame.release(*around_motion);
+    frame.release(*around_depth);
+  }
+
   auto light = frame.temporary(
     {.format = light_format, .width = width, .height = height, .target = true, .name = "Light"});
   auto motion = frame.temporary(
@@ -3860,6 +4554,23 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     });
     draw_list(pass, &SurfacePipelines::depth, 0, last_view);
   }
+  /// What everything between the camera and a surface needs to know.
+  auto air_uses = sky_uses;
+  if (hazy) {
+    auto uses = sky_uses;
+    uses.emplace_back(*depth, Access::sampled);
+    if (shadows) {
+      uses.emplace_back(impl.shadow_map, Access::sampled);
+    }
+    if (!light_views.empty()) {
+      uses.emplace_back(impl.light_shadow_map, Access::sampled);
+    }
+    if (!lights.empty() || !decals.empty()) {
+      uses.emplace_back(impl.clusters, Access::sampled);
+    }
+    impl.light_fog(frame, state, scene, continues, std::move(uses), frame_data);
+    air_uses.emplace_back(impl.fog_volume, Access::sampled);
+  }
   CloudConstants cloud_cover;
   if (cloudy) {
     cloud_cover = impl.draw_clouds(
@@ -3868,7 +4579,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       scene,
       *depth,
       continues,
-      sky_uses,
+      air_uses,
       cloud_center,
       cloud_volume,
       frame_data);
@@ -3967,7 +4678,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
     if (cloud_volume) {
       uses.emplace_back(impl.cloud_volume, Access::sampled);
     }
-    bool reads_depth = !particles.empty() || !emitters.empty() || reflects || cloudy || skin || !scene.passes.empty();
+    bool reads_depth = !particles.empty() || !emitters.empty() || reflects || cloudy || skin || data.contact > 0 ||
+      !scene.passes.empty();
     if (reads_depth) {
       uses.emplace_back(*depth, Access::sampled);
     }
@@ -3988,7 +4700,8 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       uses.emplace_back(rooms[1], Access::sampled);
       uses.emplace_back(state.guides[state.step % 2], Access::sampled);
     }
-    uses.insert(uses.end(), sky_uses.begin(), sky_uses.end());
+    uses.insert(uses.end(), air_uses.begin(), air_uses.end());
+    uses.insert(uses.end(), probe_uses.begin(), probe_uses.end());
     if (!light_views.empty()) {
       uses.emplace_back(impl.light_shadow_map, Access::sampled);
     }
@@ -4206,7 +4919,18 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
       .uses = uses,
     });
     pass.uniforms(1, frame_data);
-    pass.constants(std::array<u32, 2>{device.sampled(finished), *bloom ? device.sampled(*bloom) : no_index});
+    auto &grading = scene.grading;
+    pass.constants(
+      ToneConstants{
+        .source = device.sampled(finished),
+        .bloom = *bloom ? device.sampled(*bloom) : no_index,
+        .table = grading.table ? device.sampled(grading.table) : no_index,
+        .next_table = grading.next_table ? device.sampled(grading.next_table) : no_index,
+        .tint = grading.tint,
+        .contrast = grading.contrast,
+        .saturation = grading.saturation,
+        .next = std::clamp(grading.next, 0.0f, 1.0f),
+      });
     if (pass.bind(impl.pipelines.tone_map)) {
       pass.draw(3);
     }
@@ -4261,6 +4985,7 @@ Result<void> Renderer::draw(Frame &frame, const Scene &scene, Texture target, Vi
   }
   state.last_camera = camera;
   state.last_near = scene.camera.near_distance;
+  state.last_position = scene.camera.position;
   return {};
 }
 

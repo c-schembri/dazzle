@@ -23,14 +23,16 @@ struct Cascade {
 };
 
 /// A light that casts shadows: one view for a spotlight, or one for each side of a cube.
-void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out);
+void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out, f32 near_distance = 0.02f);
 
 Matrix multiply(const Matrix &a, const Matrix &b);
 
 /// Depth is 1 at the near distance and falls to 0 infinitely far away.
 CameraView camera_view(const Camera &camera, f32 aspect);
 
-/// Four boxes along the view for the shadows of the sun. They move in whole texels, so edges do not shimmer.
+/// A box around a ball, and four of them along the view for the shadows of the sun. They move in whole texels, so edges
+/// do not shimmer.
+Cascade sun_cascade(Vec3 center, f32 radius, Vec3 toward_sun, u32 size);
 std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect, const Sun &sun, u32 size);
 
 } // namespace dazzle::detail

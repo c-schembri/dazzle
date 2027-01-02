@@ -216,6 +216,39 @@ float sun_visibility(float3 world, float3 normal, float depth)
   return lerp(light, 1, smoothstep(0.9 * end, end, depth));
 }
 
+// The part of the light of the sun that small things right beside a place leave, found by following the light a little
+// way over the picture.
+float sun_contact(float3 world, float3 normal, float3 view, float depth, float2 pixel)
+{
+  // Pixels that one metre covers here.
+  float density = frame.projection.y * frame.size.y / (2 * depth);
+  // Far away this is smaller than a pixel. Let it go before that.
+  float strength = smoothstep(2, 6, frame.contact * density);
+  if (frame.contact <= 0 || strength <= 0 || dot(normal, frame.sun_direction) <= 0) {
+    return 1;
+  }
+  Texture2D<float> depths = ResourceDescriptorHeap[frame.scene_depth];
+  // How much depth changes from one pixel to the next on this surface.
+  float slack = 0.001 * depth + 1.5 / (density * max(dot(normal, view), 0.1));
+  const uint steps = 12;
+  float noise = pixel_noise(pixel);
+  for (uint i = 0; i < steps; ++i) {
+    float part = (i + noise) / steps;
+    float3 place = world + normal * 0.002 + frame.sun_direction * (part * frame.contact);
+    float4 clip = mul(frame.view_projection, float4(place, 1));
+    float2 uv = (clip.xy / clip.w + frame.jitter) * float2(0.5, -0.5) + 0.5;
+    if (clip.w <= frame.near_distance || any(uv < 0) || any(uv > 1)) {
+      break;
+    }
+    float behind = clip.w - frame.near_distance / max(depths.SampleLevel(nearest_clamp, uv, 0), 1e-7);
+    // Nobody knows how thick things are. Take them to be no thicker than this reaches.
+    if (behind > slack && behind < slack + frame.contact) {
+      return 1 - strength * (1 - part * part);
+    }
+  }
+  return 1;
+}
+
 // The light of the sun that comes out again on the other side of something thin, such as an ear. The shadow map knows
 // how thick it is there.
 float3 sun_through(float3 scatter, float3 world, float3 normal, float depth)
@@ -235,6 +268,17 @@ float3 sun_through(float3 scatter, float3 world, float3 normal, float depth)
   float thick = max(entry - clip.z, 0) / length(frame.cascades[cascade][2].xyz) + texel;
   float3 reach = max(scatter, 1e-6);
   return (0.25 * exp(-thick / reach) + 0.75 * exp(-thick / (3 * reach))) * facing / pi;
+}
+
+// How strongly a lamp shines at a place without its shadow, and the way there. The square keeps places next to it from
+// getting too bright.
+float lamp_strength(Light source, float3 apart, float least_square, out float3 direction)
+{
+  float square = max(dot(apart, apart), 1e-4);
+  direction = apart / sqrt(square);
+  float window = saturate(1 - pow(square / (source.range * source.range), 2));
+  float cone = saturate((dot(-direction, source.direction) - source.cos_outer) / (source.cos_inner - source.cos_outer));
+  return window * window * cone * cone / max(square, least_square);
 }
 
 float light_visibility(Light source, float3 world, float3 normal, float3 apart, float distance)
@@ -366,12 +410,13 @@ float3 mirrored_light(
   float roughness,
   float open,
   float3 around,
+  float known,
   float2 pixel,
   float depth)
 {
   float3 mirrored = 0;
   if (frame.environment != no_index) {
-    mirrored = environment_color(way, roughness) * open;
+    mirrored = lerp(environment_color(way, roughness) * open, around, roughness * known);
   } else {
     mirrored = lerp(sky_color(way) * open, around, roughness);
   }
@@ -506,6 +551,141 @@ float depth_behind(float2 pixel)
   return frame.near_distance / max(depths.SampleLevel(nearest_clamp, pixel / frame.size, 0), 1e-7);
 }
 
+// Boxes of light probes, as in C++.
+struct Probes {
+  // From the world into a box from -1 to 1, and back.
+  row_major float3x4 inverse;
+  row_major float3x4 transform;
+  uint3 counts;
+  // Tiles in each row of both textures.
+  uint columns;
+  float3 half_size;
+  float fade;
+  // Light that arrives, for each way that a surface may face, and in alpha whether anything is known. Then distances.
+  uint light;
+  uint distances;
+  float shift;
+};
+
+// Texels along each side of the tiles that a probe has. All directions are folded into a square, as the sides of an
+// octahedron, with another texel around it for filtering.
+static const uint probe_light_side = 8;
+static const uint probe_distance_side = 16;
+
+float3 tile_direction(uint2 texel, uint side)
+{
+  float2 place = (texel - 0.5) / (side - 2) * 2 - 1;
+  // Beyond an edge it goes on beside the other half of the same edge.
+  if (abs(place.x) > 1) {
+    place = float2(sign(place.x) * (2 - abs(place.x)), -place.y);
+  }
+  if (abs(place.y) > 1) {
+    place = float2(-place.x, sign(place.y) * (2 - abs(place.y)));
+  }
+  float3 way = float3(place.x, 1 - abs(place.x) - abs(place.y), place.y);
+  if (way.y < 0) {
+    way.xz = (1 - abs(way.zx)) * select(way.xz >= 0, 1, -1);
+  }
+  return normalize(way);
+}
+
+float2 tile_place(float3 direction, uint2 tile, uint side)
+{
+  float3 way = direction / (abs(direction.x) + abs(direction.y) + abs(direction.z));
+  float2 place = way.y >= 0 ? way.xz : (1 - abs(way.zx)) * select(way.xz >= 0, 1, -1);
+  return tile * side + 1 + (place * 0.5 + 0.5) * (side - 2);
+}
+
+// Light that probes saw arriving on a surface here, and in alpha how much they know about it. Flat is the normal
+// without any map.
+float4 probes_at(float3 world, float3 flat, float3 normal)
+{
+  float4 result = 0;
+  if (frame.probes == no_index) {
+    return result;
+  }
+  StructuredBuffer<Probes> all = ResourceDescriptorHeap[frame.probes];
+  for (uint i = 0; i < frame.probe_count && result.a < 0.995; ++i) {
+    Probes probes = all[i];
+    float3 place = mul(probes.inverse, float4(world, 1));
+    float3 inside = (1 - abs(place)) * probes.half_size;
+    float covers = saturate(min(inside.x, min(inside.y, inside.z)) / max(probes.fade, 1e-3));
+    if (covers <= 0) {
+      continue;
+    }
+    Texture2D<float4> light = ResourceDescriptorHeap[NonUniformResourceIndex(probes.light)];
+    Texture2D<float2> distances = ResourceDescriptorHeap[NonUniformResourceIndex(probes.distances)];
+    float2 light_size;
+    float2 distance_size;
+    light.GetDimensions(light_size.x, light_size.y);
+    distances.GetDimensions(distance_size.x, distance_size.y);
+    float3 grid = clamp((place * 0.5 + 0.5) * probes.counts - 0.5, 0, probes.counts - 1);
+    uint3 corner = uint3(grid);
+    float3 part = grid - corner;
+    float3 front = world + flat * probes.shift;
+    float3 sum = 0;
+    float weights = 0;
+    float known = 0;
+    for (uint j = 0; j < 8; ++j) {
+      uint3 step = uint3(j & 1, j >> 1 & 1, j >> 2);
+      uint3 cell = min(corner + step, probes.counts - 1);
+      float3 both = lerp(1 - part, part, step);
+      float share = both.x * both.y * both.z;
+      if (share <= 0) {
+        continue;
+      }
+      float3 position = mul(probes.transform, float4((cell + 0.5) / probes.counts * 2 - 1, 1));
+      uint number = (cell.z * probes.counts.y + cell.y) * probes.counts.x + cell.x;
+      uint2 tile = uint2(number % probes.columns, number / probes.columns);
+      // A probe behind a wall knows nothing about this side. The farther this is behind what it saw there, the less it
+      // counts.
+      float3 way = front - position;
+      float distance = max(length(way), 1e-4);
+      float2 saw = distances.SampleLevel(
+        linear_clamp, tile_place(way / distance, tile, probe_distance_side) / distance_size, 0);
+      float4 arrives = light.SampleLevel(linear_clamp, tile_place(normal, tile, probe_light_side) / light_size, 0);
+      float sees = 1;
+      if (distance > saw.x && arrives.a > 0) {
+        float spread = abs(saw.y - saw.x * saw.x) + 1e-4;
+        sees = spread / (spread + (distance - saw.x) * (distance - saw.x));
+        sees *= sees * sees;
+      }
+      // Where no probe sees anything, as behind furniture, one on this side of the surface is the best guess. Those
+      // within something solid have a negative distance, and never count.
+      float guess = 0;
+      if (saw.x >= 0) {
+        guess = smoothstep(0, 0.1, dot(normalize(position - world), flat));
+        sees = max(sees, 1e-5 * guess);
+      }
+      // To another probe, one that has not looked yet is dark. Rooms get lighter with each round then, and never glow.
+      float knows = frame.probe_look ? 1 : arrives.a;
+      // Probes behind the surface count less, but never nothing.
+      float facing = dot(normalize(position - world), normal) * 0.5 + 0.5;
+      float weight = share * sees * knows * (facing * facing + 0.2);
+      sum += arrives.rgb * weight;
+      weights += weight;
+      // One that sees this place is enough, however near the others are. Those may all be within a wall.
+      known = max(known, max(sees, guess) * knows * saturate(share * 10000));
+    }
+    covers *= smoothstep(0.01, 0.1, known) * (1 - result.a);
+    result += float4(sum / max(weights, 1e-7), 1) * covers;
+  }
+  // Ready for lerp().
+  result.rgb /= max(result.a, 1e-5);
+  return result;
+}
+
+// Some of the lights near a place, one bit for each. Probes look without clusters, at all lights.
+uint lights_near(uint first, uint word)
+{
+  if (frame.clusters == no_index) {
+    uint left = frame.light_count - word * 32;
+    return left >= 32 ? ~0u : (1u << left) - 1;
+  }
+  StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
+  return clusters[first + word];
+}
+
 // Lights and decals near a place, in the buffer of clusters.
 uint cluster_of(SurfacePoint at)
 {
@@ -534,20 +714,38 @@ void paint_decals(inout Surface surface, SurfacePoint at)
       if (any(abs(inside) > 1) || facing <= 0) {
         continue;
       }
+      float2 half_size = float2(0.5, -0.5) * exp2(frame.mip_bias);
+      float2 uv = inside.xy * float2(0.5, -0.5) + 0.5;
+      float2 uv_right = mul((float2x3)decal.inverse, right) * half_size;
+      float2 uv_down = mul((float2x3)decal.inverse, down) * half_size;
       float4 paint = decal.color;
       if (decal.color_map != no_index) {
-        float2 half_size = float2(0.5, -0.5) * exp2(frame.mip_bias);
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(decal.color_map)];
-        paint *= map.SampleGrad(
-          anisotropic_clamp,
-          inside.xy * float2(0.5, -0.5) + 0.5,
-          mul((float2x3)decal.inverse, right) * half_size,
-          mul((float2x3)decal.inverse, down) * half_size);
+        paint *= map.SampleGrad(anisotropic_clamp, uv, uv_right, uv_down);
       }
       float amount = paint.a * facing;
       surface.color = lerp(surface.color, paint.rgb, amount);
       surface.roughness = lerp(surface.roughness, decal.roughness, amount);
       surface.metalness = lerp(surface.metalness, decal.metalness, amount);
+      if (any(decal.emission > 0)) {
+        float3 glow = decal.emission * facing;
+        if (decal.emission_map != no_index) {
+          Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(decal.emission_map)];
+          glow *= map.SampleGrad(anisotropic_clamp, uv, uv_right, uv_down).rgb;
+        } else {
+          glow *= paint.a;
+        }
+        surface.emission += glow;
+      }
+      if (decal.normal_map != no_index) {
+        Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(decal.normal_map)];
+        float2 slope = map.SampleGrad(anisotropic_clamp, uv, uv_right, uv_down).xy * 2 - 1;
+        // The sides of the picture, as they lie on the surface.
+        float3 side = normalize(decal.inverse[0].xyz - at.normal * dot(at.normal, decal.inverse[0].xyz));
+        float3 up = normalize(decal.inverse[1].xyz - at.normal * dot(at.normal, decal.inverse[1].xyz));
+        float3 bent = side * slope.x + up * slope.y + at.normal * sqrt(saturate(1 - dot(slope, slope)));
+        surface.normal = normalize(lerp(surface.normal, bent, amount));
+      }
     }
   }
 }
@@ -596,8 +794,12 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
   Reflected sun = reflect_light(s, frame.sun_direction);
   // Light from behind has to reach the other side of something thin.
   float sun_facing = dot(normal, frame.sun_direction);
-  float3 sun_side = thin && sun_facing < 0 ? -normal : normal;
+  // Shadows belong to the real surface. Going by a bent normal would let it shadow itself in stripes.
+  float3 sun_side = thin && dot(flat, frame.sun_direction) < 0 ? -flat : flat;
   float sun_shows = sun_left * sun_visibility(at.world, sun_side, at.depth);
+  if (sun_shows > 0 && frame.contact > 0) {
+    sun_shows *= sun_contact(at.world, sun_side, at.view, at.depth, at.pixel);
+  }
   if (strands) {
     // Nothing is known about how much hair is behind this, so some light always gets through.
     light += hair_light(strand, at.view, frame.sun_direction, surface.color, roughness, 0.5) * frame.sun_color * sun_shows;
@@ -614,24 +816,19 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
 
   if (frame.light_count) {
     uint first = cluster_of(at);
-    StructuredBuffer<uint> clusters = ResourceDescriptorHeap[frame.clusters];
     StructuredBuffer<Light> lights = ResourceDescriptorHeap[frame.lights];
     for (uint word = 0; word * 32 < frame.light_count; ++word) {
-      uint bits = clusters[first + word];
+      uint bits = lights_near(first, word);
       while (bits) {
         Light source = lights[word * 32 + firstbitlow(bits)];
         bits &= bits - 1;
         float3 apart = source.position - at.world;
-        float square = max(dot(apart, apart), 1e-4);
-        float3 direction = apart / sqrt(square);
-        float window = saturate(1 - pow(square / (source.range * source.range), 2));
-        float cone = saturate(
-          (dot(-direction, source.direction) - source.cos_outer) / (source.cos_inner - source.cos_outer));
-        float strength = window * window * cone * cone / square;
+        float3 direction;
+        float strength = lamp_strength(source, apart, 1e-4, direction);
         float facing = dot(normal, direction);
         if (strength > 0 && source.shadow != no_index) {
-          float3 side = thin && facing < 0 ? -normal : normal;
-          strength *= light_visibility(source, at.world, side, apart, sqrt(square));
+          float3 side = thin && dot(flat, direction) < 0 ? -flat : flat;
+          strength *= light_visibility(source, at.world, side, apart, length(apart));
         }
         if (strands) {
           light += hair_light(strand, at.view, direction, surface.color, roughness, 0.5) * source.color * strength;
@@ -648,9 +845,19 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
   }
 
   // The sky lights the rest. Rough surfaces see a wide part of it.
-  float3 around = sky_light(normal) * open;
+  float3 around = sky_light(normal);
+  // What mirrors show is the sky, so they have to get darker in rooms too.
+  float sky_open = open;
+  float4 probed = probes_at(at.world, flat, normal);
+  if (probed.a > 0) {
+    float3 grey = float3(0.2126, 0.7152, 0.0722);
+    sky_open *= lerp(1, saturate(dot(probed.rgb, grey) / max(dot(around, grey), 1e-5)), probed.a);
+    around = lerp(around, probed.rgb, probed.a);
+  }
+  around *= open;
   if (thin && !strands) {
-    light += surface.translucency * sky_light(-normal) * open;
+    float4 behind = probes_at(at.world, -flat, -normal);
+    light += surface.translucency * lerp(sky_light(-normal), behind.rgb, behind.a) * open;
   }
   if (frame.bounced != no_index) {
     float4 bounced = bounced_light(at.pixel / frame.size, at.world, normal);
@@ -665,14 +872,14 @@ Lit light_on(Surface surface, SurfacePoint at, float open)
   float coat_part = s.coat > 0 ? coat_strength(s.coat, s.coat_n_v) : 0;
   float below = (1 - coat_part) * s.below_sheen;
   float3 mirrored = mirrored_light(
-    at.world, normal, flat, reflect(-s.view, normal), roughness, open, around, at.pixel, at.depth);
+    at.world, normal, flat, reflect(-s.view, normal), roughness, sky_open, around, probed.a, at.pixel, at.depth);
   float2 part = mirrored_part(roughness, s.n_v);
   light += (s.specular * part.x + s.edge * part.y) * mirrored * below;
   light += s.sheen * around * (sheen_part * (1 - coat_part));
   inside += around * below;
   if (s.coat > 0) {
     float3 coat_mirrored = mirrored_light(
-      at.world, flat, flat, reflect(-s.view, flat), coat_roughness, open, around, at.pixel, at.depth);
+      at.world, flat, flat, reflect(-s.view, flat), coat_roughness, sky_open, around, probed.a, at.pixel, at.depth);
     float2 share = mirrored_part(coat_roughness, s.coat_n_v);
     light += s.coat * (0.04 * share.x + share.y) * coat_mirrored;
   }

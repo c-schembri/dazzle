@@ -106,8 +106,7 @@ std::array<Vec4, plane_limit> caster_planes(
   Vec3 middle{};
   for (u32 i = 0; i < 8; ++i) {
     auto distance = i & 4 ? end : begin;
-    corners[i] =
-      (forward + right * (i & 1 ? slopes.x : -slopes.x) + up * (i & 2 ? slopes.y : -slopes.y)) * distance;
+    corners[i] = (forward + right * (i & 1 ? slopes.x : -slopes.x) + up * (i & 2 ? slopes.y : -slopes.y)) * distance;
     middle = middle + corners[i] * 0.125f;
   }
   std::array<Vec4, plane_limit> out{};
@@ -155,9 +154,8 @@ std::array<Vec4, plane_limit> caster_planes(
   return out;
 }
 
-void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out)
+void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out, f32 near_distance)
 {
-  constexpr f32 near_distance = 0.02f;
   // A little wider than needed, for the texels around each place.
   auto margin = 1 + 4 / static_cast<f32>(size);
   auto add = [&](Vec3 direction, f32 slope) {
@@ -182,11 +180,35 @@ void add_light_views(const Light &light, u32 size, std::vector<CameraView> &out)
   }
 }
 
+Cascade sun_cascade(Vec3 center, f32 radius, Vec3 toward, u32 size)
+{
+  auto right = normalize(cross(std::abs(toward.y) < 0.99f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}, toward));
+  auto up = cross(toward, right);
+  Cascade out;
+  auto texel = 2 * radius / static_cast<f32>(size);
+  auto x = std::floor(dot(center, right) / texel) * texel;
+  auto y = std::floor(dot(center, up) / texel) * texel;
+  auto z = dot(center, toward);
+  auto s = 1 / radius;
+  // Depth is 1 on the side of the sun. What is even nearer to it is pressed flat there.
+  out.matrix = {{
+    {right.x * s, up.x * s, toward.x * s / 2, 0},
+    {right.y * s, up.y * s, toward.y * s / 2, 0},
+    {right.z * s, up.z * s, toward.z * s / 2, 0},
+    {-x * s, -y * s, 0.5f - z * s / 2, 1},
+  }};
+  auto rx = row(out.matrix, 0);
+  auto ry = row(out.matrix, 1);
+  auto rz = row(out.matrix, 2);
+  auto rw = row(out.matrix, 3);
+  out.planes = {plane(rx, 1, rw), plane(rx, -1, rw), plane(ry, 1, rw), plane(ry, -1, rw), plane(rz, 1, {}), everything};
+  out.texel = texel;
+  return out;
+}
+
 std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect, const Sun &sun, u32 size)
 {
   auto toward = normalize(sun.direction);
-  auto right = normalize(cross(std::abs(toward.y) < 0.99f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}, toward));
-  auto up = cross(toward, right);
   auto forward = rotate(camera.rotation, {0, 0, -1});
   auto half = std::tan(camera.field_of_view / 2);
   // Squared slope of the corners of the view.
@@ -210,22 +232,9 @@ std::array<Cascade, cascade_count> sun_cascades(const Camera &camera, f32 aspect
       middle = (end + begin) * (1 + slope) / 2;
       radius = std::sqrt((end - middle) * (end - middle) + end * end * slope);
     }
-    auto texel = 2 * radius / static_cast<f32>(size);
-    auto center = camera.position + forward * middle;
-    auto x = std::floor(dot(center, right) / texel) * texel;
-    auto y = std::floor(dot(center, up) / texel) * texel;
-    auto z = dot(center, toward);
-    auto s = 1 / radius;
-    // Depth is 1 on the side of the sun. What is even nearer to it is pressed flat there.
-    out[i].matrix = {{
-      {right.x * s, up.x * s, toward.x * s / 2, 0},
-      {right.y * s, up.y * s, toward.y * s / 2, 0},
-      {right.z * s, up.z * s, toward.z * s / 2, 0},
-      {-x * s, -y * s, 0.5f - z * s / 2, 1},
-    }};
+    out[i] = sun_cascade(camera.position + forward * middle, radius, toward, size);
     // A few texels more, because lookups move along the normal and reach the texels around that.
-    out[i].planes = caster_planes(camera, {half * aspect, half}, begin, end, toward, 6 * texel);
-    out[i].texel = texel;
+    out[i].planes = caster_planes(camera, {half * aspect, half}, begin, end, toward, 6 * out[i].texel);
     out[i].end = end;
     begin = end;
   }

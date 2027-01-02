@@ -166,6 +166,12 @@ struct RendererOptions {
   FrameGenerator frame_generator;
   /// Darken corners and creases that little light of the sky gets into.
   bool ambient_occlusion = true;
+  /// Let small things cast shadows of the sun right where they touch something, such as feet, stones and blades of
+  /// grass. Shadow maps are too coarse for that. Looks at the picture alone, so things outside of it cast none.
+  bool contact_shadows = false;
+  /// Let things cast shadows into Scene::fog, which makes shafts of light, and let lamps glow in it. Without it haze is
+  /// the same everywhere. Costs about the same for every picture, whatever its size.
+  bool volumetric_fog = false;
   /// Mirror what the last picture showed in smooth surfaces. Things outside of it are missing, and give way to the sky.
   /// Needs antialiasing.
   bool screen_reflections = true;
@@ -177,6 +183,9 @@ struct RendererOptions {
   /// shows metal, clear coats, cloth and skin as if they were painted. Does nothing without
   /// Capabilities::inline_ray_tracing.
   bool ray_traced_reflections = false;
+  /// How many probes of Scene::probes look around in each picture, up to 16: first new ones near the camera, and then
+  /// those that did so longest ago. Each costs time in every picture. Zero leaves all as they are.
+  u32 probe_rate = 1;
   /// Find out how large the textures of each material need to be, for texels().
   bool measure_detail = false;
   /// Part of the light that spreads around bright places. Zero turns it off.
@@ -204,9 +213,9 @@ struct RenderStats {
 
 /// Draws scenes of physically based materials. The GPU picks the instances and levels of detail to draw.
 ///
-/// Meshes, materials, models, instance sets, shaders, views and environments may be made and destroyed on any thread.
-/// draw() belongs to the thread that made the Frame. The Device must stay where it is and outlive the Renderer, and
-/// textures must outlive the materials that name them.
+/// Meshes, materials, models, instance sets, light probes, shaders, views and environments may be made and destroyed on
+/// any thread. draw() belongs to the thread that made the Frame. The Device must stay where it is and outlive the
+/// Renderer, and textures must outlive the materials that name them.
 class Renderer {
 public:
   static Result<Renderer> create(Device &device, const RendererOptions &options = {});
@@ -236,6 +245,12 @@ public:
   /// Use another function once it is ready. If it fails, the old one stays. The size stays as it was.
   Result<void> reload(SkyShader shader, const SkyShaderDesc &desc);
   void destroy(SkyShader shader);
+  /// Takes up to 2 KB of memory for each of them. They know nothing until draw() has shown them for a while. Fails with
+  /// Errc::invalid_argument without any, with more than 4096 or for a flat box.
+  Result<LightProbes> create_light_probes(const LightProbesDesc &desc);
+  /// The part of them that looked around at least once, from 0 to 1. Light that bounces more often takes longer.
+  f32 filled(LightProbes probes);
+  void destroy(LightProbes probes);
   /// Fails with Errc::invalid_argument without parts. Its meshes and materials must outlive it.
   Result<Model> create_model(const ModelDesc &desc);
   Result<InstanceSet> create_instance_set(const InstanceSetDesc &desc);

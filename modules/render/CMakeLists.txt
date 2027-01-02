@@ -12,6 +12,8 @@ dazzle_add_shaders(dazzle_render SOURCE shaders/environment.hlsl ENTRIES UnrollC
 dazzle_add_shaders(dazzle_render SOURCE shaders/particles.hlsl ENTRIES ParticleVS EmitterVS ParticlePS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/clouds.hlsl ENTRIES CloudNoiseCS CloudsCS CloudsPS CloudShadowCS CloudVolumeCS
   EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/fog.hlsl ENTRIES FogLightCS FogSumCS EMBED)
+dazzle_add_shaders(dazzle_render SOURCE shaders/probes.hlsl ENTRIES ProbeCS ProbeDistanceCS ProbeFollowCS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/clusters.hlsl ENTRIES ClustersCS EMBED)
 dazzle_add_shaders(dazzle_render SOURCE shaders/effects.hlsl ENTRIES PickCS OcclusionCS SmoothCS AntialiasCS ShrinkCS GrowCS
   HistogramCS ExposureCS EMBED)
@@ -89,6 +91,15 @@ if(DAZZLE_BUILD_TESTS)
     TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
   set_tests_properties(dazzle_render_program_software_tests dazzle_render_program_second_software_tests PROPERTIES
     TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
+
+  # Haze, probes, shadows where things touch, decals and grading.
+  dazzle_add_test(dazzle_render_light_tests tests/light.cpp)
+  target_link_libraries(dazzle_render_light_tests PRIVATE dazzle::render)
+  target_include_directories(dazzle_render_light_tests PRIVATE ../gpu/tests)
+  dazzle_deploy(dazzle_render_light_tests WARP DEBUG_LAYER)
+  add_test(NAME dazzle_render_light_software_tests COMMAND dazzle_render_light_tests)
+  set_tests_properties(dazzle_render_light_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} LABELS hardware)
+  set_tests_properties(dazzle_render_light_software_tests PROPERTIES TIMEOUT ${DAZZLE_TEST_LIMIT} ENVIRONMENT DAZZLE_TEST_SOFTWARE=1)
 
   # Whole scenes: pictures like the stored ones, and every thread at work at once. The parts take and leave the same case.
   dazzle_add_test(dazzle_render_scene_tests tests/pictures.cpp tests/stress.cpp ARGUMENTS -tce=simulation* --last=5)

@@ -27,7 +27,9 @@ scene, for example from a physics step, while another draws this one.
 - Give `MeshDesc` a skin or morph targets, and each `Instance` its joints and weights. Joints come as the joint now times
   the inverse of the joint in the pose that the mesh was made in.
 - For HDR, set `RendererOptions::target` and `color_space` to those of the swap chain.
-- `Scene::decals` paint surfaces, and `Scene::particles` are flat pictures that the program moves.
+- `Scene::decals` paint surfaces, bend them with a normal map, and glow. There may be any number, of which the nearest
+  1024 in view show. `MaterialDesc::decals = false` keeps them off a character.
+- `Scene::particles` are flat pictures that the program moves.
 - `Scene::render_scale` draws fewer pixels and lets antialiasing fill in the rest. `ResolutionScaler` picks it from the time
   that the GPU took.
 - `RendererOptions::upscaler` and `frame_generator` hand pictures to another library. Dazzle brings
@@ -50,6 +52,8 @@ scene, for example from a physics step, while another draws this one.
 - Rays see skeletons, morph targets, the holes of cutouts and up to four blended surfaces in a row, but no particles and
   no clouds. They need the shape of every posed instance anew for each picture, so crowds cost time.
 - Ambient occlusion, bloom and automatic exposure are options of the renderer.
+- `Scene::grading` gives a place its own colours: a tint, contrast, saturation, and a table as other programs save them.
+  `mix()` goes from one place to another.
 - `RendererOptions::measure_detail` finds out how large the textures of each material need to be. `texels()` hands that
   to a [`TextureStreamer`](../streaming/README.md).
 - `MeshStreamer` loads finer versions of meshes as the camera comes near, and drops them when memory runs out. Your own
@@ -137,6 +141,32 @@ scene.sets = {&*plants, 1};
   Every picture works out anew what light it sends and what mirrors show, always in the same time, so the sun may move
   without a hitch. `Fog::sky` gives the haze its colour.
 
+## Light that you can turn on
+
+These cost time for every picture, so they are off until you ask for them. `change()` turns them on and off while the
+program runs, which suits a menu with settings.
+
+- `RendererOptions::contact_shadows` lets feet, stones and blades of grass cast shadows right where they touch something.
+  They look at the picture alone, so they flicker a little in grass that moves.
+- `RendererOptions::volumetric_fog` lets things cast shadows into the haze, which makes shafts of light, and lets lamps
+  glow in it. `Scene::fog` still says how dense it is. `Fog::sun_sides` and `Fog::lamps` are for more of each.
+- `Scene::probes` lights rooms and caves with what bounces off their walls, without any rays, and keeps the sky out:
+
+```cpp
+auto probes = renderer->create_light_probes({
+  .transform = dazzle::transform(middle_of_house, {}, {5, 3, 5}), // Half its size from outside.
+  .counts = {6, 3, 6},
+  .fade = 0.3f, // As thick as its walls.
+});
+scene.probes = {&*probes, 1};
+```
+
+`RendererOptions::probe_rate` of them look around in each picture, the newest near the camera first, so light follows a
+lamp or the sun after a while. With 60 probes and one for each picture that is a second. `filled()` says when all have
+looked once, such as for a loading screen. With a rate of 0 they keep what they saw. Things that move get their light
+but send none on. With the box as large as the house from outside and `fade` as thick as its walls, the rooms get all of
+this light and the outside none.
+
 ## Several views
 
 ```cpp
@@ -167,9 +197,20 @@ milliseconds of the GPU for both views together, walking along the shore without
 | Bloom and tone mapping | 0.15 |
 | From the first pass to the last | 4.9 |
 
+What can be turned on adds this, for the character on the grass and for a small hut from within:
+
+| Option | Grass | Hut |
+| --- | --- | --- |
+| Contact shadows | 0.39 | 0.04 |
+| Volumetric fog | 0.13 | 0.12 |
+| Light probes, all at rest | 0.06 | 0.19 |
+| Each probe that looks around | | 0.62 |
+| Grading | 0.00 | 0.00 |
+
 Both `draw()` calls take between 1 and 2 ms of the processor, no matter whether 0 or 1,000,000 plants rest there.
 Looking at them takes the GPU 0.02 to 0.55 ms. `dazzle_outdoors_example --offscreen --frames 1200 --camera walk` prints
-the whole list, also with the time of the processor for each pass.
+the whole list, also with the time of the processor for each pass. `--contact`, `--haze`, `--probes 1` and `--mood` turn
+the options on, and `--camera hut` goes inside.
 
 Antialiasing keeps leaves, grass and hair steady. Very fine ones look softer while they move than at rest.
 

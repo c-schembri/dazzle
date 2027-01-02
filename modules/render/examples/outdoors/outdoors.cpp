@@ -1,17 +1,22 @@
 // A lake between hills, with everything that a large outdoor scene needs: land without a stored mesh, 500,000 plants in
 // the wind, grass that a compute shader places, water that bends light, a skinned character with hair, and a portrait
-// of it in a second view. Options:
+// of it in a second view. Nearby stands a hut with a lamp. Options:
 //   --offscreen         Draw without a window.
 //   --size W H          Of the picture, 2560 by 1440 if nothing else is said.
 //   --frames N          Stop after N frames.
 //   --seconds N         Stop after N seconds.
 //   --plants N          How many plants rest in the scene.
-//   --camera NAME       orbit goes around the character, walk follows the shore, still does neither.
+//   --camera NAME       orbit goes around the character, walk follows the shore, hut looks around in there, still does
+//                       nothing of that.
 //   --speed S           How fast the camera moves. 1 is a walk.
 //   --calm              No wind.
 //   --evening           A low sun.
 //   --turn              Let the sun move.
 //   --rays              Follow light with rays.
+//   --haze              Thicker haze, with shafts of light.
+//   --contact           Shadows right where things touch.
+//   --probes N          Light probes in the hut, N of which look around in each picture.
+//   --mood              Other colours.
 //   --scale S           Draw this part of the width and height and let antialiasing fill in the rest.
 //   --pictures PREFIX   Save the last frames as PREFIX-0.png and so on.
 //   --count N           How many of those, 1 if nothing else is said.
@@ -52,6 +57,11 @@ struct Options {
   bool evening = false;
   bool turn = false;
   bool rays = false;
+  bool haze = false;
+  bool contact = false;
+  bool probes = false;
+  u32 probe_rate = 0;
+  bool mood = false;
   f32 scale = 1;
   std::string pictures;
   u32 count = 1;
@@ -111,6 +121,19 @@ void add_card(Shape &out, Vec3 center, Vec3 right, Vec3 up, Vec3 normal)
     });
   }
   out.quad(first, first + 1, first + 2, first + 3);
+}
+
+/// From -1 to 1 on every axis.
+Shape block()
+{
+  Shape out;
+  Vec3 axes[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  for (u32 face = 0; face < 6; ++face) {
+    auto normal = axes[face / 2] * (face % 2 ? -1.0f : 1.0f);
+    auto right = axes[(face / 2 + 1) % 3];
+    add_card(out, normal, right, cross(normal, right), normal);
+  }
+  return out;
 }
 
 /// Cards of leaves in a crown, for a tree that is 1 high.
@@ -595,8 +618,11 @@ int run(const Options &options)
     {
       .target = format,
       .shadow_size = 2048,
+      .contact_shadows = options.contact,
+      .volumetric_fog = options.haze,
       .ray_traced_light = options.rays,
       .ray_traced_reflections = options.rays,
+      .probe_rate = options.probe_rate,
     });
   if (!made_renderer) {
     return fail_with("Renderer", made_renderer.error());
@@ -718,6 +744,70 @@ int run(const Options &options)
     {maker.mesh(hair_shape()), hair, transform(stand)},
   }};
 
+  // A hut with a door towards the character and a window on its other side.
+  Vec3 hut{stand.x - 9, 0, stand.z + 5};
+  hut.y = land_height(hut.x, hut.z) + 0.6f;
+  auto wood = maker.keep(renderer.create_material({.color = {0.42f, 0.3f, 0.2f, 1}, .roughness = 0.85f}));
+  auto plaster = maker.keep(renderer.create_material({.color = {0.72f, 0.68f, 0.6f, 1}, .roughness = 0.95f}));
+  auto cloth = maker.keep(renderer.create_material({.color = {0.6f, 0.06f, 0.04f, 1}, .roughness = 1}));
+  auto cube = maker.mesh(block());
+  std::vector<Instance> house;
+  auto add_block = [&](Material material, Vec3 center, Vec3 half) {
+    house.push_back({cube, material, transform(hut + center, {}, half)});
+  };
+  add_block(wood, {0, -0.6f, 0}, {3.2f, 0.6f, 2.7f});
+  add_block(wood, {0, 2.9f, 0}, {3.5f, 0.15f, 3});
+  add_block(plaster, {0, 1.4f, -2.6f}, {3.2f, 1.4f, 0.1f});
+  add_block(plaster, {0, 1.4f, 2.6f}, {3.2f, 1.4f, 0.1f});
+  add_block(plaster, {3.1f, 1.4f, -1.55f}, {0.1f, 1.4f, 0.95f});
+  add_block(plaster, {3.1f, 1.4f, 1.55f}, {0.1f, 1.4f, 0.95f});
+  add_block(plaster, {3.1f, 2.5f, 0}, {0.1f, 0.3f, 0.6f});
+  add_block(plaster, {-3.1f, 0.5f, 0}, {0.1f, 0.5f, 2.5f});
+  add_block(plaster, {-3.1f, 2.4f, 0}, {0.1f, 0.4f, 2.5f});
+  add_block(plaster, {-3.1f, 1.5f, -1.5f}, {0.1f, 0.5f, 1});
+  add_block(plaster, {-3.1f, 1.5f, 1.5f}, {0.1f, 0.5f, 1});
+  add_block(wood, {-1.2f, 0.4f, -1.4f}, {0.8f, 0.4f, 0.5f});
+  add_block(cloth, {1.2f, 1.3f, -2.45f}, {0.8f, 0.9f, 0.03f});
+  Light hearth{
+    .position = hut + Vec3{-1.2f, 1.25f, -1.4f},
+    .range = 7,
+    .color = {1, 0.55f, 0.2f},
+    .intensity = 5,
+    .shadows = true,
+  };
+  LightProbes probes;
+  if (options.probes) {
+    probes = maker.keep(renderer.create_light_probes({
+      .transform = transform(hut + Vec3{0, 1.4f, 0}, {}, {3.2f, 1.6f, 2.7f}),
+      .counts = {5, 3, 4},
+      .fade = 0.2f,
+      .reach = 30,
+      .name = "Hut",
+    }));
+  }
+  // A circle of light around the character, as games use to show what is chosen.
+  std::vector<u32> ring_texels;
+  for (u32 i = 0; i < 128 * 128; ++i) {
+    auto x = (static_cast<f32>(i % 128) + 0.5f) / 64 - 1;
+    auto y = (static_cast<f32>(i / 128) + 0.5f) / 64 - 1;
+    auto away = std::sqrt(x * x + y * y);
+    auto bright = smooth(0.78f, 0.86f, away) * (1 - smooth(0.9f, 0.98f, away));
+    ring_texels.push_back(color_of(bright, 1));
+  }
+  auto ring = maker.keep(
+    device.create_texture({.format = Format::rgba8_srgb, .width = 128, .height = 128, .name = "Ring"}));
+  if (ring) {
+    if (auto filled = device.upload(ring, std::as_bytes(std::span(ring_texels))); !filled) {
+      return fail_with("Ring", filled.error());
+    }
+  }
+  Decal circle{
+    .transform = transform(stand, rotation({1, 0, 0}, -pi / 2), {0.9f, 0.9f, 0.6f}),
+    .color = {0, 0, 0, 0},
+    .emission = {0.15f, 0.7f, 1.2f},
+    .emission_map = ring,
+  };
+
   // Every sixteenth plant is a tree.
   std::vector<SetInstance> plants;
   std::mt19937 random(1);
@@ -729,7 +819,8 @@ int run(const Options &options)
     Vec3 place{away * std::cos(angle), 0, away * std::sin(angle)};
     place.y = land_height(place.x, place.z);
     auto apart = length(Vec3{place.x - stand.x, 0, place.z - stand.z});
-    if (place.y < (is_tree ? 1.6f : 0.7f) || apart < (is_tree ? 14.0f : 2.5f)) {
+    bool in_hut = length(Vec3{place.x - hut.x, 0, place.z - hut.z}) < (is_tree ? 9.0f : 4.8f);
+    if (place.y < (is_tree ? 1.6f : 0.7f) || apart < (is_tree ? 14.0f : 2.5f) || in_hut) {
       continue;
     }
     auto size = is_tree ? 6 + 6 * any(random) : 0.35f + 0.5f * any(random);
@@ -832,6 +923,11 @@ int run(const Options &options)
         camera.position.y = std::max(land_height(camera.position.x, camera.position.z), 0.3f) + 1.75f;
         auto ahead = angle + 0.35f;
         camera.rotation = look_at(camera.position, {80 * std::cos(ahead), 2.4f, 80 * std::sin(ahead)});
+      } else if (options.camera == "hut") {
+        auto turn = moved * 0.35f;
+        camera.position = hut + Vec3{1.6f + 0.4f * std::sin(turn), 1.55f, 1.6f};
+        camera.rotation = look_at(camera.position, hut + Vec3{-2 + 1.5f * std::sin(turn), 1.1f, -1.6f});
+        camera.field_of_view = 1.1f;
       } else {
         auto angle = 0.75f + (options.camera == "still" ? 0 : moved * 0.25f);
         camera.position = stand + Vec3{4.2f * std::sin(angle), 0, 4.2f * std::cos(angle)};
@@ -858,6 +954,7 @@ int run(const Options &options)
         part.last_joints = last_joints;
       }
       std::vector<Instance> instances(body.begin(), body.end());
+      instances.insert(instances.end(), house.begin(), house.end());
       auto center = Vec3{std::round(camera.position.x / 32) * 32, 0, std::round(camera.position.z / 32) * 32};
       for (u32 level = 0; level < 7; ++level) {
         auto edge = static_cast<f32>(32u << level);
@@ -905,11 +1002,24 @@ int run(const Options &options)
         .sets = sets,
         .sun = sun,
         .sky = {.shader = sky},
-        .fog = {.density = 0.0006f, .falloff = 0.01f, .sky = 1},
+        .fog = {.density = options.haze ? 0.006f : 0.0006f, .falloff = 0.01f, .sky = 1},
         .render_scale = options.scale,
         .constants = std::as_bytes(std::span(&world, 1)),
         .refraction = true,
       };
+      scene.lights = {&hearth, 1};
+      scene.decals = {&circle, 1};
+      if (options.probes) {
+        scene.probes = {&probes, 1};
+      }
+      if (options.haze) {
+        scene.fog.sun = 0.3f;
+        scene.fog.sun_sides = 0.03f;
+        scene.fog.reach = 120;
+      }
+      if (options.mood) {
+        scene.grading = {.tint = {1.12f, 1, 0.84f}, .contrast = 1.12f, .saturation = 0.9f};
+      }
       ScenePass interface{Stage::after_tone_mapping, &Panel::record, &panel};
       scene.passes = {&interface, 1};
 
@@ -1046,6 +1156,15 @@ int main(int count, char **arguments)
       options.turn = true;
     } else if (argument == "--rays") {
       options.rays = true;
+    } else if (argument == "--haze") {
+      options.haze = true;
+    } else if (argument == "--contact") {
+      options.contact = true;
+    } else if (argument == "--probes" && left) {
+      options.probes = true;
+      options.probe_rate = static_cast<u32>(number());
+    } else if (argument == "--mood") {
+      options.mood = true;
     } else if (argument == "--validation") {
       options.validation = true;
     } else {

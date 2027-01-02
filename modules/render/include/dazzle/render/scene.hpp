@@ -22,6 +22,8 @@ using View = Handle<struct ViewTag>;
 using Model = Handle<struct ModelTag>;
 /// Any number of things that stay on the GPU.
 using InstanceSet = Handle<struct InstanceSetTag>;
+/// Places in a box that know the light around them.
+using LightProbes = Handle<struct LightProbesTag>;
 /// Functions of the program that place vertices and say what surfaces look like.
 using SurfaceShader = Handle<struct SurfaceShaderTag>;
 
@@ -135,6 +137,8 @@ struct MaterialDesc {
   f32 cutoff = 0.5f;
   /// Show the back of triangles too. Cutouts and soft surfaces always do.
   bool two_sided = false;
+  /// Let Scene::decals paint it. Turn this off for characters, so that marks on the ground stay there.
+  bool decals = true;
   /// Draw with functions of the program. All members above reach the pixel function as numbers, and with their textures
   /// if it calls standard_surface(), but scatter_distance does nothing. Rays see the surface as if there were no
   /// shader: the members above on a mesh that the vertex function has not moved.
@@ -171,6 +175,7 @@ struct ModelPart {
   /// shows it up to twice as far. Zero as the second one means that it never goes.
   f32 near_distance = 0;
   f32 far_distance = 0;
+  /// Light probes also see only what casts shadows.
   bool shadows = true;
 };
 
@@ -223,7 +228,7 @@ struct Light {
   bool shadows = false;
 };
 
-/// A picture thrown onto whatever surfaces lie in a box, such as a bullet hole or a road marking.
+/// A picture thrown onto whatever surfaces lie in a box, such as a bullet hole, a road marking or a circle of light.
 struct Decal {
   /// Places a box from -1 to 1 on every axis. The picture lies in its x and y, upright, and falls along its z axis onto
   /// surfaces that face the positive side.
@@ -233,6 +238,12 @@ struct Decal {
   Texture color_map;
   f32 roughness = 0.8f;
   f32 metalness = 0;
+  /// Bends the surface, as far as alpha says. Like MaterialDesc::normal_map, with green towards the top of the picture.
+  Texture normal_map;
+  /// Light it gives off on top of what the surface does. With a map that says where, and without one alpha does.
+  Vec3 emission;
+  /// Should have an srgb format. Multiplies emission.
+  Texture emission_map;
 };
 
 /// A flat picture that turns towards the camera, for smoke, sparks and the like. Light does not change it.
@@ -260,6 +271,8 @@ struct Sun {
   bool shadows = true;
   /// How far from the camera shadows reach.
   f32 shadow_distance = 150;
+  /// With RendererOptions::contact_shadows: how far away in metres a thing can be and still cast one.
+  f32 contact_distance = 0.25f;
 };
 
 /// A picture of the light from everywhere, such as an HDR photo of a place.
@@ -271,6 +284,23 @@ struct EnvironmentDesc {
   u32 height = 0;
   /// Texels along each side of the cube it is kept in, rounded up to a power of two.
   u32 size = 512;
+};
+
+/// Places spread evenly through a box that look around and remember the light there. Surfaces in the box then get light
+/// that comes from other surfaces, and rooms and caves are as dark as they should be, on every card. What moves gets
+/// that light too, but sends none on.
+struct LightProbesDesc {
+  /// Places a box from -1 to 1 on every axis, such as around a house or a cave. Make it as large as the house is from
+  /// outside, and fade as thick as the walls. Then the rooms get all of this light and the outside none. Each probe
+  /// stands in the middle of its share of the box. Those that end up within walls count for nothing.
+  Transform transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  /// How many along each side, and up to 4096 together. One every one or two metres suits rooms.
+  std::array<u32, 3> counts{8, 3, 8};
+  /// Metres inside the faces of the box within which it gives way to other probes, or to the sky.
+  f32 fade = 0.5f;
+  /// How far they look, in metres. Behind that is the sky.
+  f32 reach = 50;
+  std::string name = "Light probes";
 };
 
 /// Shown behind everything, and lights what the sun and the lights do not.
@@ -317,6 +347,12 @@ struct Fog {
   f32 sun = 0.05f;
   /// How much the haze takes on the colour of the sky behind it, from 0 to 1, instead of its own.
   f32 sky = 0;
+  /// Part of the light of the sun that the haze sends to all sides alike. Shafts of light show from the side with it.
+  f32 sun_sides = 0;
+  /// With RendererOptions::volumetric_fog: the part of the light of lamps that the haze sends on.
+  f32 lamps = 0.08f;
+  /// And how far from the camera in metres shadows and lamps show in it. Smaller is sharper.
+  f32 reach = 150;
 };
 
 /// Where in a picture a pass of the program runs.
@@ -402,6 +438,40 @@ struct Emitter {
   f32 softness = 0.2f;
 };
 
+/// How colours change at the very end, for the mood of a place or an hour. Costs next to nothing. Does nothing without
+/// RendererOptions::tone_mapping.
+struct Grading {
+  /// Multiplies all light, such as {1.1, 1, 0.85} for a warmer picture.
+  Vec3 tint{1, 1, 1};
+  /// Above 1 makes dark places darker and bright ones brighter. Middle grey stays.
+  f32 contrast = 1;
+  /// Zero leaves only grey.
+  f32 saturation = 1;
+  /// A table with a new colour for each, as most programs for pictures can make it. A volume with as many texels along
+  /// each side: red grows along the width, green along the height and blue along the depth. What goes in and comes out
+  /// is encoded like sRGB, so its format must not be an srgb one. Empty changes nothing.
+  Texture table;
+  /// Another one to change over to, and how far that has come, from 0 to 1.
+  Texture next_table;
+  f32 next = 0;
+};
+
+/// On the way from one to the other, as far as part says, such as between two places. Takes the table of each.
+inline Grading mix(const Grading &from, const Grading &to, f32 part) noexcept
+{
+  auto between = [&](f32 a, f32 b) {
+    return a + (b - a) * part;
+  };
+  return {
+    .tint = from.tint * (1 - part) + to.tint * part,
+    .contrast = between(from.contrast, to.contrast),
+    .saturation = between(from.saturation, to.saturation),
+    .table = from.table,
+    .next_table = to.table,
+    .next = part,
+  };
+}
+
 struct Camera {
   Vec3 position;
   Quat rotation;
@@ -420,7 +490,7 @@ struct Scene {
   std::span<const InstanceSet> sets;
   /// Up to 1024. Any number of them may shine on one place.
   std::span<const Light> lights;
-  /// Up to 256. Later ones cover earlier ones.
+  /// Any number. Later ones cover earlier ones. Of those in view the 1024 nearest show.
   std::span<const Decal> decals;
   /// In any order.
   std::span<const Particle> particles;
@@ -428,10 +498,14 @@ struct Scene {
   std::span<const Emitter> emitters;
   Sun sun;
   Sky sky;
+  /// Up to 32. Earlier ones cover later ones, so name a house before the land around it. Costs time for each that the
+  /// picture shows. The renderer looks around from a few of them in each picture: RendererOptions::probe_rate.
+  std::span<const LightProbes> probes;
   Clouds clouds;
   Fog fog;
   /// Multiplies all light before it becomes a colour, on top of what automatic exposure finds.
   f32 exposure = 1;
+  Grading grading;
   /// Since the last picture, for automatic exposure and the libraries of card makers.
   f32 seconds = 1.0f / 60;
   /// Draw this part of the width and height, from 0.25 to 1, and let antialiasing fill in the rest over a few pictures.

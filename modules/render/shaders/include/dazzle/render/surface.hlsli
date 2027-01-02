@@ -412,7 +412,11 @@ dazzle::Pixel SurfacePS(dazzle::Corner input, bool front : SV_IsFrontFace)
   }
   SurfacePoint at = point_of(input, front);
   dazzle::Surface surface = surface_at(at);
-  paint_decals(surface, at);
+  StructuredBuffer<dazzle::Material> materials = ResourceDescriptorHeap[frame.materials];
+  uint flags = materials[input.material].flags;
+  if (!(flags & unpainted)) {
+    paint_decals(surface, at);
+  }
   float open = surface.occlusion;
   if (frame.occlusion != no_index) {
     Texture2D<float> occlusion = ResourceDescriptorHeap[frame.occlusion];
@@ -435,14 +439,17 @@ dazzle::Pixel SurfacePS(dazzle::Corner input, bool front : SV_IsFrontFace)
 #endif
   float3 light = through_fog(lit.light + lit.inner_color * lit.inside, -at.view, at.distance);
   float covers = 1;
-  StructuredBuffer<dazzle::Material> materials = ResourceDescriptorHeap[frame.materials];
-  if (materials[input.material].flags & blended) {
+  if (flags & blended) {
     covers = surface.opacity;
     float4 clouds = clouds_before(input.world);
     light = light * clouds.a + clouds.rgb;
-  } else if (!frame.transparent && (((materials[input.material].flags & soft) && surface.opacity < 0.9) || input.fade != 1)) {
+  } else if (!frame.transparent && (((flags & soft) && surface.opacity < 0.9) || input.fade != 1)) {
     // Tells antialiasing that other pixels show in each picture.
     covers = 0.5;
+  }
+  if (frame.probe_look) {
+    // The back of something solid, which a probe only sees from within.
+    covers = front || (flags & (cutout | two_sided)) ? 1 : 0;
   }
   output.light = float4(light, covers);
   output.motion = (input.now.xy / input.now.z - input.last.xy / input.last.z) * float2(0.5, -0.5);

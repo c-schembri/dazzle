@@ -8,7 +8,7 @@ namespace dazzle {
 static const uint cascade_count = 4;
 static const uint3 cluster_grid = uint3(16, 9, 24);
 static const uint light_words = 32;
-static const uint decal_words = 8;
+static const uint decal_words = 32;
 static const uint cluster_words = light_words + decal_words;
 static const float pi = 3.14159265;
 
@@ -118,6 +118,18 @@ struct FrameData {
   // Copies of light and depth without what is see-through, or no_index.
   uint solid_light;
   uint solid_depth;
+  // Metres that contact shadows of the sun reach, or zero for none.
+  float contact;
+  float fog_sides;
+  float fog_lamps;
+  // The mean light of haze up to each place near the camera: a block of fog_grid texels, or no_index.
+  uint fog_volume;
+  float fog_reach;
+  // Boxes of light probes, or no_index.
+  uint probes;
+  uint probe_count;
+  // Whether a probe is looking, which must not take the light of the sky for that of probes that know nothing yet.
+  uint probe_look;
   uint unused;
   float4 environment_waves[9];
 };
@@ -141,6 +153,8 @@ struct Instance {
   uint posed;
   // Instance::values.
   float4 values;
+  // Whether it has a pose, or was elsewhere in the last picture.
+  uint moves;
 };
 
 // One thing in an instance set, as SetInstance in C++. A compute shader of the program may write these.
@@ -225,6 +239,8 @@ static const uint blended = 4;
 // Alpha is the part of the pixels that show. The next one scatters light like strands of hair.
 static const uint soft = 8;
 static const uint hair = 16;
+// Decals leave it alone.
+static const uint unpainted = 32;
 
 struct Material {
   float4 color;
@@ -285,6 +301,9 @@ struct Decal {
   uint color_map;
   float roughness;
   float metalness;
+  uint normal_map;
+  uint emission_map;
+  float3 emission;
 };
 
 // The edge in front of a slice of light clusters, as a distance along the view.
@@ -414,19 +433,32 @@ float3 sky_color(float3 direction)
   return lerp(above, frame.ground, smoothstep(0, 0.05, -up));
 }
 
-// Light that reaches the camera from a place this far away, through the haze between them.
-float3 through_fog(float3 light, float3 direction, float distance)
+static const uint3 fog_grid = uint3(160, 90, 64);
+
+// The distance that a part of the block of haze reaches, and back. Steps are finest at the camera.
+float fog_distance(float part)
 {
-  if (frame.fog_density <= 0) {
-    return light;
-  }
-  // The haze along the way, added up exactly.
+  return frame.fog_reach / 16 * (exp(part * log(17)) - 1);
+}
+
+float fog_part(float distance)
+{
+  return log(1 + distance * 16 / frame.fog_reach) / log(17);
+}
+
+// The part of the light that haze leaves along a way from the camera, added up exactly.
+float left_by_fog(float3 direction, float distance)
+{
   float rise = direction.y * frame.fog_falloff;
   float amount = frame.fog_density * exp(-max(frame.camera.y, -1e3) * frame.fog_falloff);
   float turns = rise * distance;
   float way = abs(turns) < 1e-3 ? distance : (1 - exp(-clamp(turns, -60, 60))) / rise;
-  float left = exp(-min(amount * way, 60));
-  float ahead = saturate(dot(direction, frame.sun_direction));
+  return exp(-min(amount * way, 60));
+}
+
+// Light that haze sends to the camera wherever it is, and what it adds where the sun shines.
+float3 haze_around(float3 direction)
+{
   float3 color = frame.fog_color;
   if (frame.fog_sky > 0) {
     // As the sky above the horizon there, without anything small in it.
@@ -434,7 +466,32 @@ float3 through_fog(float3 light, float3 direction, float distance)
     float3 sky = frame.environment == no_index ? sky_color(flat) : environment_color(flat, 0.5);
     color = lerp(color, sky, frame.fog_sky);
   }
-  float3 haze = color + frame.sun_color * frame.fog_sun * pow(ahead, 8);
+  return color;
+}
+
+float3 sun_in_haze(float3 direction)
+{
+  float ahead = saturate(dot(direction, frame.sun_direction));
+  return frame.sun_color * (frame.fog_sun * pow(ahead, 8) + frame.fog_sides);
+}
+
+// Light that reaches the camera from a place this far away, through the haze between them.
+float3 through_fog(float3 light, float3 direction, float distance)
+{
+  if (frame.fog_density <= 0) {
+    return light;
+  }
+  float left = left_by_fog(direction, distance);
+  float3 haze = haze_around(direction) + sun_in_haze(direction);
+  if (frame.fog_volume != no_index) {
+    Texture3D<float4> volume = ResourceDescriptorHeap[frame.fog_volume];
+    float3 clip = mul(frame.view_projection, float4(direction, 0)).xyw;
+    float2 uv = clip.xy / max(clip.z, 1e-4) * float2(0.5, -0.5) + 0.5;
+    float3 near = volume.SampleLevel(linear_clamp, float3(uv, min(fog_part(distance), 1)), 0).rgb;
+    // Nobody looked for shadows beyond its end.
+    float left_there = distance > frame.fog_reach ? left_by_fog(direction, frame.fog_reach) : left;
+    haze = lerp(near, haze, (left_there - left) / max(1 - left, 1e-6));
+  }
   return lerp(haze, light, left);
 }
 

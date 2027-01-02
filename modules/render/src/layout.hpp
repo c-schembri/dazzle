@@ -11,7 +11,7 @@ constexpr u32 cascade_count = 4;
 constexpr u32 cluster_grid[3] = {16, 9, 24};
 constexpr u32 light_words = 32;
 constexpr u32 light_limit = light_words * 32;
-constexpr u32 decal_words = 8;
+constexpr u32 decal_words = 32;
 constexpr u32 decal_limit = decal_words * 32;
 constexpr u32 cluster_words = light_words + decal_words;
 constexpr u32 level_limit = 8;
@@ -101,6 +101,14 @@ struct FrameData {
   f32 fog_sky;
   u32 solid_light;
   u32 solid_depth;
+  f32 contact;
+  f32 fog_sides;
+  f32 fog_lamps;
+  u32 fog_volume;
+  f32 fog_reach;
+  u32 probes;
+  u32 probe_count;
+  u32 probe_look;
   u32 unused;
   std::array<std::array<f32, 4>, 9> environment_waves;
 };
@@ -124,6 +132,7 @@ struct CullView {
   Vec2 pyramid_size;
   f32 pyramid_near;
   f32 coarse;
+  u32 resting;
 };
 
 // Matrices begin at a multiple of 16 bytes in HLSL.
@@ -169,6 +178,22 @@ struct SetConstants {
   u32 arguments;
   u32 dispatches;
   u32 totals;
+  u32 first;
+};
+
+/// Light probes in a box.
+struct GpuProbes {
+  Transform inverse;
+  Transform transform;
+  std::array<u32, 3> counts;
+  u32 columns;
+  /// Half of the sides of the box, in metres.
+  Vec3 half_size;
+  f32 fade;
+  u32 light;
+  u32 distances;
+  /// How far surfaces count as in front of themselves, in metres.
+  f32 shift;
 };
 
 struct GpuSet {
@@ -234,6 +259,7 @@ struct GpuInstance {
   u32 morph_count;
   u32 posed;
   std::array<f32, 4> values;
+  u32 moves;
 };
 
 struct GpuMesh {
@@ -256,6 +282,7 @@ constexpr u32 two_sided_flag = 2;
 constexpr u32 blended_flag = 4;
 constexpr u32 soft_flag = 8;
 constexpr u32 hair_flag = 16;
+constexpr u32 unpainted_flag = 32;
 
 /// What rays can choose between: what hides everything behind it, and what does not.
 constexpr u8 solid_mask = 1;
@@ -294,6 +321,9 @@ struct GpuDecal {
   u32 color_map;
   f32 roughness;
   f32 metalness;
+  u32 normal_map;
+  u32 emission_map;
+  Vec3 emission;
 };
 
 struct GpuParticle {

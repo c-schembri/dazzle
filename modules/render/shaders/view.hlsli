@@ -25,6 +25,8 @@ struct CullView {
   // What is nearer to the camera than this casts shadows with the detail that it has here, because the texels of this
   // view cannot show more.
   float coarse;
+  // Leaves out instances that move.
+  uint resting;
 };
 
 ConstantBuffer<CullView> view : register(b2);

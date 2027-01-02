@@ -106,6 +106,9 @@ void CullCS(uint id : SV_DispatchThreadID)
   StructuredBuffer<Mesh> meshes = ResourceDescriptorHeap[frame.meshes];
   StructuredBuffer<Material> materials = ResourceDescriptorHeap[frame.materials];
   Instance instance = instances[id];
+  if (view.resting && instance.moves) {
+    return;
+  }
   Mesh mesh = meshes[instance.mesh];
   float3 center = mul(instance.transform, float4(instance.center, 1));
   float scale = largest_scale(instance.transform);
